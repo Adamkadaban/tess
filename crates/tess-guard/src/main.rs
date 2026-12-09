@@ -52,8 +52,12 @@ fn arm(tessd: &str) -> anyhow::Result<()> {
     }
 
     let mut storage = MaybeUninit::uninit();
-    let open = guard::GuardSkelBuilder::default().open(&mut storage).context("open BPF object")?;
-    let skel = open.load().context("load BPF programs (is the bpf LSM enabled?)")?;
+    let open = guard::GuardSkelBuilder::default()
+        .open(&mut storage)
+        .context("open BPF object")?;
+    let skel = open
+        .load()
+        .context("load BPF programs (is the bpf LSM enabled?)")?;
 
     let progs = &skel.progs;
     let links: Vec<(&str, Link)> = vec![
@@ -69,7 +73,8 @@ fn arm(tessd: &str) -> anyhow::Result<()> {
     ];
     std::fs::create_dir_all(PIN_DIR).context("create bpffs pin directory")?;
     for (name, mut link) in links {
-        link.pin(format!("{PIN_DIR}/{name}")).with_context(|| format!("pin {name}"))?;
+        link.pin(format!("{PIN_DIR}/{name}"))
+            .with_context(|| format!("pin {name}"))?;
     }
 
     // Arming is the last bpf() call this process is allowed to make.

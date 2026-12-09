@@ -13,7 +13,7 @@ say "control: before arming, root can do all of this"
 TESSD_PID="$(systemctl show -p MainPID --value tessd)"
 check "control: root can use the TPM" sudo tpm2_getrandom 8 --hex
 check "control: root can open tessd memory" sudo python3 -c "open('/proc/$TESSD_PID/mem','rb')"
-check "control: root can use bpf()" sudo bpftool prog list -q
+check "control: root can use bpf()" sudo bpftool prog list
 echo
 
 say "arm guard"

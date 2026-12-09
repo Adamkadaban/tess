@@ -21,7 +21,7 @@ use anyhow::Context as _;
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use tess_proto::{Request, Response, read_message, write_message};
 
-use crate::engine::Engine;
+use crate::engine::{Engine, Step};
 use crate::store::Store;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,10 +29,26 @@ const STATE_DIR: &str = "/var/lib/tess";
 
 fn main() -> anyhow::Result<()> {
     harden::apply();
-    let socket = PathBuf::from(std::env::var("TESS_SOCKET").unwrap_or_else(|_| tess_proto::SOCKET_PATH.into()));
-    let state_dir = PathBuf::from(std::env::var("TESS_STATE_DIR").unwrap_or_else(|_| STATE_DIR.into()));
+    let socket = PathBuf::from(
+        std::env::var("TESS_SOCKET").unwrap_or_else(|_| tess_proto::SOCKET_PATH.into()),
+    );
+    let state_dir =
+        PathBuf::from(std::env::var("TESS_STATE_DIR").unwrap_or_else(|_| STATE_DIR.into()));
     let store = Store::new(&state_dir).context("open state directory")?;
-    let engine = Arc::new(Mutex::new(Engine::new(store, None)));
+    let face: Option<Box<dyn face::FaceEngine>> =
+        match face::TessFace::from_config(Path::new(face::CONFIG_PATH)) {
+            Ok(Some(f)) => {
+                eprintln!("tessd: face re-authentication enabled");
+                Some(Box::new(f))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                // A broken face setup must never take PIN/password sign-in down with it.
+                eprintln!("tessd: face disabled: {e:#}");
+                None
+            }
+        };
+    let engine = Arc::new(Mutex::new(Engine::new(store, face)));
     let listener = bind(&socket)?;
     eprintln!("tessd: listening on {}", socket.display());
 
@@ -74,16 +90,37 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
     let request: Request = match read_message(&mut stream) {
         Ok(r) => r,
         Err(e) => {
-            write_message(&mut stream, &Response::Error { message: format!("bad request: {e}") })?;
+            write_message(
+                &mut stream,
+                &Response::Error {
+                    message: format!("bad request: {e}"),
+                },
+            )?;
             return Ok(());
         }
     };
     let op = op_name(&request);
-    let response = {
-        let mut engine = engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        engine.handle(peer.uid(), request)
+    let step = engine
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .begin(peer.uid(), request);
+    let response = match step {
+        Step::Done(r) => r,
+        Step::Face(job) => {
+            let uid = job.uid;
+            let result = job.run();
+            engine
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish_face(uid, result)
+        }
     };
-    eprintln!("tessd: uid={} pid={} op={op} -> {}", peer.uid(), peer.pid(), outcome(&response));
+    eprintln!(
+        "tessd: uid={} pid={} op={op} -> {}",
+        peer.uid(),
+        peer.pid(),
+        outcome(&response)
+    );
     write_message(&mut stream, &response)?;
     Ok(())
 }

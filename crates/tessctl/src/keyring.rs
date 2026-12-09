@@ -15,7 +15,11 @@ const LOGIN_COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
     gen_async = false
 )]
 trait Service {
-    fn open_session(&self, algorithm: &str, input: &Value<'_>) -> zbus::Result<(zbus::zvariant::OwnedValue, OwnedObjectPath)>;
+    fn open_session(
+        &self,
+        algorithm: &str,
+        input: &Value<'_>,
+    ) -> zbus::Result<(zbus::zvariant::OwnedValue, OwnedObjectPath)>;
     #[zbus(property)]
     fn collections(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
 }
@@ -28,8 +32,17 @@ trait Service {
     gen_async = false
 )]
 trait GnomeInternal {
-    fn change_with_master_password(&self, collection: &OwnedObjectPath, original: &DbusSecret, master: &DbusSecret) -> zbus::Result<()>;
-    fn unlock_with_master_password(&self, collection: &OwnedObjectPath, master: &DbusSecret) -> zbus::Result<()>;
+    fn change_with_master_password(
+        &self,
+        collection: &OwnedObjectPath,
+        original: &DbusSecret,
+        master: &DbusSecret,
+    ) -> zbus::Result<()>;
+    fn unlock_with_master_password(
+        &self,
+        collection: &OwnedObjectPath,
+        master: &DbusSecret,
+    ) -> zbus::Result<()>;
 }
 
 #[derive(serde::Serialize, Type)]
@@ -66,7 +79,9 @@ pub fn connect() -> Presence {
         Err(e) => return Presence::NoSecretService(e.to_string()),
     };
     match service.collections() {
-        Ok(cols) if cols.iter().any(|c| c.as_str() == LOGIN_COLLECTION) => Presence::Present(Keyring { conn }),
+        Ok(cols) if cols.iter().any(|c| c.as_str() == LOGIN_COLLECTION) => {
+            Presence::Present(Keyring { conn })
+        }
         Ok(_) => Presence::NoLoginKeyring,
         Err(e) => Presence::NoSecretService(e.to_string()),
     }
@@ -89,7 +104,11 @@ impl Keyring {
             .context("open Secret Service session")?;
         let collection = OwnedObjectPath::try_from(LOGIN_COLLECTION)?;
         GnomeInternalProxy::new(&self.conn)?
-            .change_with_master_password(&collection, &self.secret(&session, old), &self.secret(&session, new))
+            .change_with_master_password(
+                &collection,
+                &self.secret(&session, old),
+                &self.secret(&session, new),
+            )
             .context("change login keyring password")
     }
 }

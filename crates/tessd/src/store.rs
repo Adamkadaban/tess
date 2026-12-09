@@ -42,7 +42,10 @@ pub struct Store {
 impl Store {
     pub fn new(root: &Path) -> anyhow::Result<Self> {
         let dir = root.join("users");
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
         Ok(Self { dir })
     }
 
@@ -54,7 +57,11 @@ impl Store {
         match fs::read(self.path(uid)) {
             Ok(bytes) => {
                 let state: UserState = serde_json::from_slice(&bytes)?;
-                anyhow::ensure!(state.version == STATE_VERSION, "unsupported state version {}", state.version);
+                anyhow::ensure!(
+                    state.version == STATE_VERSION,
+                    "unsupported state version {}",
+                    state.version
+                );
                 anyhow::ensure!(state.uid == uid, "state file uid mismatch");
                 Ok(Some(state))
             }
@@ -67,7 +74,12 @@ impl Store {
     pub fn save(&self, state: &UserState) -> anyhow::Result<()> {
         let path = self.path(state.uid);
         let tmp = path.with_extension("json.tmp");
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
         f.write_all(&serde_json::to_vec_pretty(state)?)?;
         f.sync_all()?;
         fs::rename(&tmp, &path)?;

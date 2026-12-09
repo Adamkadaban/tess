@@ -20,22 +20,61 @@ pub type Secret = Zeroizing<String>;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    Status { user: String },
+    Status {
+        user: String,
+    },
     /// Root only. `token` is whatever the user typed at the prompt: PIN or login password.
-    Authenticate { user: String, token: Secret },
+    Authenticate {
+        user: String,
+        token: Secret,
+    },
     /// Root only. Called from the PAM password stack after the login password changed.
-    PasswordChanged { user: String, old: Secret, new: Secret },
+    PasswordChanged {
+        user: String,
+        old: Secret,
+        new: Secret,
+    },
     /// Root only. Biometric re-authentication; releases nothing.
-    Face { user: String },
-    Enroll { user: String, password: Secret, pin: Secret, pcrs: Option<Vec<u8>> },
-    EnrollCommit { user: String },
-    EnrollAbort { user: String },
-    ChangePin { user: String, old_pin: Secret, new_pin: Secret },
-    Recover { user: String, recovery_code: Secret, password: Secret, new_pin: Secret },
-    Unenroll { user: String, password: Secret },
-    UnenrollCommit { user: String },
-    FaceEnroll { user: String, samples: u32 },
-    FaceRemove { user: String },
+    Face {
+        user: String,
+    },
+    Enroll {
+        user: String,
+        password: Secret,
+        pin: Secret,
+        pcrs: Option<Vec<u8>>,
+    },
+    EnrollCommit {
+        user: String,
+    },
+    EnrollAbort {
+        user: String,
+    },
+    ChangePin {
+        user: String,
+        old_pin: Secret,
+        new_pin: Secret,
+    },
+    Recover {
+        user: String,
+        recovery_code: Secret,
+        password: Secret,
+        new_pin: Secret,
+    },
+    Unenroll {
+        user: String,
+        password: Secret,
+    },
+    UnenrollCommit {
+        user: String,
+    },
+    FaceEnroll {
+        user: String,
+        samples: u32,
+    },
+    FaceRemove {
+        user: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,12 +90,25 @@ pub enum Method {
 pub enum Response {
     Status(Status),
     /// `keyring_secret` is present only for root peers.
-    Authenticated { method: Method, keyring_secret: Option<Secret> },
-    Enrolled { keyring_secret: Secret, recovery_code: Secret },
-    Unenrolling { keyring_secret: Secret },
+    Authenticated {
+        method: Method,
+        keyring_secret: Option<Secret>,
+    },
+    Enrolled {
+        keyring_secret: Secret,
+        recovery_code: Secret,
+    },
+    Unenrolling {
+        keyring_secret: Secret,
+    },
     Ok,
-    Denied { reason: DenyReason, message: String },
-    Error { message: String },
+    Denied {
+        reason: DenyReason,
+        message: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,7 +165,8 @@ pub fn read_message<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -> Res
 }
 
 pub fn write_message<T: Serialize>(stream: &mut impl Write, msg: &T) -> Result<(), Error> {
-    let mut buf = Zeroizing::new(serde_json::to_vec(msg).map_err(|e| Error::Protocol(e.to_string()))?);
+    let mut buf =
+        Zeroizing::new(serde_json::to_vec(msg).map_err(|e| Error::Protocol(e.to_string()))?);
     buf.push(b'\n');
     stream.write_all(&buf)?;
     stream.flush()?;
@@ -139,11 +192,16 @@ mod tests {
 
     #[test]
     fn request_round_trips() {
-        let req = Request::Authenticate { user: "alice".into(), token: Zeroizing::new("1234".into()) };
+        let req = Request::Authenticate {
+            user: "alice".into(),
+            token: Zeroizing::new("1234".into()),
+        };
         let mut buf = Vec::new();
         write_message(&mut buf, &req).unwrap();
         let back: Request = read_message(&mut buf.as_slice()).unwrap();
-        assert!(matches!(back, Request::Authenticate { user, token } if user == "alice" && *token == "1234"));
+        assert!(
+            matches!(back, Request::Authenticate { user, token } if user == "alice" && *token == "1234")
+        );
     }
 
     #[test]

@@ -57,13 +57,20 @@ fn crypt(password: &[u8], setting: &str) -> Option<Zeroizing<String>> {
     // SAFETY: both strings are NUL-terminated and outlive the call; `data`/`size` start null/0 so
     // crypt_ra allocates its own scratch area, which we free below after copying the result out.
     let out = unsafe {
-        crypt_ra(phrase.as_ptr().cast(), setting.as_ptr(), &mut data, &mut size)
+        crypt_ra(
+            phrase.as_ptr().cast(),
+            setting.as_ptr(),
+            &mut data,
+            &mut size,
+        )
     };
     let result = if out.is_null() {
         None
     } else {
         // SAFETY: crypt_ra returned a NUL-terminated string inside `data`, still allocated here.
-        let s = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        let s = unsafe { CStr::from_ptr(out) }
+            .to_string_lossy()
+            .into_owned();
         // A leading '*' is libxcrypt's failure token.
         (!s.starts_with('*')).then(|| Zeroizing::new(s))
     };

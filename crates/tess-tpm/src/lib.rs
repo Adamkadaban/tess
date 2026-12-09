@@ -15,6 +15,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use tss_esapi::Context;
 use tss_esapi::attributes::{ObjectAttributesBuilder, SessionAttributesBuilder};
 use tss_esapi::constants::{CapabilityType, PropertyTag, SessionType, Tss2ResponseCodeKind};
 use tss_esapi::handles::{KeyHandle, ObjectHandle, SessionHandle};
@@ -29,7 +30,6 @@ use tss_esapi::structures::{
 };
 use tss_esapi::tcti_ldr::TctiNameConf;
 use tss_esapi::traits::{Marshall, UnMarshall};
-use tss_esapi::Context;
 use zeroize::Zeroizing;
 
 const DEFAULT_TCTI: &str = "device:/dev/tpmrm0";
@@ -183,7 +183,10 @@ impl Tpm {
     /// Seal `secret` so it can be released only with `auth` while `pcrs` hold their current values.
     pub fn seal(&mut self, secret: &[u8], auth: &[u8], pcrs: &[u8]) -> Result<SealedBlob> {
         if secret.is_empty() || secret.len() > MAX_SEALED_LEN {
-            return Err(Error::Blob(format!("secret length {} out of range", secret.len())));
+            return Err(Error::Blob(format!(
+                "secret length {} out of range",
+                secret.len()
+            )));
         }
         let mut pcrs = pcrs.to_vec();
         pcrs.sort_unstable();
@@ -197,13 +200,23 @@ impl Tpm {
 
         let session = self.hmac_session()?;
         let created = self.ctx.execute_with_session(Some(session), |ctx| {
-            ctx.create(self.primary, template, Some(auth), Some(sensitive), None, None)
+            ctx.create(
+                self.primary,
+                template,
+                Some(auth),
+                Some(sensitive),
+                None,
+                None,
+            )
         });
         self.flush(SessionHandle::from(session).into());
         let created = created.map_err(tpm_err("Create"))?;
 
         Ok(SealedBlob {
-            public: created.out_public.marshall().map_err(tpm_err("marshal public"))?,
+            public: created
+                .out_public
+                .marshall()
+                .map_err(tpm_err("marshal public"))?,
             private: created.out_private.value().to_vec(),
             primary_name,
             pcrs,
@@ -226,9 +239,9 @@ impl Tpm {
             Private::try_from(blob.private.clone()).map_err(|e| Error::Blob(e.to_string()))?;
 
         let session = self.hmac_session()?;
-        let loaded = self.ctx.execute_with_session(Some(session), |ctx| {
-            ctx.load(self.primary, private, public)
-        });
+        let loaded = self
+            .ctx
+            .execute_with_session(Some(session), |ctx| ctx.load(self.primary, private, public));
         self.flush(SessionHandle::from(session).into());
         let object: ObjectHandle = loaded
             .map_err(|e| match rc_kind(&e) {

@@ -112,18 +112,30 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let user = match cli.user {
         Some(u) => u,
-        None => nix::unistd::User::from_uid(nix::unistd::getuid())?
-            .context("cannot resolve current user")?
-            .name,
+        None => {
+            nix::unistd::User::from_uid(nix::unistd::getuid())?
+                .context("cannot resolve current user")?
+                .name
+        }
     };
     let input = Input { stdin: cli.stdin };
     match cli.cmd {
         Cmd::Status { json } => status(&user, json),
-        Cmd::Enroll { pcrs, keyring_password_differs } => enroll(&user, &input, pcrs, keyring_password_differs),
+        Cmd::Enroll {
+            pcrs,
+            keyring_password_differs,
+        } => enroll(&user, &input, pcrs, keyring_password_differs),
         Cmd::ChangePin => {
             let old_pin = input.secret("Current PIN: ")?;
             let new_pin = input.new_pin()?;
-            expect_ok(call(&Request::ChangePin { user, old_pin, new_pin }, TIMEOUT)?)?;
+            expect_ok(call(
+                &Request::ChangePin {
+                    user,
+                    old_pin,
+                    new_pin,
+                },
+                TIMEOUT,
+            )?)?;
             println!("PIN changed.");
             Ok(())
         }
@@ -131,18 +143,32 @@ fn main() -> anyhow::Result<()> {
             let recovery_code = input.secret("Recovery code: ")?;
             let password = input.secret("Login password: ")?;
             let new_pin = input.new_pin()?;
-            expect_ok(call(&Request::Recover { user, recovery_code, password, new_pin }, TIMEOUT)?)?;
+            expect_ok(call(
+                &Request::Recover {
+                    user,
+                    recovery_code,
+                    password,
+                    new_pin,
+                },
+                TIMEOUT,
+            )?)?;
             println!("Recovered: PIN and password re-bound to the current boot state.");
             Ok(())
         }
         Cmd::Unenroll => unenroll(&user, &input),
-        Cmd::Face { cmd: FaceCmd::Enroll { samples } } => {
+        Cmd::Face {
+            cmd: FaceCmd::Enroll { samples },
+        } => {
             println!("Look at the camera; capturing {samples} samples...");
             expect_ok(call(&Request::FaceEnroll { user, samples }, FACE_TIMEOUT)?)?;
-            println!("Face enrolled. It will be offered after you sign in with your PIN or password.");
+            println!(
+                "Face enrolled. It will be offered after you sign in with your PIN or password."
+            );
             Ok(())
         }
-        Cmd::Face { cmd: FaceCmd::Remove } => {
+        Cmd::Face {
+            cmd: FaceCmd::Remove,
+        } => {
             expect_ok(call(&Request::FaceRemove { user }, TIMEOUT)?)?;
             println!("Face removed.");
             Ok(())
@@ -159,25 +185,68 @@ fn status(user: &str, json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     println!("user:            {user}");
-    println!("enrolled:        {}{}", s.enrolled, if s.enrolled && !s.committed { " (not finalized)" } else { "" });
+    println!(
+        "enrolled:        {}{}",
+        s.enrolled,
+        if s.enrolled && !s.committed {
+            " (not finalized)"
+        } else {
+            ""
+        }
+    );
     if s.enrolled {
         println!("bound PCRs:      {:?}", s.pcrs);
-        println!("boot state:      {}", if s.boot_state_ok { "matches enrollment" } else { "CHANGED (run `tessctl recover`)" });
+        println!(
+            "boot state:      {}",
+            if s.boot_state_ok {
+                "matches enrollment"
+            } else {
+                "CHANGED (run `tessctl recover`)"
+            }
+        );
         println!("PIN usable now:  {}", s.pin_available);
-        println!("face:            {}", if s.face_ready { "ready" } else if s.face_enrolled { "enrolled (after PIN/password sign-in)" } else { "not enrolled" });
+        println!(
+            "face:            {}",
+            if s.face_ready {
+                "ready"
+            } else if s.face_enrolled {
+                "enrolled (after PIN/password sign-in)"
+            } else {
+                "not enrolled"
+            }
+        );
     }
     println!("TPM failures:    {}/{}", s.tpm_failures, s.tpm_max_failures);
     Ok(())
 }
 
-fn enroll(user: &str, input: &Input, pcrs: Option<Vec<u8>>, keyring_differs: bool) -> anyhow::Result<()> {
+fn enroll(
+    user: &str,
+    input: &Input,
+    pcrs: Option<Vec<u8>>,
+    keyring_differs: bool,
+) -> anyhow::Result<()> {
     let password = input.secret("Login password: ")?;
-    let keyring_password = if keyring_differs { input.secret("Current login keyring password: ")? } else { password.clone() };
+    let keyring_password = if keyring_differs {
+        input.secret("Current login keyring password: ")?
+    } else {
+        password.clone()
+    };
     let pin = input.new_pin()?;
     let presence = keyring::connect();
 
-    let Response::Enrolled { keyring_secret, recovery_code } =
-        call(&Request::Enroll { user: user.into(), password, pin, pcrs }, TIMEOUT)?
+    let Response::Enrolled {
+        keyring_secret,
+        recovery_code,
+    } = call(
+        &Request::Enroll {
+            user: user.into(),
+            password,
+            pin,
+            pcrs,
+        },
+        TIMEOUT,
+    )?
     else {
         bail!("unexpected response to enroll");
     };
@@ -195,7 +264,9 @@ fn enroll(user: &str, input: &Input, pcrs: Option<Vec<u8>>, keyring_differs: boo
         }
         keyring::Presence::NoSecretService(why) => {
             let _ = call(&Request::EnrollAbort { user: user.into() }, TIMEOUT);
-            bail!("run this inside your desktop session (Secret Service unreachable: {why}); enrollment rolled back");
+            bail!(
+                "run this inside your desktop session (Secret Service unreachable: {why}); enrollment rolled back"
+            );
         }
     }
 
@@ -212,8 +283,13 @@ fn enroll(user: &str, input: &Input, pcrs: Option<Vec<u8>>, keyring_differs: boo
 
 fn unenroll(user: &str, input: &Input) -> anyhow::Result<()> {
     let password = input.secret("Login password: ")?;
-    let Response::Unenrolling { keyring_secret } =
-        call(&Request::Unenroll { user: user.into(), password: password.clone() }, TIMEOUT)?
+    let Response::Unenrolling { keyring_secret } = call(
+        &Request::Unenroll {
+            user: user.into(),
+            password: password.clone(),
+        },
+        TIMEOUT,
+    )?
     else {
         bail!("unexpected response to unenroll");
     };
@@ -223,10 +299,15 @@ fn unenroll(user: &str, input: &Input) -> anyhow::Result<()> {
             .context("could not hand the keyring back to the login password; tess left enrolled")?,
         keyring::Presence::NoLoginKeyring => {}
         keyring::Presence::NoSecretService(why) => {
-            bail!("run this inside your desktop session (Secret Service unreachable: {why}); tess left enrolled")
+            bail!(
+                "run this inside your desktop session (Secret Service unreachable: {why}); tess left enrolled"
+            )
         }
     }
-    expect_ok(call(&Request::UnenrollCommit { user: user.into() }, TIMEOUT)?)?;
+    expect_ok(call(
+        &Request::UnenrollCommit { user: user.into() },
+        TIMEOUT,
+    )?)?;
     println!("Unenrolled. The login keyring uses your login password again.");
     Ok(())
 }

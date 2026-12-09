@@ -28,7 +28,8 @@ pub const PAM_SILENT: c_int = 0x8000;
 
 #[link(name = "pam")]
 unsafe extern "C" {
-    fn pam_get_user(pamh: *mut PamHandle, user: *mut *const c_char, prompt: *const c_char) -> c_int;
+    fn pam_get_user(pamh: *mut PamHandle, user: *mut *const c_char, prompt: *const c_char)
+    -> c_int;
     fn pam_get_item(pamh: *const PamHandle, item_type: c_int, item: *mut *const c_void) -> c_int;
     fn pam_set_item(pamh: *mut PamHandle, item_type: c_int, item: *const c_void) -> c_int;
     fn pam_get_authtok(
@@ -38,7 +39,13 @@ unsafe extern "C" {
         prompt: *const c_char,
     ) -> c_int;
     // pam_info/pam_error are macros in <security/pam_ext.h>; pam_prompt is the exported symbol.
-    fn pam_prompt(pamh: *mut PamHandle, style: c_int, response: *mut *mut c_char, fmt: *const c_char, ...) -> c_int;
+    fn pam_prompt(
+        pamh: *mut PamHandle,
+        style: c_int,
+        response: *mut *mut c_char,
+        fmt: *const c_char,
+        ...
+    ) -> c_int;
 }
 
 pub struct Pam {
@@ -77,7 +84,9 @@ impl Pam {
     }
 
     pub fn rhost(&self) -> Option<String> {
-        self.string_item(PAM_RHOST).map(|s| s.to_string()).filter(|s| !s.is_empty())
+        self.string_item(PAM_RHOST)
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn authtok_item(&self) -> Option<Zeroizing<String>> {
@@ -123,7 +132,15 @@ impl Pam {
         if let Ok(c) = CString::new(msg) {
             // SAFETY: fixed "%s" format with one NUL-terminated argument; message styles take no
             // response, so a null response pointer is permitted.
-            unsafe { pam_prompt(self.h, style, std::ptr::null_mut(), c"%s".as_ptr(), c.as_ptr()) };
+            unsafe {
+                pam_prompt(
+                    self.h,
+                    style,
+                    std::ptr::null_mut(),
+                    c"%s".as_ptr(),
+                    c.as_ptr(),
+                )
+            };
         }
     }
 }

@@ -35,7 +35,13 @@ pub fn seal(code: &[u8], secret: &[u8], uid: u32) -> anyhow::Result<RecoveryBlob
     getrandom::fill(&mut nonce)?;
     let cipher = cipher(code, &salt)?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: secret, aad: &uid.to_le_bytes() })
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: secret,
+                aad: &uid.to_le_bytes(),
+            },
+        )
         .map_err(|_| anyhow::anyhow!("recovery encryption failed"))?;
     Ok(RecoveryBlob {
         salt: STANDARD.encode(salt),
@@ -45,7 +51,11 @@ pub fn seal(code: &[u8], secret: &[u8], uid: u32) -> anyhow::Result<RecoveryBlob
 }
 
 /// `None` on a wrong code (authentication tag mismatch).
-pub fn open(blob: &RecoveryBlob, typed_code: &str, uid: u32) -> anyhow::Result<Option<Zeroizing<Vec<u8>>>> {
+pub fn open(
+    blob: &RecoveryBlob,
+    typed_code: &str,
+    uid: u32,
+) -> anyhow::Result<Option<Zeroizing<Vec<u8>>>> {
     let Some(code) = parse_code(typed_code) else {
         return Ok(None);
     };
@@ -55,7 +65,13 @@ pub fn open(blob: &RecoveryBlob, typed_code: &str, uid: u32) -> anyhow::Result<O
     anyhow::ensure!(nonce.len() == 12, "corrupt recovery nonce");
     let cipher = cipher(&code, &salt)?;
     Ok(cipher
-        .decrypt(Nonce::from_slice(&nonce), Payload { msg: &ciphertext, aad: &uid.to_le_bytes() })
+        .decrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &ciphertext,
+                aad: &uid.to_le_bytes(),
+            },
+        )
         .ok()
         .map(Zeroizing::new))
 }
@@ -133,7 +149,10 @@ mod tests {
     fn recovery_blob_opens_only_with_right_code_and_uid() {
         let (code, raw) = new_code().unwrap();
         let blob = seal(&raw, b"keyring-secret", 1000).unwrap();
-        assert_eq!(open(&blob, &code, 1000).unwrap().unwrap().as_slice(), b"keyring-secret");
+        assert_eq!(
+            open(&blob, &code, 1000).unwrap().unwrap().as_slice(),
+            b"keyring-secret"
+        );
         assert!(open(&blob, &code, 1001).unwrap().is_none());
         let (other, _) = new_code().unwrap();
         assert!(open(&blob, &other, 1000).unwrap().is_none());

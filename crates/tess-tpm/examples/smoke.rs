@@ -45,7 +45,8 @@ fn main() {
     );
     println!("PASS DA counter incremented");
 
-    let reloaded: SealedBlob = serde_json::from_str(&serde_json::to_string(&blob).unwrap()).unwrap();
+    let reloaded: SealedBlob =
+        serde_json::from_str(&serde_json::to_string(&blob).unwrap()).unwrap();
     let out = tpm.unseal(&reloaded, b"correct-pin-hash").unwrap();
     assert_eq!(&out[..], &key[..]);
     println!("PASS serialized blob round-trip");

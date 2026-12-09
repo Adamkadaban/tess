@@ -1,0 +1,82 @@
+//! Frame sources. The pipeline only sees 8-bit IR frames in capture order, starting from a cold
+//! stream (emitter off), exactly as a Windows-Hello-class camera delivers them.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::image::Gray;
+use crate::{Error, Result};
+
+pub trait FrameStream {
+    /// The next frame, or `None` when the source has nothing more before `deadline`.
+    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Gray>>;
+}
+
+pub trait Camera: Send {
+    fn stream(&mut self) -> Result<Box<dyn FrameStream>>;
+}
+
+/// Replays a recorded or synthesized session: a directory of `NNNN.pgm` frames. If `path` is a
+/// symlink it is resolved at the start of every stream, so tests can switch what the "camera sees".
+pub struct MockCamera {
+    path: PathBuf,
+    frame_interval: Option<Duration>,
+}
+
+impl MockCamera {
+    pub fn new(path: impl Into<PathBuf>, realtime_fps: Option<u32>) -> Self {
+        Self {
+            path: path.into(),
+            frame_interval: realtime_fps
+                .filter(|&f| f > 0)
+                .map(|f| Duration::from_secs_f64(1.0 / f64::from(f))),
+        }
+    }
+}
+
+pub fn session_frames(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut frames: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| Error::Camera(format!("{}: {e}", dir.display())))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "pgm"))
+        .collect();
+    frames.sort();
+    Ok(frames)
+}
+
+impl Camera for MockCamera {
+    fn stream(&mut self) -> Result<Box<dyn FrameStream>> {
+        let dir = std::fs::canonicalize(&self.path)
+            .map_err(|e| Error::Camera(format!("mock camera {}: {e}", self.path.display())))?;
+        Ok(Box::new(MockStream {
+            frames: session_frames(&dir)?.into_iter(),
+            interval: self.frame_interval,
+            next_due: Instant::now(),
+        }))
+    }
+}
+
+struct MockStream {
+    frames: std::vec::IntoIter<PathBuf>,
+    interval: Option<Duration>,
+    next_due: Instant,
+}
+
+impl FrameStream for MockStream {
+    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Gray>> {
+        if let Some(iv) = self.interval {
+            if self.next_due > deadline {
+                return Ok(None);
+            }
+            let now = Instant::now();
+            if self.next_due > now {
+                std::thread::sleep(self.next_due - now);
+            }
+            self.next_due += iv;
+        }
+        match self.frames.next() {
+            Some(p) => Gray::read_pgm(&p).map(Some),
+            None => Ok(None),
+        }
+    }
+}

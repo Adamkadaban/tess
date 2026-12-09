@@ -61,10 +61,17 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
         return PAM_IGNORE;
     };
     // A TPM PIN proves presence at this machine; it is not offered to remote logins.
-    if pam.rhost().is_some_and(|h| h != "localhost" && h != "::1" && h != "127.0.0.1") {
+    if pam
+        .rhost()
+        .is_some_and(|h| h != "localhost" && h != "::1" && h != "127.0.0.1")
+    {
         return PAM_IGNORE;
     }
-    let status = match call_at(&opts.socket, &Request::Status { user: user.clone() }, opts.status_timeout) {
+    let status = match call_at(
+        &opts.socket,
+        &Request::Status { user: user.clone() },
+        opts.status_timeout,
+    ) {
         Ok(Response::Status(s)) if s.enrolled => s,
         _ => return PAM_IGNORE,
     };
@@ -73,23 +80,43 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
         if !silent {
             pam.info("Looking for you...");
         }
-        match call_at(&opts.socket, &Request::Face { user: user.clone() }, opts.face_timeout) {
+        match call_at(
+            &opts.socket,
+            &Request::Face { user: user.clone() },
+            opts.face_timeout,
+        ) {
             Ok(Response::Authenticated { .. }) => return PAM_SUCCESS,
-            Ok(Response::Denied { message, .. }) if !silent => pam.info(&format!("Face: {message}")),
+            Ok(Response::Denied { message, .. }) if !silent => {
+                pam.info(&format!("Face: {message}"))
+            }
             _ => {}
         }
     }
 
-    let prompt = if status.pin_available && status.boot_state_ok { "PIN or password: " } else { "Password: " };
+    let prompt = if status.pin_available && status.boot_state_ok {
+        "PIN or password: "
+    } else {
+        "Password: "
+    };
     let Some(token) = pam.get_authtok(prompt) else {
         return PAM_IGNORE;
     };
     let request = Request::Authenticate { user, token };
     match call_at(&opts.socket, &request, opts.auth_timeout) {
-        Ok(Response::Authenticated { keyring_secret: Some(secret), .. }) => {
-            if pam.set_authtok(&secret) { PAM_SUCCESS } else { PAM_IGNORE }
+        Ok(Response::Authenticated {
+            keyring_secret: Some(secret),
+            ..
+        }) => {
+            if pam.set_authtok(&secret) {
+                PAM_SUCCESS
+            } else {
+                PAM_IGNORE
+            }
         }
-        Ok(Response::Denied { reason: DenyReason::WrongCredential, .. }) => PAM_AUTH_ERR,
+        Ok(Response::Denied {
+            reason: DenyReason::WrongCredential,
+            ..
+        }) => PAM_AUTH_ERR,
         Ok(Response::Denied { message, .. }) => {
             if !silent {
                 pam.error(&format!("TPM unlock unavailable: {message}"));
@@ -104,14 +131,22 @@ fn chauthtok(pam: &Pam, opts: &Options, flags: c_int) -> c_int {
     if flags & PAM_UPDATE_AUTHTOK == 0 {
         return PAM_IGNORE;
     }
-    let (Some(user), Some(old), Some(new)) = (pam.user(), pam.old_authtok_item(), pam.authtok_item()) else {
+    let (Some(user), Some(old), Some(new)) =
+        (pam.user(), pam.old_authtok_item(), pam.authtok_item())
+    else {
         return PAM_IGNORE;
     };
     let request = Request::PasswordChanged { user, old, new };
     match call_at(&opts.socket, &request, opts.auth_timeout) {
-        Ok(Response::Ok) | Ok(Response::Denied { reason: DenyReason::NotEnrolled, .. }) => {}
+        Ok(Response::Ok)
+        | Ok(Response::Denied {
+            reason: DenyReason::NotEnrolled,
+            ..
+        }) => {}
         Ok(Response::Denied { message, .. }) | Ok(Response::Error { message }) => {
-            pam.error(&format!("tess: TPM password binding not updated: {message}"));
+            pam.error(&format!(
+                "tess: TPM password binding not updated: {message}"
+            ));
         }
         _ => pam.error("tess: TPM password binding not updated (tessd unavailable)"),
     }
@@ -120,7 +155,12 @@ fn chauthtok(pam: &Pam, opts: &Options, flags: c_int) -> c_int {
 }
 
 /// Shared entry wrapper: never let a panic unwind into the host process (gdm, sudo, sshd).
-fn entry(pamh: *mut PamHandle, argc: c_int, argv: *const *const c_char, f: impl FnOnce(&Pam, &Options) -> c_int) -> c_int {
+fn entry(
+    pamh: *mut PamHandle,
+    argc: c_int,
+    argv: *const *const c_char,
+    f: impl FnOnce(&Pam, &Options) -> c_int,
+) -> c_int {
     catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[allow(unsafe_code)]
         // SAFETY: libpam passes a valid handle and argv for the duration of this call.
@@ -135,37 +175,69 @@ fn entry(pamh: *mut PamHandle, argc: c_int, argv: *const *const c_char, f: impl 
 
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub extern "C" fn pam_sm_authenticate(pamh: *mut PamHandle, flags: c_int, argc: c_int, argv: *const *const c_char) -> c_int {
-    entry(pamh, argc, argv, |pam, opts| authenticate(pam, opts, flags & PAM_SILENT != 0))
+pub extern "C" fn pam_sm_authenticate(
+    pamh: *mut PamHandle,
+    flags: c_int,
+    argc: c_int,
+    argv: *const *const c_char,
+) -> c_int {
+    entry(pamh, argc, argv, |pam, opts| {
+        authenticate(pam, opts, flags & PAM_SILENT != 0)
+    })
 }
 
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub extern "C" fn pam_sm_setcred(_: *mut PamHandle, _: c_int, _: c_int, _: *const *const c_char) -> c_int {
+pub extern "C" fn pam_sm_setcred(
+    _: *mut PamHandle,
+    _: c_int,
+    _: c_int,
+    _: *const *const c_char,
+) -> c_int {
     PAM_IGNORE
 }
 
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub extern "C" fn pam_sm_chauthtok(pamh: *mut PamHandle, flags: c_int, argc: c_int, argv: *const *const c_char) -> c_int {
+pub extern "C" fn pam_sm_chauthtok(
+    pamh: *mut PamHandle,
+    flags: c_int,
+    argc: c_int,
+    argv: *const *const c_char,
+) -> c_int {
     entry(pamh, argc, argv, |pam, opts| chauthtok(pam, opts, flags))
 }
 
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub extern "C" fn pam_sm_acct_mgmt(_: *mut PamHandle, _: c_int, _: c_int, _: *const *const c_char) -> c_int {
+pub extern "C" fn pam_sm_acct_mgmt(
+    _: *mut PamHandle,
+    _: c_int,
+    _: c_int,
+    _: *const *const c_char,
+) -> c_int {
     PAM_IGNORE
 }
 
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub extern "C" fn pam_sm_open_session(_: *mut PamHandle, _: c_int, _: c_int, _: *const *const c_char) -> c_int {
+pub extern "C" fn pam_sm_open_session(
+    _: *mut PamHandle,
+    _: c_int,
+    _: c_int,
+    _: *const *const c_char,
+) -> c_int {
     PAM_IGNORE
 }
 
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub extern "C" fn pam_sm_close_session(_: *mut PamHandle, _: c_int, _: c_int, _: *const *const c_char) -> c_int {
+pub extern "C" fn pam_sm_close_session(
+    _: *mut PamHandle,
+    _: c_int,
+    _: c_int,
+    _: *const *const c_char,
+) -> c_int {
     PAM_IGNORE
 }
 
