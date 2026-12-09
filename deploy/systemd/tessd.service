@@ -1,0 +1,55 @@
+[Unit]
+Description=tess TPM credential daemon
+Documentation=https://github.com/Adamkadaban/LinuxTPMKeyring-v2
+After=tpm2.target
+Wants=tpm2.target
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/tess/tessd
+Restart=on-failure
+RestartSec=1
+
+RuntimeDirectory=tess
+RuntimeDirectoryMode=0755
+StateDirectory=tess
+StateDirectoryMode=0700
+UMask=0077
+
+# Holds the unsealed keyring secret transiently: keep it out of swap and core dumps.
+LimitMEMLOCK=infinity
+LimitCORE=0
+
+# Root only for file ownership (/etc/shadow, /dev/tpmrm0, /var/lib/tess); no capabilities at all.
+CapabilityBoundingSet=
+AmbientCapabilities=
+# /dev/tpmrm0 is tss:tss 0660 (tpm-udev); without CAP_DAC_OVERRIDE root needs the group.
+SupplementaryGroups=tss
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @swap @reboot @raw-io @module @debug @obsolete @cpu-emulation
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+DeviceAllow=char-video4linux rw
+
+[Install]
+WantedBy=multi-user.target

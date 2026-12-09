@@ -1,0 +1,13 @@
+[package]
+name = "tess-proto"
+description = "Wire protocol between pam_tess / tessctl and tessd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true

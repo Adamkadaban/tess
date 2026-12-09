@@ -1,0 +1,11 @@
+Name: tess: TPM-backed PIN, face, and keyring unlock
+Default: yes
+Priority: 384
+Auth-Type: Primary
+Auth:
+	[success=end default=ignore]	pam_tess.so face
+Auth-Initial:
+	[success=end default=ignore]	pam_tess.so face
+Password-Type: Additional
+Password:
+	optional	pam_tess.so

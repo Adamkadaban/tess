@@ -1,0 +1,120 @@
+//! tessd: the only process that talks to the TPM. Listens on `/run/tess/tessd.sock` and serves one
+//! request per connection, authorizing by `SO_PEERCRED`.
+
+#![deny(unsafe_code)]
+
+mod engine;
+mod face;
+mod harden;
+mod recovery;
+mod shadow;
+mod store;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Context as _;
+use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+use tess_proto::{Request, Response, read_message, write_message};
+
+use crate::engine::Engine;
+use crate::store::Store;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const STATE_DIR: &str = "/var/lib/tess";
+
+fn main() -> anyhow::Result<()> {
+    harden::apply();
+    let socket = PathBuf::from(std::env::var("TESS_SOCKET").unwrap_or_else(|_| tess_proto::SOCKET_PATH.into()));
+    let state_dir = PathBuf::from(std::env::var("TESS_STATE_DIR").unwrap_or_else(|_| STATE_DIR.into()));
+    let store = Store::new(&state_dir).context("open state directory")?;
+    let engine = Arc::new(Mutex::new(Engine::new(store, None)));
+    let listener = bind(&socket)?;
+    eprintln!("tessd: listening on {}", socket.display());
+
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => {
+                let engine = Arc::clone(&engine);
+                std::thread::spawn(move || {
+                    if let Err(e) = serve(stream, &engine) {
+                        eprintln!("tessd: connection error: {e:#}");
+                    }
+                });
+            }
+            Err(e) => eprintln!("tessd: accept failed: {e}"),
+        }
+    }
+    Ok(())
+}
+
+fn bind(path: &Path) -> anyhow::Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("remove stale socket"),
+    }
+    let listener = UnixListener::bind(path).context("bind socket")?;
+    // World-connectable on purpose: every request is authorized by the peer's kernel credentials.
+    fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
+    Ok(listener)
+}
+
+fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let peer = getsockopt(&stream, PeerCredentials)?;
+    let request: Request = match read_message(&mut stream) {
+        Ok(r) => r,
+        Err(e) => {
+            write_message(&mut stream, &Response::Error { message: format!("bad request: {e}") })?;
+            return Ok(());
+        }
+    };
+    let op = op_name(&request);
+    let response = {
+        let mut engine = engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.handle(peer.uid(), request)
+    };
+    eprintln!("tessd: uid={} pid={} op={op} -> {}", peer.uid(), peer.pid(), outcome(&response));
+    write_message(&mut stream, &response)?;
+    Ok(())
+}
+
+fn op_name(r: &Request) -> &'static str {
+    match r {
+        Request::Status { .. } => "status",
+        Request::Authenticate { .. } => "authenticate",
+        Request::PasswordChanged { .. } => "password_changed",
+        Request::Face { .. } => "face",
+        Request::Enroll { .. } => "enroll",
+        Request::EnrollCommit { .. } => "enroll_commit",
+        Request::EnrollAbort { .. } => "enroll_abort",
+        Request::ChangePin { .. } => "change_pin",
+        Request::Recover { .. } => "recover",
+        Request::Unenroll { .. } => "unenroll",
+        Request::UnenrollCommit { .. } => "unenroll_commit",
+        Request::FaceEnroll { .. } => "face_enroll",
+        Request::FaceRemove { .. } => "face_remove",
+    }
+}
+
+/// Audit line content: outcome only, never secrets.
+fn outcome(r: &Response) -> String {
+    match r {
+        Response::Status(_) => "status".into(),
+        Response::Authenticated { method, .. } => format!("authenticated via {method:?}"),
+        Response::Enrolled { .. } => "enrolled".into(),
+        Response::Unenrolling { .. } => "unenrolling".into(),
+        Response::Ok => "ok".into(),
+        Response::Denied { reason, .. } => format!("denied ({reason:?})"),
+        Response::Error { message } => format!("error ({message})"),
+    }
+}

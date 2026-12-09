@@ -1,0 +1,25 @@
+[package]
+name = "tessd"
+description = "tess daemon: sole owner of the TPM; releases the keyring secret to PAM after PIN/password"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tess-tpm.workspace = true
+tess-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+zeroize.workspace = true
+sha2.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+subtle.workspace = true
+nix.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true

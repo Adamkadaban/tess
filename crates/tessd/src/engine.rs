@@ -1,0 +1,510 @@
+//! Request handling. Every decision about who may do what lives here and is keyed off the peer uid
+//! the kernel reported for the socket, never off message contents.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use tess_proto::{DenyReason, Method, Request, Response, Secret, Status};
+use tess_tpm::{Error as TpmError, Tpm};
+use zeroize::Zeroizing;
+
+use crate::face::{FaceEngine, FaceError};
+use crate::store::{STATE_VERSION, Store, UserState};
+use crate::{recovery, shadow};
+
+pub const DEFAULT_PCRS: &[u8] = &[7];
+const PIN_MIN: usize = 4;
+const PIN_MAX: usize = 16;
+
+pub struct Engine {
+    store: Store,
+    tpm: Option<Tpm>,
+    face: Option<Box<dyn FaceEngine>>,
+    /// Users who proved PIN or password since tessd started (i.e. this boot). Face is only
+    /// accepted for them, so a cold boot always needs a knowledge factor that the TPM checks.
+    established: HashMap<u32, Instant>,
+}
+
+fn deny(reason: DenyReason, message: impl Into<String>) -> Response {
+    Response::Denied { reason, message: message.into() }
+}
+
+fn error(message: impl std::fmt::Display) -> Response {
+    Response::Error { message: message.to_string() }
+}
+
+/// Distinct TPM authValues per factor and per user, fixed-length regardless of input length.
+fn auth_value(kind: &str, uid: u32, secret: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(format!("tess-v2/authvalue/{kind}").as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(&uid.to_le_bytes());
+    mac.update(secret);
+    Zeroizing::new(mac.finalize().into_bytes().to_vec())
+}
+
+fn keyring_secret(key: &[u8]) -> Secret {
+    let mut s = Zeroizing::new(String::with_capacity(key.len() * 2));
+    for b in key {
+        s.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
+        s.push(char::from(b"0123456789abcdef"[usize::from(b & 15)]));
+    }
+    s
+}
+
+/// Digits only: a mistyped password (almost never all digits) is then never sent to the TPM as a
+/// PIN guess, which matters when the TPM allows as few as three failures.
+pub fn valid_pin(pin: &str) -> bool {
+    (PIN_MIN..=PIN_MAX).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn map_tpm(e: TpmError) -> Response {
+    match e {
+        TpmError::WrongAuth => deny(DenyReason::WrongCredential, "incorrect PIN"),
+        TpmError::Lockout => deny(DenyReason::TpmLockout, "TPM is locked out after too many failures"),
+        TpmError::BootStateChanged => deny(
+            DenyReason::BootStateChanged,
+            "boot state changed since enrollment; run `tessctl recover`",
+        ),
+        TpmError::PrimaryMismatch => deny(DenyReason::TpmMismatch, "TPM identity changed since enrollment"),
+        other => error(other),
+    }
+}
+
+impl Engine {
+    pub fn new(store: Store, face: Option<Box<dyn FaceEngine>>) -> Self {
+        Self { store, tpm: None, face, established: HashMap::new() }
+    }
+
+    fn tpm(&mut self) -> Result<&mut Tpm, Response> {
+        if self.tpm.is_none() {
+            self.tpm = Some(Tpm::open().map_err(|e| error(format!("cannot open TPM: {e}")))?);
+        }
+        Ok(self.tpm.as_mut().expect("just opened"))
+    }
+
+    /// Drop the connection after a non-policy TPM fault so the next request reconnects cleanly.
+    fn tpm_call<T>(&mut self, f: impl FnOnce(&mut Tpm) -> tess_tpm::Result<T>) -> Result<T, Response> {
+        let result = f(self.tpm()?);
+        if let Err(TpmError::Tpm { .. }) = &result {
+            self.tpm = None;
+        }
+        result.map_err(map_tpm)
+    }
+
+    pub fn handle(&mut self, peer_uid: u32, request: Request) -> Response {
+        match self.dispatch(peer_uid, request) {
+            Ok(r) | Err(r) => r,
+        }
+    }
+
+    fn dispatch(&mut self, peer: u32, request: Request) -> Result<Response, Response> {
+        match request {
+            Request::Status { user } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                self.status(uid).map(Response::Status)
+            }
+            Request::Authenticate { user, token } => {
+                let uid = self.authorize(peer, &user, Access::RootOnly)?;
+                self.authenticate(uid, &user, &token)
+            }
+            Request::PasswordChanged { user, old, new } => {
+                let uid = self.authorize(peer, &user, Access::RootOnly)?;
+                self.password_changed(uid, &user, &old, &new)
+            }
+            Request::Face { user } => {
+                let uid = self.authorize(peer, &user, Access::RootOnly)?;
+                self.face_verify(uid)
+            }
+            Request::Enroll { user, password, pin, pcrs } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                self.enroll(uid, &user, &password, &pin, pcrs)
+            }
+            Request::EnrollCommit { user } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                let mut state = self.require_state(uid)?;
+                state.committed = true;
+                self.save(&state)?;
+                Ok(Response::Ok)
+            }
+            Request::EnrollAbort { user } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                let state = self.require_state(uid)?;
+                if state.committed {
+                    return Err(deny(DenyReason::NotPermitted, "enrollment already committed; use unenroll"));
+                }
+                self.store.remove(uid).map_err(error)?;
+                Ok(Response::Ok)
+            }
+            Request::ChangePin { user, old_pin, new_pin } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                self.change_pin(uid, &old_pin, &new_pin)
+            }
+            Request::Recover { user, recovery_code, password, new_pin } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                self.recover(uid, &user, &recovery_code, &password, &new_pin)
+            }
+            Request::Unenroll { user, password } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                self.unenroll(uid, &user, &password)
+            }
+            Request::UnenrollCommit { user } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                let state = self.require_state(uid)?;
+                if !state.unenrolling {
+                    return Err(deny(DenyReason::NotPermitted, "no unenroll in progress"));
+                }
+                self.store.remove(uid).map_err(error)?;
+                self.established.remove(&uid);
+                Ok(Response::Ok)
+            }
+            Request::FaceEnroll { user, samples } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                self.face_enroll(uid, samples)
+            }
+            Request::FaceRemove { user } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                let mut state = self.require_state(uid)?;
+                state.face = None;
+                self.save(&state)?;
+                Ok(Response::Ok)
+            }
+        }
+    }
+
+    fn authorize(&self, peer: u32, user: &str, access: Access) -> Result<u32, Response> {
+        let uid = nix::unistd::User::from_name(user)
+            .ok()
+            .flatten()
+            .map(|u| u.uid.as_raw())
+            .ok_or_else(|| deny(DenyReason::BadRequest, "unknown user"))?;
+        let allowed = match access {
+            Access::RootOnly => peer == 0,
+            Access::SelfOrRoot => peer == 0 || peer == uid,
+        };
+        if allowed {
+            Ok(uid)
+        } else {
+            Err(deny(DenyReason::NotPermitted, "caller may not perform this operation for that user"))
+        }
+    }
+
+    fn require_state(&self, uid: u32) -> Result<UserState, Response> {
+        self.store
+            .load(uid)
+            .map_err(error)?
+            .ok_or_else(|| deny(DenyReason::NotEnrolled, "user is not enrolled"))
+    }
+
+    fn save(&self, state: &UserState) -> Result<(), Response> {
+        self.store.save(state).map_err(error)
+    }
+
+    fn status(&mut self, uid: u32) -> Result<Status, Response> {
+        let state = self.store.load(uid).map_err(error)?;
+        let lockout = self.tpm_call(|t| t.lockout_state())?;
+        let (boot_state_ok, pcrs) = match &state {
+            Some(s) => {
+                let digest = self.tpm_call(|t| t.pcr_digest(&s.pcrs))?;
+                (digest == s.pin.pcr_digest, s.pcrs.clone())
+            }
+            None => (true, Vec::new()),
+        };
+        let face_enrolled = state.as_ref().is_some_and(|s| s.face.is_some());
+        Ok(Status {
+            enrolled: state.is_some(),
+            committed: state.as_ref().is_some_and(|s| s.committed),
+            pcrs,
+            boot_state_ok,
+            tpm_failures: lockout.counter,
+            tpm_max_failures: lockout.max_auth_fail,
+            pin_available: pin_attempt_allowed(&lockout),
+            face_enrolled,
+            face_ready: face_enrolled && self.face.is_some() && self.established.contains_key(&uid),
+        })
+    }
+
+    fn authenticate(&mut self, uid: u32, user: &str, token: &str) -> Result<Response, Response> {
+        let state = self.require_state(uid)?;
+        if shadow::verify(user, token.as_bytes()) {
+            let blob = self.password_binding(&state, user)?;
+            let auth = auth_value("password", uid, token.as_bytes());
+            let key = self.tpm_call(|t| t.unseal(blob, &auth))?;
+            self.established.insert(uid, Instant::now());
+            return Ok(Response::Authenticated {
+                method: Method::Password,
+                keyring_secret: Some(keyring_secret(&key)),
+            });
+        }
+        if !valid_pin(token) {
+            return Err(deny(DenyReason::WrongCredential, "incorrect PIN or password"));
+        }
+        let lockout = self.tpm_call(|t| t.lockout_state())?;
+        if !pin_attempt_allowed(&lockout) {
+            return Err(deny(
+                DenyReason::PinThrottled,
+                "too many failed PIN attempts; use your password",
+            ));
+        }
+        let auth = auth_value("pin", uid, token.as_bytes());
+        let key = self.tpm_call(|t| t.unseal(&state.pin, &auth))?;
+        self.established.insert(uid, Instant::now());
+        Ok(Response::Authenticated { method: Method::Pin, keyring_secret: Some(keyring_secret(&key)) })
+    }
+
+    /// Runs after pam_unix updated shadow, so `new` must already verify and the binding's recorded
+    /// hash is the *previous* one. `old` is then known-good for the binding without a TPM guess.
+    fn password_changed(&mut self, uid: u32, user: &str, old: &str, new: &str) -> Result<Response, Response> {
+        let mut state = self.require_state(uid)?;
+        if !shadow::verify(user, new.as_bytes()) {
+            return Err(deny(DenyReason::WrongCredential, "new password does not match shadow"));
+        }
+        let blob = state
+            .password
+            .clone()
+            .ok_or_else(|| deny(DenyReason::NotEnrolled, "no password binding"))?;
+        if !shadow::hash_matches(&state.password_hash, old.as_bytes()) {
+            return Err(deny(
+                DenyReason::WrongCredential,
+                "old password does not match the bound password; run `tessctl recover`",
+            ));
+        }
+        let key = self.tpm_call(|t| t.unseal(&blob, &auth_value("password", uid, old.as_bytes())))?;
+        let new_auth = auth_value("password", uid, new.as_bytes());
+        let pcrs = state.pcrs.clone();
+        state.password = Some(self.tpm_call(|t| t.seal(&key, &new_auth, &pcrs))?);
+        state.password_hash = current_hash(user)?;
+        self.save(&state)?;
+        Ok(Response::Ok)
+    }
+
+    fn password_binding<'a>(&self, state: &'a UserState, user: &str) -> Result<&'a tess_tpm::SealedBlob, Response> {
+        let blob = state
+            .password
+            .as_ref()
+            .ok_or_else(|| deny(DenyReason::NotEnrolled, "no password binding; run `tessctl recover`"))?;
+        if current_hash(user)? != state.password_hash {
+            return Err(deny(
+                DenyReason::NotEnrolled,
+                "password changed outside tess; run `tessctl recover` to rebind it",
+            ));
+        }
+        Ok(blob)
+    }
+
+    fn enroll(
+        &mut self,
+        uid: u32,
+        user: &str,
+        password: &str,
+        pin: &str,
+        pcrs: Option<Vec<u8>>,
+    ) -> Result<Response, Response> {
+        if let Some(existing) = self.store.load(uid).map_err(error)? {
+            if existing.committed {
+                return Err(deny(DenyReason::NotPermitted, "already enrolled; unenroll first"));
+            }
+        }
+        if !shadow::verify(user, password.as_bytes()) {
+            return Err(deny(DenyReason::WrongCredential, "login password is incorrect"));
+        }
+        if !valid_pin(pin) {
+            return Err(deny(DenyReason::BadRequest, format!("PIN must be {PIN_MIN}-{PIN_MAX} digits")));
+        }
+        let pcrs = pcrs.unwrap_or_else(|| DEFAULT_PCRS.to_vec());
+        if pcrs.iter().any(|&p| p > 23) {
+            return Err(deny(DenyReason::BadRequest, "PCR index out of range"));
+        }
+        let key = self.tpm_call(|t| t.random_key())?;
+        let pin_auth = auth_value("pin", uid, pin.as_bytes());
+        let pw_auth = auth_value("password", uid, password.as_bytes());
+        let pin_blob = self.tpm_call(|t| t.seal(&key, &pin_auth, &pcrs))?;
+        let pw_blob = self.tpm_call(|t| t.seal(&key, &pw_auth, &pcrs))?;
+        // Prove both bindings before anything depends on them. The password path cannot cost a DA
+        // attempt here because shadow already confirmed the password.
+        let check = self.tpm_call(|t| t.unseal(&pw_blob, &pw_auth))?;
+        if check.as_slice() != key.as_slice() {
+            return Err(error("sealed secret did not round-trip"));
+        }
+        let (code, raw_code) = recovery::new_code().map_err(error)?;
+        let recovery = recovery::seal(&raw_code, &key, uid).map_err(error)?;
+        let state = UserState {
+            version: STATE_VERSION,
+            uid,
+            user: user.to_string(),
+            committed: false,
+            pcrs: pin_blob.pcrs.clone(),
+            pin: pin_blob,
+            password: Some(pw_blob),
+            password_hash: current_hash(user)?,
+            recovery,
+            face: None,
+            unenrolling: false,
+        };
+        self.save(&state)?;
+        self.established.insert(uid, Instant::now());
+        Ok(Response::Enrolled { keyring_secret: keyring_secret(&key), recovery_code: code })
+    }
+
+    fn change_pin(&mut self, uid: u32, old_pin: &str, new_pin: &str) -> Result<Response, Response> {
+        let mut state = self.require_state(uid)?;
+        if !valid_pin(new_pin) {
+            return Err(deny(DenyReason::BadRequest, format!("PIN must be {PIN_MIN}-{PIN_MAX} digits")));
+        }
+        if !valid_pin(old_pin) {
+            return Err(deny(DenyReason::WrongCredential, "incorrect PIN"));
+        }
+        let lockout = self.tpm_call(|t| t.lockout_state())?;
+        if !pin_attempt_allowed(&lockout) {
+            return Err(deny(DenyReason::PinThrottled, "too many failed PIN attempts; try later or recover"));
+        }
+        let blob = state.pin.clone();
+        let key = self.tpm_call(|t| t.unseal(&blob, &auth_value("pin", uid, old_pin.as_bytes())))?;
+        let pcrs = state.pcrs.clone();
+        let new_auth = auth_value("pin", uid, new_pin.as_bytes());
+        state.pin = self.tpm_call(|t| t.seal(&key, &new_auth, &pcrs))?;
+        self.save(&state)?;
+        Ok(Response::Ok)
+    }
+
+    /// Re-seals both bindings to the *current* boot state, which is how a legitimate firmware or
+    /// Secure Boot change is accepted.
+    fn recover(
+        &mut self,
+        uid: u32,
+        user: &str,
+        code: &str,
+        password: &str,
+        new_pin: &str,
+    ) -> Result<Response, Response> {
+        let mut state = self.require_state(uid)?;
+        if !shadow::verify(user, password.as_bytes()) {
+            return Err(deny(DenyReason::WrongCredential, "login password is incorrect"));
+        }
+        if !valid_pin(new_pin) {
+            return Err(deny(DenyReason::BadRequest, format!("PIN must be {PIN_MIN}-{PIN_MAX} digits")));
+        }
+        let key = recovery::open(&state.recovery, code, uid)
+            .map_err(error)?
+            .ok_or_else(|| deny(DenyReason::WrongCredential, "recovery code is incorrect"))?;
+        let pcrs = state.pcrs.clone();
+        let pin_auth = auth_value("pin", uid, new_pin.as_bytes());
+        let pw_auth = auth_value("password", uid, password.as_bytes());
+        state.pin = self.tpm_call(|t| t.seal(&key, &pin_auth, &pcrs))?;
+        state.password = Some(self.tpm_call(|t| t.seal(&key, &pw_auth, &pcrs))?);
+        state.password_hash = current_hash(user)?;
+        state.committed = true;
+        self.save(&state)?;
+        Ok(Response::Ok)
+    }
+
+    fn unenroll(&mut self, uid: u32, user: &str, password: &str) -> Result<Response, Response> {
+        let mut state = self.require_state(uid)?;
+        if !shadow::verify(user, password.as_bytes()) {
+            return Err(deny(DenyReason::WrongCredential, "login password is incorrect"));
+        }
+        let blob = self.password_binding(&state, user)?.clone();
+        let key = self.tpm_call(|t| t.unseal(&blob, &auth_value("password", uid, password.as_bytes())))?;
+        state.unenrolling = true;
+        self.save(&state)?;
+        Ok(Response::Unenrolling { keyring_secret: keyring_secret(&key) })
+    }
+
+    fn face_enroll(&mut self, uid: u32, samples: u32) -> Result<Response, Response> {
+        let mut state = self.require_state(uid)?;
+        if !self.established.contains_key(&uid) {
+            return Err(deny(
+                DenyReason::FaceNotEstablished,
+                "authenticate with PIN or password first (log in again)",
+            ));
+        }
+        let engine = self
+            .face
+            .as_mut()
+            .ok_or_else(|| deny(DenyReason::FaceUnavailable, "no face engine configured"))?;
+        let template = engine.enroll(samples.clamp(3, 20)).map_err(face_response)?;
+        state.face = Some(template);
+        self.save(&state)?;
+        Ok(Response::Ok)
+    }
+
+    fn face_verify(&mut self, uid: u32) -> Result<Response, Response> {
+        let state = self.require_state(uid)?;
+        let template = state
+            .face
+            .as_ref()
+            .ok_or_else(|| deny(DenyReason::FaceUnavailable, "face not enrolled"))?;
+        if !self.established.contains_key(&uid) {
+            return Err(deny(DenyReason::FaceNotEstablished, "PIN or password required after restart"));
+        }
+        let engine = self
+            .face
+            .as_mut()
+            .ok_or_else(|| deny(DenyReason::FaceUnavailable, "no face engine configured"))?;
+        engine.verify(template).map_err(face_response)?;
+        Ok(Response::Authenticated { method: Method::Face, keyring_secret: None })
+    }
+}
+
+fn current_hash(user: &str) -> Result<String, Response> {
+    shadow::shadow_hash(user)
+        .map(|h| h.to_string())
+        .ok_or_else(|| error("cannot read the user's shadow entry"))
+}
+
+fn face_response(e: FaceError) -> Response {
+    match e {
+        FaceError::NoMatch => deny(DenyReason::FaceNoMatch, e.to_string()),
+        FaceError::Unavailable(m) => deny(DenyReason::FaceUnavailable, m),
+        FaceError::Other(m) => error(m),
+    }
+}
+
+/// Keep at least one TPM authorization in reserve so the (shadow-verified, never wrong) password
+/// path can always still release the keyring secret.
+fn pin_attempt_allowed(l: &tess_tpm::LockoutState) -> bool {
+    l.max_auth_fail == 0 || l.counter + 1 < l.max_auth_fail
+}
+
+#[derive(Clone, Copy)]
+enum Access {
+    RootOnly,
+    SelfOrRoot,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_policy() {
+        assert!(valid_pin("1234"));
+        assert!(valid_pin("0123456789012345"));
+        assert!(!valid_pin("123"));
+        assert!(!valid_pin("12345678901234567"));
+        assert!(!valid_pin("hunter22"));
+        assert!(!valid_pin("12 34"));
+    }
+
+    #[test]
+    fn auth_values_are_domain_separated() {
+        assert_ne!(*auth_value("pin", 1000, b"1234"), *auth_value("password", 1000, b"1234"));
+        assert_ne!(*auth_value("pin", 1000, b"1234"), *auth_value("pin", 1001, b"1234"));
+        assert_eq!(auth_value("pin", 1000, b"1234").len(), 32);
+    }
+
+    #[test]
+    fn pin_reserve_keeps_one_attempt() {
+        let l = |counter, max| tess_tpm::LockoutState { counter, max_auth_fail: max, interval_secs: 0, recovery_secs: 0 };
+        assert!(pin_attempt_allowed(&l(0, 3)));
+        assert!(pin_attempt_allowed(&l(1, 3)));
+        assert!(!pin_attempt_allowed(&l(2, 3)));
+        assert!(pin_attempt_allowed(&l(5, 0)));
+    }
+
+    #[test]
+    fn keyring_secret_is_lower_hex() {
+        assert_eq!(keyring_secret(&[0x00, 0xab, 0xff]).as_str(), "00abff");
+    }
+}
