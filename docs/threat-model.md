@@ -104,12 +104,14 @@ Face is a **re-authentication convenience**, not a credential:
   sudo, or polkit after a PIN or password sign-in this boot. After a reboot (or `tessd` restart) the
   first sign-in must be the PIN or password, because that is the moment `K` is needed.
 - After 5 consecutive face failures, face is disabled until the next PIN or password sign-in.
+- In the mock evaluation another person was accepted in 2 of 10,000 attempts (about 1 in 1,000
+  per PIN sign-in with the attempt limit). That is far weaker than a PIN.
 - Windows Hello's face path runs inside VBS with a protected camera link (Enhanced Sign-in
   Security). External cameras such as the Logitech Brio are excluded from that even on Windows.
   On Linux the camera frames and the matcher run in ordinary root userspace.
 - Presentation attacks: a phone screen, a visible-light photo print, and an empty scene were
   rejected in 100% of evaluated sessions. A print of a near-infrared photo of the user was accepted
-  in 8.9% of held-out attempts in the mock evaluation (see `docs/face-evaluation.md`). There is no
+  in 10.6% of held-out attempts in the mock evaluation (see `docs/face-evaluation.md`). There is no
   depth sensor, so a determined attacker with a good NIR print or a mask may succeed. This is why
   face is limited to re-authentication after a knowledge-factor sign-in.
 

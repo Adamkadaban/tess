@@ -54,18 +54,27 @@ Detection rate was 100% for all. EdgeFace-S is the default. FRIR is a good alter
 
 Enrollment from one session per person (several gallery images as the person shifts slightly).
 Verification needs at least 3 good frames and decides on the median similarity, stopping early.
-Deadline 4 seconds. Threshold **0.66**: the calibration split needed 0.633 and the held-out split
-0.654 for a session false-accept rate of 1e-4, so 0.66 meets it on both.
+Deadline 4 seconds. Threshold **0.66**, chosen from the score distributions: replaying a fixed
+5-frame median, the calibration split needed 0.633 and the held-out split 0.654 for a false-accept
+rate of 1e-4.
 
-Held-out identities 99 to 197:
+Held-out identities 99 to 197 at the shipped threshold 0.66:
 
-- genuine attempts accepted on the first try: **97.0%** (606 sessions)
-- time to accept, including about 1 second of emitter warm-up: median 1.17 s, 95th percentile 1.37 s
-- impostor attempts accepted: 11 of 24,240 (4.5e-4) at 0.63; the shipped 0.66 is stricter
+- enrollments that succeeded: 104 of 104
+- genuine attempts accepted on the first try: **96.2%**
+- time to accept, including about 1 second of emitter warm-up: median 1.17 s
+- impostor attempts accepted: **5 of 24,960 (2.0e-4)**
 - phone screen, dye print, empty scene accepted: **0%**
-- near-infrared print of the user accepted: **8.9%** per attempt (9 of 101)
+- near-infrared print of the user accepted: **10.6%** per attempt
 
-Calibration identities 1 to 98, for comparison: 96.5% genuine, 1.5e-4 impostor, 23% NIR print.
+The live impostor rate is about twice the replayed estimate because verification may accept after
+3, 4, or 5 frames, which gives an impostor more than one chance per attempt. It is far from Windows
+Hello's published target of 1 in 100,000, which assumes certified sensors and multi-sample
+enrollment on the real device. With the 5-attempt limit, an impostor's chance per PIN sign-in is
+about 1 in 1,000.
+
+At threshold 0.63 the same split gave 97.0% genuine, 4.5e-4 impostor, 8.9% NIR print. On the
+calibration identities: 96.5% genuine, 1.5e-4 impostor, 23% NIR print.
 
 ## Presentation-attack detection, honestly
 

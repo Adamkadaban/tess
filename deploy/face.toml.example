@@ -5,7 +5,7 @@ detector = "/usr/share/tess/models/yunet.onnx"
 recognizer = "/usr/share/tess/models/edgeface_s.onnx"
 recognizer_norm = "symmetric"
 model_id = "edgeface_s_gamma_05"
-# Cosine similarity; 0.66 gave a session false-accept rate of at most 1e-4 in docs/face-evaluation.md.
+# Cosine similarity. At 0.66: 96.2% genuine, 2.0e-4 impostor per attempt (docs/face-evaluation.md).
 threshold = 0.66
 pad_model = "/usr/share/tess/models/flir.onnx"
 pad_threshold = 0.5
