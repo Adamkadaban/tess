@@ -38,17 +38,17 @@ pub enum Request {
     Face {
         user: String,
     },
+    /// `keyring_password` defaults to `password`. With `no_keyring`, enrollment proceeds even if
+    /// the user's keyring daemon is not running (the keyring is then created at first sign-in).
     Enroll {
         user: String,
         password: Secret,
         pin: Secret,
         pcrs: Option<Vec<u8>>,
-    },
-    EnrollCommit {
-        user: String,
-    },
-    EnrollAbort {
-        user: String,
+        #[serde(default)]
+        keyring_password: Option<Secret>,
+        #[serde(default)]
+        no_keyring: bool,
     },
     ChangePin {
         user: String,
@@ -64,9 +64,8 @@ pub enum Request {
     Unenroll {
         user: String,
         password: Secret,
-    },
-    UnenrollCommit {
-        user: String,
+        #[serde(default)]
+        no_keyring: bool,
     },
     FaceEnroll {
         user: String,
@@ -89,17 +88,13 @@ pub enum Method {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
     Status(Status),
-    /// `keyring_secret` is present only for root peers.
+    /// The keyring secret never travels over this socket: tessd hands it to the user's
+    /// gnome-keyring-daemon directly.
     Authenticated {
         method: Method,
-        keyring_secret: Option<Secret>,
     },
     Enrolled {
-        keyring_secret: Secret,
         recovery_code: Secret,
-    },
-    Unenrolling {
-        keyring_secret: Secret,
     },
     Ok,
     Denied {

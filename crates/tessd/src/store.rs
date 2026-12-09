@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tess_tpm::SealedBlob;
 
-use crate::face::FaceTemplate;
+use crate::face::SealedTemplate;
 use crate::recovery::RecoveryBlob;
 
 pub const STATE_VERSION: u32 = 1;
@@ -29,10 +29,10 @@ pub struct UserState {
     #[serde(default)]
     pub password_hash: String,
     pub recovery: RecoveryBlob,
+    /// Encrypted under a key derived from the keyring secret, so it is unreadable without a PIN or
+    /// password sign-in.
     #[serde(default)]
-    pub face: Option<FaceTemplate>,
-    #[serde(default)]
-    pub unenrolling: bool,
+    pub face: Option<SealedTemplate>,
 }
 
 pub struct Store {

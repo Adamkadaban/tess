@@ -111,13 +111,10 @@ impl Pam {
         (!s.is_empty()).then(|| Zeroizing::new(s.to_string()))
     }
 
-    pub fn set_authtok(&self, value: &str) -> bool {
-        let Ok(c) = CString::new(value) else {
-            return false;
-        };
-        let c = Zeroizing::new(c.into_bytes_with_nul());
-        // SAFETY: libpam copies the NUL-terminated value; our buffer is wiped on drop.
-        unsafe { pam_set_item(self.h, PAM_AUTHTOK, c.as_ptr().cast()) == PAM_SUCCESS }
+    /// Drop the cached `PAM_AUTHTOK` (libpam wipes and frees its copy).
+    pub fn clear_authtok(&self) -> bool {
+        // SAFETY: a null item is the documented way to unset an item.
+        unsafe { pam_set_item(self.h, PAM_AUTHTOK, std::ptr::null()) == PAM_SUCCESS }
     }
 
     pub fn info(&self, msg: &str) {

@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-mod keyring;
-
 use std::io::BufRead;
 use std::time::Duration;
 
@@ -38,16 +36,23 @@ enum Cmd {
         /// PCRs the secret is bound to (default 7: Secure Boot state).
         #[arg(long, value_delimiter = ',')]
         pcrs: Option<Vec<u8>>,
-        /// The login keyring's current password, if it differs from the login password.
+        /// The login keyring's current password differs from the login password; ask for it.
         #[arg(long)]
         keyring_password_differs: bool,
+        /// Enroll even if no gnome-keyring is running; the keyring is created at first sign-in.
+        #[arg(long)]
+        no_keyring: bool,
     },
     /// Change the PIN.
     ChangePin,
     /// Use the recovery code after a boot-state change, a forgotten PIN, or a password reset.
     Recover,
     /// Remove tess and give the login keyring the login password again.
-    Unenroll,
+    Unenroll {
+        /// Unenroll even if no gnome-keyring is running (the keyring is not re-keyed).
+        #[arg(long)]
+        no_keyring: bool,
+    },
     /// Biometric re-authentication.
     Face {
         #[command(subcommand)]
@@ -124,7 +129,8 @@ fn main() -> anyhow::Result<()> {
         Cmd::Enroll {
             pcrs,
             keyring_password_differs,
-        } => enroll(&user, &input, pcrs, keyring_password_differs),
+            no_keyring,
+        } => enroll(&user, &input, pcrs, keyring_password_differs, no_keyring),
         Cmd::ChangePin => {
             let old_pin = input.secret("Current PIN: ")?;
             let new_pin = input.new_pin()?;
@@ -155,7 +161,19 @@ fn main() -> anyhow::Result<()> {
             println!("Recovered: PIN and password re-bound to the current boot state.");
             Ok(())
         }
-        Cmd::Unenroll => unenroll(&user, &input),
+        Cmd::Unenroll { no_keyring } => {
+            let password = input.secret("Login password: ")?;
+            expect_ok(call(
+                &Request::Unenroll {
+                    user,
+                    password,
+                    no_keyring,
+                },
+                TIMEOUT,
+            )?)?;
+            println!("Unenrolled. The login keyring uses your login password again.");
+            Ok(())
+        }
         Cmd::Face {
             cmd: FaceCmd::Enroll { samples },
         } => {
@@ -225,89 +243,33 @@ fn enroll(
     input: &Input,
     pcrs: Option<Vec<u8>>,
     keyring_differs: bool,
+    no_keyring: bool,
 ) -> anyhow::Result<()> {
     let password = input.secret("Login password: ")?;
     let keyring_password = if keyring_differs {
-        input.secret("Current login keyring password: ")?
+        Some(input.secret("Current login keyring password: ")?)
     } else {
-        password.clone()
+        None
     };
     let pin = input.new_pin()?;
-    let presence = keyring::connect();
-
-    let Response::Enrolled {
-        keyring_secret,
-        recovery_code,
-    } = call(
-        &Request::Enroll {
-            user: user.into(),
-            password,
-            pin,
-            pcrs,
-        },
-        TIMEOUT,
-    )?
-    else {
+    let request = Request::Enroll {
+        user: user.into(),
+        password,
+        pin,
+        pcrs,
+        keyring_password,
+        no_keyring,
+    };
+    let Response::Enrolled { recovery_code } = call(&request, TIMEOUT)? else {
         bail!("unexpected response to enroll");
     };
-
-    match presence {
-        keyring::Presence::Present(k) => {
-            if let Err(e) = k.change_password(&keyring_password, &keyring_secret) {
-                let _ = call(&Request::EnrollAbort { user: user.into() }, TIMEOUT);
-                return Err(e.context("keyring unchanged; enrollment rolled back"));
-            }
-            println!("Login keyring now unlocks with your PIN or password (all items preserved).");
-        }
-        keyring::Presence::NoLoginKeyring => {
-            println!("No login keyring yet; it will be created on your next sign-in.");
-        }
-        keyring::Presence::NoSecretService(why) => {
-            let _ = call(&Request::EnrollAbort { user: user.into() }, TIMEOUT);
-            bail!(
-                "run this inside your desktop session (Secret Service unreachable: {why}); enrollment rolled back"
-            );
-        }
-    }
-
+    println!("Login keyring now unlocks with your PIN or password (all items preserved).");
     println!();
     println!("RECOVERY CODE (write it down and keep it offline):");
     println!();
     println!("    {}", recovery_code.as_str());
     println!();
     println!("You need it if Secure Boot settings change, or you forget your PIN.");
-    expect_ok(call(&Request::EnrollCommit { user: user.into() }, TIMEOUT)?)?;
     println!("Enrolled.");
-    Ok(())
-}
-
-fn unenroll(user: &str, input: &Input) -> anyhow::Result<()> {
-    let password = input.secret("Login password: ")?;
-    let Response::Unenrolling { keyring_secret } = call(
-        &Request::Unenroll {
-            user: user.into(),
-            password: password.clone(),
-        },
-        TIMEOUT,
-    )?
-    else {
-        bail!("unexpected response to unenroll");
-    };
-    match keyring::connect() {
-        keyring::Presence::Present(k) => k
-            .change_password(&keyring_secret, &password)
-            .context("could not hand the keyring back to the login password; tess left enrolled")?,
-        keyring::Presence::NoLoginKeyring => {}
-        keyring::Presence::NoSecretService(why) => {
-            bail!(
-                "run this inside your desktop session (Secret Service unreachable: {why}); tess left enrolled"
-            )
-        }
-    }
-    expect_ok(call(
-        &Request::UnenrollCommit { user: user.into() },
-        TIMEOUT,
-    )?)?;
-    println!("Unenrolled. The login keyring uses your login password again.");
     Ok(())
 }

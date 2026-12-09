@@ -1,7 +1,7 @@
 //! `pam_tess.so`. In the `auth` stack it asks tessd to check what the user typed (PIN or login
-//! password) against the TPM; on success it replaces `PAM_AUTHTOK` with the keyring secret so the
-//! stock `pam_gnome_keyring` unlocks the login keyring. In the `password` stack it tells tessd the
-//! login password changed so the TPM password binding follows it.
+//! password) against the TPM; tessd then unlocks the login keyring itself, so the keyring secret
+//! never enters the PAM stack. In the `password` stack it tells tessd the login password changed
+//! so the TPM password binding follows it.
 //!
 //! It never blocks login: every daemon call has a hard timeout, and any failure returns
 //! `PAM_IGNORE` (or `PAM_AUTH_ERR` for a definitively wrong credential) so `pam_unix` still runs.
@@ -15,7 +15,7 @@ use std::panic::catch_unwind;
 use std::time::Duration;
 
 use ffi::{PAM_AUTH_ERR, PAM_IGNORE, PAM_SILENT, PAM_SUCCESS, PAM_UPDATE_AUTHTOK, Pam, PamHandle};
-use tess_proto::{DenyReason, Request, Response, call_at};
+use tess_proto::{DenyReason, Method, Request, Response, call_at};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -80,11 +80,8 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
         if !silent {
             pam.info("Looking for you...");
         }
-        match call_at(
-            &opts.socket,
-            &Request::Face { user: user.clone() },
-            opts.face_timeout,
-        ) {
+        let request = Request::Face { user: user.clone() };
+        match call_at(&opts.socket, &request, opts.face_timeout) {
             Ok(Response::Authenticated { .. }) => return PAM_SUCCESS,
             Ok(Response::Denied { message, .. }) if !silent => {
                 pam.info(&format!("Face: {message}"))
@@ -103,15 +100,14 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
     };
     let request = Request::Authenticate { user, token };
     match call_at(&opts.socket, &request, opts.auth_timeout) {
-        Ok(Response::Authenticated {
-            keyring_secret: Some(secret),
-            ..
-        }) => {
-            if pam.set_authtok(&secret) {
-                PAM_SUCCESS
-            } else {
-                PAM_IGNORE
+        // tessd unlocks the keyring itself; the keyring secret never comes through PAM. A PIN is
+        // not a password, so it must not be handed to later modules (pam_gnome_keyring would
+        // otherwise try it as the keyring password).
+        Ok(Response::Authenticated { method }) => {
+            if method == Method::Pin {
+                pam.clear_authtok();
             }
+            PAM_SUCCESS
         }
         Ok(Response::Denied {
             reason: DenyReason::WrongCredential,

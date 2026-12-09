@@ -23,6 +23,9 @@ check "keyring locked at fresh session" keyring_locked
 check "PIN login after reboot" pam_login "$PIN"
 check "keyring unlocked after reboot" keyring_unlocked
 check "items readable after reboot" items_readable
+GKR_PID="$(pgrep -u "$U" -x gnome-keyring-d | head -1)"
+check "root cannot read gnome-keyring-daemon memory after reboot" bash -c "! sudo python3 -c \"open('/proc/$GKR_PID/mem','rb')\" 2>/dev/null"
+check "root cannot write under /usr after reboot" bash -c "! sudo touch /usr/local/bin/tess-guard-probe 2>/dev/null"
 stop_keyring
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

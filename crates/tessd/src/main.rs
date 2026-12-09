@@ -6,6 +6,7 @@
 mod engine;
 mod face;
 mod harden;
+mod keyring;
 mod recovery;
 mod shadow;
 mod store;
@@ -28,6 +29,9 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const STATE_DIR: &str = "/var/lib/tess";
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some(keyring::HELPER_FLAG) {
+        keyring::helper_main();
+    }
     harden::apply();
     let socket = PathBuf::from(
         std::env::var("TESS_SOCKET").unwrap_or_else(|_| tess_proto::SOCKET_PATH.into()),
@@ -132,12 +136,9 @@ fn op_name(r: &Request) -> &'static str {
         Request::PasswordChanged { .. } => "password_changed",
         Request::Face { .. } => "face",
         Request::Enroll { .. } => "enroll",
-        Request::EnrollCommit { .. } => "enroll_commit",
-        Request::EnrollAbort { .. } => "enroll_abort",
         Request::ChangePin { .. } => "change_pin",
         Request::Recover { .. } => "recover",
         Request::Unenroll { .. } => "unenroll",
-        Request::UnenrollCommit { .. } => "unenroll_commit",
         Request::FaceEnroll { .. } => "face_enroll",
         Request::FaceRemove { .. } => "face_remove",
     }
@@ -149,7 +150,6 @@ fn outcome(r: &Response) -> String {
         Response::Status(_) => "status".into(),
         Response::Authenticated { method, .. } => format!("authenticated via {method:?}"),
         Response::Enrolled { .. } => "enrolled".into(),
-        Response::Unenrolling { .. } => "unenrolling".into(),
         Response::Ok => "ok".into(),
         Response::Denied { reason, .. } => format!("denied ({reason:?})"),
         Response::Error { message } => format!("error ({message})"),

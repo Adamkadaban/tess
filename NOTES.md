@@ -51,3 +51,28 @@ lowers same-person similarity. It now uses 0.45. `crates/tess-face/src/pipeline.
 
 ## 2026-12-08: `pkill -f <script>` over ssh killed its own session
 **Resolution:** the remote `bash -c` command line contains the pattern. Kill by PID instead.
+
+## 2026-12-09: keeping the keyring secret away from PAM and root
+**Resolution:** tessd now unlocks and re-keys the login keyring itself through gnome-keyring's
+control socket (`/run/user/<uid>/keyring/control`; one credentials byte, big-endian u32 length and
+op, length-prefixed args; reply length 8 plus result). The daemon only accepts its own uid, so tessd
+re-execs itself as the user (`Command::uid/gid`, needs CAP_SETUID/CAP_SETGID) and verifies the peer
+via SO_PEERCRED and `/proc/<pid>/exe`. `crates/tessd/src/keyring.rs`.
+
+## 2026-12-09: ProtectHome=yes hid the keyring control socket
+**Resolution:** ProtectHome also covers `/run/user`. The unit uses `InaccessiblePaths=-/home -/root`.
+`deploy/systemd/tessd.service`.
+
+## 2026-12-09: guard must deny only attach-mode ptrace access
+**Resolution:** denying all modes broke the helper's `/proc/<pid>/exe` check of gnome-keyring.
+Memory access (`/proc/<pid>/mem`, process_vm_readv, pidfd_getfd) is attach mode, so the guard denies
+`PTRACE_MODE_ATTACH` only. `crates/tess-guard/src/bpf/guard.bpf.c` (`guard_ptrace`).
+
+## 2026-12-09: gnome-keyring-daemon never sets itself non-dumpable
+**Resolution:** it holds the keyring secret for the whole session, so the guard treats it as a
+protected process (no attach, no core-dump signals, exec only from /usr) and `--hardened` disables
+systemd-coredump storage.
+
+## 2026-12-09: test VM disk filled up
+**Resolution:** 12 GB of mock sessions plus 8.6 GB of debug build output filled the 30 GB disk.
+Keep only the sessions `tests/face.sh` uses; regenerate with `tools/mockir/make_mock.py` when needed.

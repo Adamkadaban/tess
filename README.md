@@ -19,16 +19,19 @@ unlock the lock screen without typing.
 - **Offline recovery code** for a forgotten PIN or a Secure Boot change.
 - **Optional face re-authentication** with an IR camera (calibrated against a Logitech Brio
   profile), after a PIN or password sign-in.
-- **Optional runtime guard** (BPF-LSM) that keeps even root away from the TPM and the daemon's
-  memory until the next reboot.
+- **The keyring secret never leaves tessd** except into your own, verified `gnome-keyring-daemon`.
+  PAM, the CLI, and the daemon socket never see it, not even as root.
+- **Optional runtime guard** (BPF-LSM) that keeps even root away from the TPM, from the memory of
+  tessd and gnome-keyring, and from the tess state, until the next reboot.
 
 ## How it works
 
-`tessd` is a small root daemon and the only program that talks to the TPM. It runs with no Linux
-capabilities in a tight systemd sandbox. `pam_tess.so` sits first in the PAM `auth` stack. When
-you type at the prompt, it asks `tessd` over a Unix socket. On success it replaces the typed text
-with the keyring secret so that `pam_gnome_keyring`, further down the stack, unlocks the keyring.
-`tessctl` is the command line for enrolling and managing your PIN.
+`tessd` is a small root daemon and the only program that talks to the TPM. It runs in a tight
+systemd sandbox whose only capabilities are switching to your uid. `pam_tess.so` sits first in the
+PAM `auth` stack. When you type at the prompt, it asks `tessd` over a Unix socket. On success
+`tessd` unlocks your login keyring itself, by talking to your `gnome-keyring-daemon` over its
+control socket after checking that it really is the installed daemon. `tessctl` is the command line
+for enrolling and managing your PIN.
 
 Read `docs/threat-model.md` for exactly what is and is not protected, and
 `docs/face-evaluation.md` for how face recognition was calibrated.
@@ -54,7 +57,7 @@ The installer builds everything, installs `tessd` as a systemd service, and adds
 
 ## Enroll
 
-Run this as yourself inside your desktop session:
+Run this as yourself while signed in to the desktop (your `gnome-keyring-daemon` must be running):
 
     tessctl enroll
 
@@ -91,11 +94,15 @@ password since the last reboot. It never releases the keyring secret on its own.
 
 ## Hardened profile
 
-`./deploy/install.sh --hardened` enables `tess-guard.service`, which arms a BPF-LSM policy at boot.
-Also add `lockdown=confidentiality` to the kernel command line. While armed, nobody (root included)
-can open the TPM device except `tessd`, trace or kill `tessd`, use `bpf()`, or replace the `tessd`
-binary. To update tess on a guarded machine: `sudo systemctl disable tess-guard`, reboot, update,
-`sudo systemctl enable tess-guard`, reboot.
+Add `lockdown=confidentiality` to the kernel command line, then run
+`./deploy/install.sh --hardened`. It enables `tess-guard.service`, which arms a BPF-LSM policy at
+boot (and refuses to without confidentiality lockdown). While armed, nobody, root included, can
+open the TPM device except `tessd`, read or inject into `tessd` or `gnome-keyring-daemon`, touch the
+tess state, use `bpf()`, or change anything under `/usr`. See `docs/threat-model.md` for the exact
+list and what root can still do.
+
+Because `/usr` is read-only while armed, updates need a disarmed boot:
+`sudo systemctl disable tess-guard`, reboot, update, `sudo systemctl enable tess-guard`, reboot.
 
 ## Uninstall
 
@@ -110,9 +117,9 @@ own computer. `deploy/azure/provision.sh` creates a Debian 13 Trusted Launch VM 
 On it:
 
     ./deploy/install.sh
-    tests/e2e.sh        # 48 checks: enrollment, PIN and password sign-in, lockout handling, recovery
+    tests/e2e.sh        # 50 checks: enrollment, PIN and password sign-in, lockout handling, recovery
     tests/face.sh ...   # 24 checks through PAM with a mock IR camera (see docs/face-evaluation.md)
-    tests/guard.sh      # arms the guard and checks that root is denied (reboot to disarm)
+    tests/guard.sh      # 42 checks: arms the guard, root denied (each with a control), sign-in works
     tests/reboot.sh     # after a reboot with the guard enabled
 
 `cargo test --workspace` runs the unit tests and needs no hardware.

@@ -31,6 +31,13 @@ sudo systemctl restart tessd.service
 sudo pam-auth-update --package --enable tess
 if [[ "${1:-}" == "--hardened" ]]; then
   grep -qw bpf /sys/kernel/security/lsm || { echo "error: the bpf LSM is not active (add bpf to lsm=)" >&2; exit 1; }
+  grep -q '\[confidentiality\]' /sys/kernel/security/lockdown || {
+    echo "error: add lockdown=confidentiality to the kernel command line first" >&2; exit 1; }
+  sudo install -D -m 0644 /dev/stdin /etc/systemd/coredump.conf.d/tess.conf <<'CONF'
+# tess hardened profile: a core dump of gnome-keyring-daemon would contain the keyring secret.
+[Coredump]
+Storage=none
+CONF
   sudo systemctl enable tess-guard.service
   echo "tess-guard enabled; it arms at next boot (or now: sudo systemctl start tess-guard)."
 fi

@@ -4,7 +4,8 @@ U=tesse2e
 PW='Correct-Horse-9'
 PW2='Battery-Staple-7'
 PIN=482913
-RUN=/tmp/tess-e2e-run
+# tessd delivers the keyring secret to /run/user/<uid>/keyring/control, as in a real session.
+RUN="/run/user/$(id -u "$U" 2>/dev/null || echo 0)"
 SERVICE=tess-e2e
 RECOVERY=''
 PASS=0
@@ -40,11 +41,17 @@ keyring_locked() {
   as_user busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login \
     org.freedesktop.Secret.Collection Locked 2>/dev/null | grep -q true
 }
+# tessd unlocks asynchronously after a sign-in, so allow it a few seconds.
 keyring_unlocked() {
-  as_user busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login \
-    org.freedesktop.Secret.Collection Locked 2>/dev/null | grep -q false
+  for _ in $(seq 40); do
+    as_user busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login \
+      org.freedesktop.Secret.Collection Locked 2>/dev/null | grep -q false && return 0
+    sleep 0.25
+  done
+  return 1
 }
 items_readable() {
+  keyring_unlocked || return 1
   for i in 1 2 3; do
     [[ "$(as_user timeout 5 secret-tool lookup app tess-e2e item "$i" 2>/dev/null)" == "secret-$i" ]] || return 1
   done
@@ -70,6 +77,7 @@ setup() {
   say "setup"
   sudo pkill -u "$U" 2>/dev/null; sleep 0.5
   id "$U" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$U"
+  RUN="/run/user/$(id -u "$U")"
   echo "$U:$PW" | sudo chpasswd
   sudo systemctl stop tessd
   sudo rm -rf /var/lib/tess/users

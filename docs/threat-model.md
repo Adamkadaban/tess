@@ -67,34 +67,62 @@ Can burn PIN attempts only by going through PAM, which is rate-limited by the TP
 
 **A root process on a running machine, with the hardened profile.** See the next section.
 
+## Where the keyring secret goes
+
+`K` leaves the TPM only into `tessd`, and leaves `tessd` only towards the user's genuine
+`gnome-keyring-daemon`. tessd re-executes itself as the user (the daemon only accepts its own uid),
+the helper makes itself non-dumpable, checks that the control socket is owned by the user and that
+the process on the other end is the installed `/usr/bin/gnome-keyring-daemon`, and only then sends
+the unlock or re-key command. PAM, `tessctl`, and the tessd socket never carry `K`, not even to
+root: a sign-in answers only "authenticated", and after a PIN sign-in `pam_tess` clears the typed
+PIN from the PAM stack so it is not passed on as a password.
+
+Face templates are encrypted with a key derived from `K`. They can only be decrypted after a PIN or
+password sign-in, so the file on disk reveals nothing about the user's face.
+
 ## Root on a running machine
 
-Without the optional guard, root can do anything, including reading `tessd` memory while it holds
-`K`, so this is out of scope. With `tess-guard` (BPF-LSM, armed at boot, `lockdown=confidentiality`
-recommended) root additionally cannot:
+Without the optional guard, root can read `tessd` or `gnome-keyring-daemon` memory, so `K` is
+exposed to root while the keyring is unlocked. With `tess-guard` armed at boot (it refuses to arm
+unless `lockdown=confidentiality` is set, which blocks kernel memory reads through `/dev/mem`,
+`/proc/kcore`, kprobes, perf, and tracefs), root additionally cannot:
 
 - open `/dev/tpm0` or `/dev/tpmrm0` (only the `tessd` binary can),
-- ptrace `tessd` or PID 1, or read their memory through `/proc`,
-- kill `tessd` (only systemd can stop it),
-- call `bpf()` at all (only PID 1 can), so the guard cannot be inspected or detached,
-- unpin or unmount the guard, modify, rename, or delete the `tessd` binary,
+- read or write the memory of `tessd`, its helper, `gnome-keyring-daemon`, or PID 1 (ptrace,
+  `/proc/<pid>/mem`, `process_vm_readv`, `pidfd_getfd`),
+- start `tessd` or `gnome-keyring-daemon` under a tracer,
+- make them run foreign code: they may only map executable code from `/usr`, so `LD_PRELOAD`,
+  memfd, and anonymous executable memory are refused,
+- change `/usr` at all (writes, creates, renames, deletes, chmod, xattrs), or write the root block
+  device underneath it,
+- send them a signal that would produce a core dump, or kill `tessd` (only systemd can stop it),
+- read, replace, or delete the tess state in `/var/lib/tess`,
+- call `bpf()` (only PID 1 can), so the guard cannot be inspected or detached; unpin or unmount it,
 - kexec into another kernel.
 
-What root **can still do**, and why this is not Windows VBS:
+Each of these is tested twice on the real VM: once before arming to prove root can do it, and once
+after to prove it cannot (`tests/guard.sh`, `tests/reboot.sh`).
 
-- Read the keyring secret from the memory of `gdm-session-worker` or `gnome-keyring-daemon`, which
-  are not protected. More simply, root can impersonate the user on D-Bus and ask
-  `gnome-keyring-daemon` for every secret. The secrets themselves live in an ordinary process.
-- Edit the PAM configuration to record the PIN the next time it is typed, then sign in with it.
-- Reboot with different kernel parameters (for example without the bpf LSM). This does not change
-  PCR 7, so the TPM still releases `K`, but only with the PIN.
+What root **can still do**:
 
-Windows protects equivalent material with Virtualization-Based Security: a separate hypervisor
-partition that the normal kernel cannot read. Linux has no production equivalent on commodity
-hardware. Microsoft's Hyper-V "LVBS" patches (RFC, September 2026) boot a secure kernel but provide
-no services yet; Heki is research. When one of these lands, `tessd` and the TPM path are the natural
-things to move into it. Until then the honest claim is: the guard raises the cost of runtime attacks
-on the credential path, and the TPM gives a hard at-rest and anti-hammering guarantee.
+- Use the keyring as the user: impersonate them on D-Bus and ask `gnome-keyring-daemon` for
+  stored items. Those items are not tess secrets, and `K` itself is never exposed by that API.
+- Capture the PIN as it is typed (keylogging input devices, or changing the PAM configuration in
+  `/etc`). With the PIN, root can sign in as the user on this boot, which it could already do, but
+  still cannot extract `K` while the guard is armed.
+- Use a captured PIN offline: with the stolen laptop, boot another operating system that leaves
+  PCR 7 unchanged (one signed by the same Secure Boot authorities) and unseal `K` with the PIN. To
+  close this, encrypt the disk with a TPM-bound key (`systemd-cryptenroll --tpm2-device=auto
+  --tpm2-with-pin=yes`) and enroll tess with more PCRs (for example `--pcrs 4,7,8,9`, which also
+  pin the boot loader, kernel, initrd, and kernel command line), accepting a `tessctl recover` after
+  kernel updates.
+- Exploit the kernel. A kernel compromise defeats every Linux security module, including this one.
+- Obtain a core dump from a genuine crash of `gnome-keyring-daemon`. `--hardened` installs a
+  systemd-coredump drop-in that stops storing core dumps.
+
+Windows protects equivalent material with Virtualization-Based Security, which also survives a
+kernel compromise. Linux has no production equivalent on commodity hardware; Microsoft's Hyper-V
+"LVBS" patches (RFC, September 2026) boot a secure kernel but provide no services yet.
 
 ## Face
 
@@ -123,5 +151,5 @@ Face is a **re-authentication convenience**, not a credential:
   intact, `tessctl unenroll` hands the keyring back to the password.
 - `tessd` down or hung: PAM gives up after 3 seconds and `pam_unix` handles the password. The
   keyring stays locked for that session (GNOME will prompt for it).
-- Updating `tessd` while the guard is armed is refused by design. Disable `tess-guard.service`,
-  reboot, update, re-enable, reboot.
+- While the guard is armed `/usr` is read-only for everyone, so package updates fail by design.
+  Disable `tess-guard.service`, reboot, update, re-enable, reboot.

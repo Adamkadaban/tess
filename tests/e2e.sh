@@ -5,7 +5,7 @@ set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
 t_pin_login() {
-  say "PIN login unlocks keyring through stock pam_gnome_keyring"
+  say "PIN login: tessd unlocks the keyring itself"
   start_keyring_locked
   check "keyring locked before login" keyring_locked
   check "pamtester PIN login succeeds" pam_login "$PIN"
@@ -142,6 +142,10 @@ t_unprivileged() {
   reply="$(user_socket_call "$U" "{\"op\":\"authenticate\",\"user\":\"$U\",\"token\":\"$PIN\"}")"
   echo "$reply"
   check "user-level Authenticate denied" grep -q not_permitted <<<"$reply"
+  reply="$(user_socket_call root "{\"op\":\"authenticate\",\"user\":\"$U\",\"token\":\"$PIN\"}")"
+  echo "$reply"
+  check "root sign-in succeeds" grep -q '"result":"authenticated"' <<<"$reply"
+  check "tessd never returns the keyring secret, even to root" bash -c "! grep -qiE 'secret|[0-9a-f]{64}' <<<'$reply'"
   reply="$(user_socket_call nobody "{\"op\":\"unenroll\",\"user\":\"$U\",\"password\":\"x\"}")"
   echo "$reply"
   check "other user cannot unenroll" grep -q not_permitted <<<"$reply"
@@ -151,7 +155,7 @@ t_unenroll() {
   say "unenroll hands the keyring back to the login password"
   start_keyring_locked
   pam_login "$PIN"
-  check "unenroll" bash -c "printf '%s\n' '$PW' | sudo -u $U env XDG_RUNTIME_DIR=$RUN DBUS_SESSION_BUS_ADDRESS=unix:path=$RUN/bus tessctl --stdin unenroll"
+  check "unenroll" bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin unenroll"
   start_keyring_with "$PW"
   check "login password unlocks keyring again" keyring_unlocked
   check "items intact after unenroll" items_readable

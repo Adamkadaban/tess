@@ -20,14 +20,16 @@ UMask=0077
 LimitMEMLOCK=infinity
 LimitCORE=0
 
-# Root only for file ownership (/etc/shadow, /dev/tpmrm0, /var/lib/tess); no capabilities at all.
-CapabilityBoundingSet=
+# Root for file ownership (/etc/shadow, /var/lib/tess). The only capabilities are for starting the
+# short-lived helper that runs as the signing-in user to talk to their gnome-keyring-daemon.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
 AmbientCapabilities=
 # /dev/tpmrm0 is tss:tss 0660 (tpm-udev); without CAP_DAC_OVERRIDE root needs the group.
 SupplementaryGroups=tss
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+# Not ProtectHome=: that would also hide /run/user, where the keyring control socket lives.
+InaccessiblePaths=-/home -/root
 PrivateTmp=yes
 PrivateNetwork=yes
 IPAddressDeny=any

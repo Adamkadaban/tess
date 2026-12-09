@@ -1,9 +1,9 @@
 //! Request handling. Every decision about who may do what lives here and is keyed off the peer uid
 //! the kernel reported for the socket, never off message contents.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -11,7 +11,10 @@ use tess_proto::{DenyReason, Method, Request, Response, Secret, Status};
 use tess_tpm::{Error as TpmError, Tpm};
 use zeroize::Zeroizing;
 
-use crate::face::{FaceEngine, FaceError, FaceTemplate};
+use crate::face::{
+    FaceEngine, FaceError, FaceTemplate, open_template, seal_template, template_key,
+};
+use crate::keyring::{self, Outcome};
 use crate::store::{STATE_VERSION, Store, UserState};
 use crate::{recovery, shadow};
 
@@ -19,6 +22,15 @@ pub const DEFAULT_PCRS: &[u8] = &[7];
 const MAX_FACE_FAILURES: u32 = 5;
 const PIN_MIN: usize = 4;
 const PIN_MAX: usize = 16;
+/// How long to keep retrying the keyring unlock after a sign-in; at a cold login the user's
+/// gnome-keyring-daemon starts a little after authentication succeeds.
+const UNLOCK_WINDOW: Duration = Duration::from_secs(90);
+
+/// A PIN or password sign-in this boot. The face-template key is derived from the keyring secret,
+/// so templates can only be decrypted after such a sign-in.
+struct Session {
+    face_key: Zeroizing<[u8; 32]>,
+}
 
 pub type SharedFace = Arc<Mutex<Box<dyn FaceEngine>>>;
 
@@ -58,7 +70,9 @@ pub struct Engine {
     face: Option<SharedFace>,
     /// Users who proved PIN or password since tessd started (i.e. this boot). Face is only
     /// accepted for them, so a cold boot always needs a knowledge factor that the TPM checks.
-    established: HashMap<u32, Instant>,
+    established: HashMap<u32, Session>,
+    /// Users with a keyring unlock in flight, so repeated sign-ins do not stack retries.
+    unlocking: Arc<Mutex<HashSet<u32>>>,
     /// Consecutive failed face attempts since the last PIN/password sign-in.
     face_failures: HashMap<u32, u32>,
 }
@@ -126,6 +140,7 @@ impl Engine {
             tpm: None,
             face: face.map(|f| Arc::new(Mutex::new(f))),
             established: HashMap::new(),
+            unlocking: Arc::new(Mutex::new(HashSet::new())),
             face_failures: HashMap::new(),
         }
     }
@@ -189,18 +204,22 @@ impl Engine {
         match result {
             Ok(None) => Response::Authenticated {
                 method: Method::Face,
-                keyring_secret: None,
             },
-            Ok(Some(template)) => match self.require_state(job_uid) {
-                Ok(mut state) => {
-                    state.face = Some(template);
-                    match self.save(&state) {
-                        Ok(()) => Response::Ok,
-                        Err(r) => r,
-                    }
+            Ok(Some(template)) => {
+                let saved = self.require_state(job_uid).and_then(|mut state| {
+                    let key = &self
+                        .established
+                        .get(&job_uid)
+                        .ok_or_else(|| deny(DenyReason::FaceNotEstablished, "sign-in expired"))?
+                        .face_key;
+                    state.face = Some(seal_template(key, job_uid, &template).map_err(error)?);
+                    self.save(&state)
+                });
+                match saved {
+                    Ok(()) => Response::Ok,
+                    Err(r) => r,
                 }
-                Err(r) => r,
-            },
+            }
             Err(r) => r,
         }
     }
@@ -227,28 +246,23 @@ impl Engine {
                 password,
                 pin,
                 pcrs,
+                keyring_password,
+                no_keyring,
             } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.enroll(uid, &user, &password, &pin, pcrs)
-            }
-            Request::EnrollCommit { user } => {
-                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                let mut state = self.require_state(uid)?;
-                state.committed = true;
-                self.save(&state)?;
-                Ok(Response::Ok)
-            }
-            Request::EnrollAbort { user } => {
-                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                let state = self.require_state(uid)?;
-                if state.committed {
-                    return Err(deny(
-                        DenyReason::NotPermitted,
-                        "enrollment already committed; use unenroll",
-                    ));
-                }
-                self.store.remove(uid).map_err(error)?;
-                Ok(Response::Ok)
+                let keyring_password = keyring_password
+                    .as_deref()
+                    .map(String::as_str)
+                    .unwrap_or(&password);
+                self.enroll(
+                    uid,
+                    &user,
+                    &password,
+                    keyring_password,
+                    &pin,
+                    pcrs,
+                    no_keyring,
+                )
             }
             Request::ChangePin {
                 user,
@@ -267,19 +281,13 @@ impl Engine {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
                 self.recover(uid, &user, &recovery_code, &password, &new_pin)
             }
-            Request::Unenroll { user, password } => {
+            Request::Unenroll {
+                user,
+                password,
+                no_keyring,
+            } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.unenroll(uid, &user, &password)
-            }
-            Request::UnenrollCommit { user } => {
-                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                let state = self.require_state(uid)?;
-                if !state.unenrolling {
-                    return Err(deny(DenyReason::NotPermitted, "no unenroll in progress"));
-                }
-                self.store.remove(uid).map_err(error)?;
-                self.established.remove(&uid);
-                Ok(Response::Ok)
+                self.unenroll(uid, &user, &password, no_keyring)
             }
             Request::FaceRemove { user } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
@@ -355,11 +363,9 @@ impl Engine {
             let blob = self.password_binding(&state, user)?;
             let auth = auth_value("password", uid, token.as_bytes());
             let key = self.tpm_call(|t| t.unseal(blob, &auth))?;
-            self.established.insert(uid, Instant::now());
-            self.face_failures.remove(&uid);
+            self.signed_in(uid, &key);
             return Ok(Response::Authenticated {
                 method: Method::Password,
-                keyring_secret: Some(keyring_secret(&key)),
             });
         }
         if !valid_pin(token) {
@@ -377,12 +383,63 @@ impl Engine {
         }
         let auth = auth_value("pin", uid, token.as_bytes());
         let key = self.tpm_call(|t| t.unseal(&state.pin, &auth))?;
-        self.established.insert(uid, Instant::now());
-        self.face_failures.remove(&uid);
+        self.signed_in(uid, &key);
         Ok(Response::Authenticated {
             method: Method::Pin,
-            keyring_secret: Some(keyring_secret(&key)),
         })
+    }
+
+    /// Record the sign-in and hand the keyring secret to the user's own gnome-keyring-daemon in the
+    /// background. The secret leaves tessd only towards that verified daemon.
+    fn signed_in(&mut self, uid: u32, key: &[u8]) {
+        self.established.insert(
+            uid,
+            Session {
+                face_key: template_key(key, uid),
+            },
+        );
+        self.face_failures.remove(&uid);
+        let Some(gid) = user_gid(uid) else { return };
+        if !self
+            .unlocking
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(uid)
+        {
+            return;
+        }
+        let secret = keyring_secret(key);
+        let unlocking = Arc::clone(&self.unlocking);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + UNLOCK_WINDOW;
+            loop {
+                match keyring::unlock(uid, gid, &secret) {
+                    Outcome::Ok => {
+                        eprintln!("tessd: uid={uid} login keyring unlocked");
+                        break;
+                    }
+                    Outcome::Denied => {
+                        eprintln!(
+                            "tessd: uid={uid} keyring refused the secret (rekeyed outside tess?)"
+                        );
+                        break;
+                    }
+                    other if Instant::now() >= deadline => {
+                        eprintln!("tessd: uid={uid} keyring unlock gave up: {other:?}");
+                        break;
+                    }
+                    Outcome::Failed(m) if m.contains("not the installed gnome-keyring-daemon") => {
+                        eprintln!("tessd: uid={uid} refusing keyring unlock: {m}");
+                        break;
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(500)),
+                }
+            }
+            unlocking
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&uid);
+        });
     }
 
     /// Runs after pam_unix updated shadow, so `new` must already verify and the binding's recorded
@@ -441,13 +498,16 @@ impl Engine {
         Ok(blob)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enroll(
         &mut self,
         uid: u32,
         user: &str,
         password: &str,
+        keyring_password: &str,
         pin: &str,
         pcrs: Option<Vec<u8>>,
+        no_keyring: bool,
     ) -> Result<Response, Response> {
         if let Some(existing) = self.store.load(uid).map_err(error)? {
             if existing.committed {
@@ -486,7 +546,7 @@ impl Engine {
         }
         let (code, raw_code) = recovery::new_code().map_err(error)?;
         let recovery = recovery::seal(&raw_code, &key, uid).map_err(error)?;
-        let state = UserState {
+        let mut state = UserState {
             version: STATE_VERSION,
             uid,
             user: user.to_string(),
@@ -497,12 +557,42 @@ impl Engine {
             password_hash: current_hash(user)?,
             recovery,
             face: None,
-            unenrolling: false,
         };
+        // Saved before the keyring is rekeyed: if tessd dies in between, the secret is still
+        // recoverable with the PIN, password, or recovery code.
         self.save(&state)?;
-        self.established.insert(uid, Instant::now());
+        let gid = user_gid(uid).ok_or_else(|| error("cannot resolve the user's group"))?;
+        match keyring::change(uid, gid, keyring_password, &keyring_secret(&key)) {
+            Outcome::Ok => {}
+            Outcome::NoDaemon if no_keyring => {}
+            failure => {
+                self.store.remove(uid).map_err(error)?;
+                return Err(match failure {
+                    Outcome::Denied => deny(
+                        DenyReason::WrongCredential,
+                        "the login keyring did not accept that password; nothing was changed",
+                    ),
+                    Outcome::NoDaemon => deny(
+                        DenyReason::BadRequest,
+                        "gnome-keyring is not running for this user; sign in to the desktop first \
+                         (or use --no-keyring); nothing was changed",
+                    ),
+                    Outcome::Failed(m) => {
+                        error(format!("keyring rekey failed, nothing was changed: {m}"))
+                    }
+                    Outcome::Ok => unreachable!("handled above"),
+                });
+            }
+        }
+        state.committed = true;
+        self.save(&state)?;
+        self.established.insert(
+            uid,
+            Session {
+                face_key: template_key(&key, uid),
+            },
+        );
         Ok(Response::Enrolled {
-            keyring_secret: keyring_secret(&key),
             recovery_code: code,
         })
     }
@@ -572,8 +662,14 @@ impl Engine {
         Ok(Response::Ok)
     }
 
-    fn unenroll(&mut self, uid: u32, user: &str, password: &str) -> Result<Response, Response> {
-        let mut state = self.require_state(uid)?;
+    fn unenroll(
+        &mut self,
+        uid: u32,
+        user: &str,
+        password: &str,
+        no_keyring: bool,
+    ) -> Result<Response, Response> {
+        let state = self.require_state(uid)?;
         if !shadow::verify(user, password.as_bytes()) {
             return Err(deny(
                 DenyReason::WrongCredential,
@@ -583,11 +679,32 @@ impl Engine {
         let blob = self.password_binding(&state, user)?.clone();
         let key =
             self.tpm_call(|t| t.unseal(&blob, &auth_value("password", uid, password.as_bytes())))?;
-        state.unenrolling = true;
-        self.save(&state)?;
-        Ok(Response::Unenrolling {
-            keyring_secret: keyring_secret(&key),
-        })
+        let gid = user_gid(uid).ok_or_else(|| error("cannot resolve the user's group"))?;
+        match keyring::change(uid, gid, &keyring_secret(&key), password) {
+            Outcome::Ok => {}
+            Outcome::NoDaemon if no_keyring => {}
+            Outcome::Denied => {
+                return Err(deny(
+                    DenyReason::WrongCredential,
+                    "the login keyring did not accept the tess secret; tess left enrolled",
+                ));
+            }
+            Outcome::NoDaemon => {
+                return Err(deny(
+                    DenyReason::BadRequest,
+                    "gnome-keyring is not running for this user; sign in to the desktop first \
+                     (or use --no-keyring); tess left enrolled",
+                ));
+            }
+            Outcome::Failed(m) => {
+                return Err(error(format!(
+                    "keyring rekey failed; tess left enrolled: {m}"
+                )));
+            }
+        }
+        self.store.remove(uid).map_err(error)?;
+        self.established.remove(&uid);
+        Ok(Response::Ok)
     }
 
     fn face_engine(&self) -> Result<SharedFace, Response> {
@@ -613,15 +730,16 @@ impl Engine {
 
     fn face_verify_job(&mut self, uid: u32) -> Result<FaceJob, Response> {
         let state = self.require_state(uid)?;
-        let template = state
+        let sealed = state
             .face
             .ok_or_else(|| deny(DenyReason::FaceUnavailable, "face not enrolled"))?;
-        if !self.established.contains_key(&uid) {
-            return Err(deny(
+        let session = self.established.get(&uid).ok_or_else(|| {
+            deny(
                 DenyReason::FaceNotEstablished,
                 "PIN or password required after restart",
-            ));
-        }
+            )
+        })?;
+        let template = open_template(&session.face_key, uid, &sealed).map_err(error)?;
         if self.face_failures.get(&uid).copied().unwrap_or(0) >= MAX_FACE_FAILURES {
             return Err(deny(
                 DenyReason::FaceNotEstablished,
@@ -634,6 +752,13 @@ impl Engine {
             kind: FaceJobKind::Verify(template),
         })
     }
+}
+
+fn user_gid(uid: u32) -> Option<u32> {
+    nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+        .ok()
+        .flatten()
+        .map(|u| u.gid.as_raw())
 }
 
 fn current_hash(user: &str) -> Result<String, Response> {
