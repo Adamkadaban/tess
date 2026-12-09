@@ -1,8 +1,123 @@
-# tess v2
+# tess
 
-Windows-Hello-style sign-in for Linux, backed by the TPM. Type a short PIN (or your password, or
-look at the camera after a PIN sign-in) at the login screen, lock screen, `sudo`, or polkit; the TPM
-decides whether it is right, rate-limits guesses in hardware, and only then releases the secret that
-unlocks your GNOME login keyring.
+Windows-Hello-style sign-in for Linux, backed by the TPM.
 
-Status: work in progress. See `docs/` for the design and threat model.
+At the login screen, lock screen, `sudo`, or a polkit prompt you type a short PIN (or your normal
+password). The TPM decides whether it is right, limits wrong guesses in hardware, and only then
+releases the secret that unlocks your GNOME login keyring. After that first sign-in, your face can
+unlock the lock screen without typing.
+
+## Features
+
+- **PIN sign-in checked by the TPM.** The keyring secret is sealed in the TPM under your PIN and
+  bound to your Secure Boot state. Wrong guesses are counted and locked out by the TPM itself.
+- **One prompt for PIN or password.** Your password keeps working everywhere, also unlocks the
+  keyring through the TPM, and is checked before the TPM so typos never cost lockout attempts.
+- **Keyring unlocks with no extra step**, through GNOME's own `pam_gnome_keyring`.
+- **Never freezes login.** If the daemon is slow or stopped, PAM falls back to the password within
+  3 seconds.
+- **Offline recovery code** for a forgotten PIN or a Secure Boot change.
+- **Optional face re-authentication** with an IR camera (calibrated against a Logitech Brio
+  profile), after a PIN or password sign-in.
+- **Optional runtime guard** (BPF-LSM) that keeps even root away from the TPM and the daemon's
+  memory until the next reboot.
+
+## How it works
+
+`tessd` is a small root daemon and the only program that talks to the TPM. It runs with no Linux
+capabilities in a tight systemd sandbox. `pam_tess.so` sits first in the PAM `auth` stack. When
+you type at the prompt, it asks `tessd` over a Unix socket. On success it replaces the typed text
+with the keyring secret so that `pam_gnome_keyring`, further down the stack, unlocks the keyring.
+`tessctl` is the command line for enrolling and managing your PIN.
+
+Read `docs/threat-model.md` for exactly what is and is not protected, and
+`docs/face-evaluation.md` for how face recognition was calibrated.
+
+## Requirements
+
+- Debian 13 with GNOME (other PAM-based distributions should work but are untested)
+- TPM 2.0 (`/dev/tpmrm0`) and Secure Boot
+- For the guard: the `bpf` LSM active (`cat /sys/kernel/security/lsm`); Debian 13 enables it
+- For face: an IR camera that exposes an 8-bit `GREY` V4L2 node
+
+Build dependencies: `build-essential pkg-config clang libtss2-dev libpam0g-dev libcrypt-dev
+libbpf-dev libelf-dev zlib1g-dev bpftool` and a Rust toolchain.
+
+## Install
+
+    git clone https://github.com/Adamkadaban/LinuxTPMKeyring-v2.git
+    cd LinuxTPMKeyring-v2
+    ./deploy/install.sh              # or ./deploy/install.sh --hardened to arm the guard at boot
+
+The installer builds everything, installs `tessd` as a systemd service, and adds `pam_tess` to the
+`auth` and `password` stacks with `pam-auth-update`.
+
+## Enroll
+
+Run this as yourself inside your desktop session:
+
+    tessctl enroll
+
+It asks for your login password and a new PIN (4 to 16 digits), re-keys your existing login keyring
+in place (every item is kept), and prints a **recovery code**. Write it down and keep it offline.
+
+Then sign out and back in with your PIN.
+
+## Everyday use
+
+    tessctl status          # enrollment, boot state, TPM failure count, face state
+    tessctl change-pin
+    tessctl recover         # recovery code + password: new PIN, re-bind to current boot state
+    tessctl unenroll        # hand the keyring back to your password and remove tess data
+
+Changing your password with `passwd` updates the TPM binding automatically. If an administrator
+resets your password, run `tessctl recover` once.
+
+## Face
+
+1. Fetch the models and install the example configuration:
+
+       sudo ./tools/fetch-models.sh /usr/share/tess/models
+       sudo install -D -m 0644 deploy/face.toml.example /etc/tess/face.toml
+       sudo systemctl restart tessd
+
+2. Sign in with your PIN or password, then enroll while looking at the camera, moving your head
+   slightly, with and without glasses if you wear them:
+
+       tessctl face enroll
+
+Face works at the lock screen, `sudo`, and polkit after you have signed in with your PIN or
+password since the last reboot. It never releases the keyring secret on its own.
+
+## Hardened profile
+
+`./deploy/install.sh --hardened` enables `tess-guard.service`, which arms a BPF-LSM policy at boot.
+Also add `lockdown=confidentiality` to the kernel command line. While armed, nobody (root included)
+can open the TPM device except `tessd`, trace or kill `tessd`, use `bpf()`, or replace the `tessd`
+binary. To update tess on a guarded machine: `sudo systemctl disable tess-guard`, reboot, update,
+`sudo systemctl enable tess-guard`, reboot.
+
+## Uninstall
+
+Every user runs `tessctl unenroll` first, then:
+
+    ./deploy/install.sh --uninstall
+
+## Testing
+
+Tests that touch a TPM, PAM, or a keyring run only on a dedicated test machine, never on your
+own computer. `deploy/azure/provision.sh` creates a Debian 13 Trusted Launch VM with a real vTPM.
+On it:
+
+    ./deploy/install.sh
+    tests/e2e.sh        # 48 checks: enrollment, PIN and password sign-in, lockout handling, recovery
+    tests/face.sh ...   # 24 checks through PAM with a mock IR camera (see docs/face-evaluation.md)
+    tests/guard.sh      # arms the guard and checks that root is denied (reboot to disarm)
+    tests/reboot.sh     # after a reboot with the guard enabled
+
+`cargo test --workspace` runs the unit tests and needs no hardware.
+
+## License
+
+MIT. The face models are downloaded separately and carry their own licenses (YuNet MIT, EdgeFace
+BSD-3, FLIR MIT).

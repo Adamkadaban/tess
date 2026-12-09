@@ -1,0 +1,40 @@
+# AGENTS.md
+
+## Project
+
+tess v2: TPM-backed PIN/password/face sign-in for Linux that unlocks the GNOME login keyring.
+Design and limits: `docs/threat-model.md`. Face calibration: `docs/face-evaluation.md`.
+Journal of solved problems: `NOTES.md` (read before non-trivial work, append after).
+
+Crates: `tess-tpm` (sealing), `tess-proto` (socket protocol), `tessd` (root daemon, sole TPM user),
+`pam-tess` (`pam_tess.so`), `tessctl` (CLI), `tess-face` (IR face pipeline, `face-eval`),
+`tess-guard` (BPF-LSM guard).
+
+## Hard rules
+
+- **Nothing touching a TPM, PAM, keyring, or camera runs on the developer's laptop.** Build and
+  test on the Azure test VM (`deploy/azure/provision.sh`; Trusted Launch, real vTPM). Deallocate it
+  whenever idle (`deploy/azure/deallocate.sh`) and delete it when done (`deploy/azure/teardown.sh`).
+- No GitHub Actions CI. Quality gates run on the test VM before every push:
+
+      cargo fmt --all --check
+      cargo clippy --workspace --all-targets -- -D warnings
+      cargo test --workspace
+      tests/e2e.sh && tests/face.sh SESSIONS MODELS 0.66 && tests/guard.sh   # then reboot, tests/reboot.sh
+
+- `unsafe` only in: `pam-tess/src/ffi.rs`, `tessd/src/shadow.rs`, `tess-face/src/v4l2_sys.rs`, and
+  the generated BPF skeleton in `tess-guard`. Everything else is `forbid`/`deny(unsafe_code)`.
+- The PAM module must never block login: every daemon call has a timeout and every failure returns
+  `PAM_IGNORE` so `pam_unix` still runs.
+- Never persist `K`, a PIN, or anything derived from them outside the TPM, except the
+  recovery-code ciphertext.
+- Face never releases `K` and is only offered after a PIN/password sign-in this boot.
+- Do not copy code from GPL projects (for example GunduLabs/gaze); learning interface facts is fine.
+
+## Style
+
+- Conventional Commits. Small, complete commits.
+- Comments only for non-obvious reasons (TPM policy, security invariants, hardware quirks).
+- Errors propagate with context (`thiserror` in libraries, `anyhow` in binaries); never swallowed
+  on a security path.
+- User-facing prose: no em dashes, no emojis.

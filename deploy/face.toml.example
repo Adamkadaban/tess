@@ -1,0 +1,12 @@
+# Face re-authentication for tessd. Remove this file to disable face.
+# camera: "v4l2:auto" picks the first 8-bit GREY (IR) video node; or name one, e.g. "v4l2:/dev/video2".
+camera = "v4l2:auto"
+detector = "/usr/share/tess/models/yunet.onnx"
+recognizer = "/usr/share/tess/models/edgeface_s.onnx"
+recognizer_norm = "symmetric"
+model_id = "edgeface_s_gamma_05"
+# Cosine similarity; 0.66 gave a session false-accept rate of at most 1e-4 in docs/face-evaluation.md.
+threshold = 0.66
+pad_model = "/usr/share/tess/models/flir.onnx"
+pad_threshold = 0.5
+verify_deadline_ms = 4000

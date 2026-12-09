@@ -1,0 +1,53 @@
+# Notes
+
+Append-only journal of solved problems and surprises. Newest at the bottom.
+
+## 2026-12-08: Azure Trusted Launch vTPM allows only 3 dictionary-attack failures
+**Resolution:** `max_auth_fail=3`, `lockout_interval=1000s`. `tessd` checks typed text against shadow
+before the TPM, enforces digit-only PINs, and keeps the last TPM attempt for the password path.
+`crates/tessd/src/engine.rs` (`pin_attempt_allowed`, `authenticate`).
+
+## 2026-12-08: tessd could not open /dev/tpmrm0 inside its sandbox
+**Resolution:** installing tpm2-tools re-owns the node `tss:tss 0660`; with
+`CapabilityBoundingSet=` root has no DAC override, so the unit adds `SupplementaryGroups=tss`.
+`deploy/systemd/tessd.service`.
+
+## 2026-12-08: pam_tess.so failed to load ("undefined symbol: pam_info")
+**Resolution:** `pam_info`/`pam_error` are macros in `<security/pam_ext.h>`; call `pam_prompt`.
+libpam's error then names its fallback path `/usr/lib/security/`, which is misleading; the module
+directory on Debian 13 is `/usr/lib/x86_64-linux-gnu/security`. `crates/pam-tess/src/ffi.rs`.
+
+## 2026-12-08: pamtester chauthtok never exercised the password rebind
+**Resolution:** as root, `pam_unix` skips the old-password prompt, so `PAM_OLDAUTHTOK` is unset.
+Tests run the real `passwd` as the user under `script` for a pty. `tests/lib.sh` (`user_passwd`).
+
+## 2026-12-08: tess-guard.service silently never ran at boot
+**Resolution:** there is no `sys-fs-bpf.mount` unit (PID 1 mounts bpffs itself); `Requires=` on it
+dropped the job without a log line. Order after `tpm2.target` instead so device nodes exist.
+`deploy/systemd/tess-guard.service`.
+
+## 2026-12-08: reinstall failed with "cannot remove /usr/libexec/tess/tessd"
+**Resolution:** working as intended: the armed guard denies unlink of the tessd binary. Updates on a
+guarded machine need: disable `tess-guard`, reboot, update, enable, reboot. Documented in README.
+
+## 2026-12-08: tract 0.23 tensor access
+**Resolution:** `TValue::as_slice` is gone; use `into_tensor().try_as_plain_ram()?.as_slice::<f32>()`.
+The Hugging Face YuNet export has a fixed 1x3x640x640 input. `crates/tess-face/src/models.rs`.
+
+## 2026-12-08: first mock IR renderer made faces over-exposed
+**Resolution:** normalizing whole-frame brightness to the Brio's ~91 pushed CBSR faces (dark
+backgrounds) to ~236, and YuNet found faces in 38% of frames. Exposure is now set from the face
+region (target 135 to 185, real Brio ~157) plus a dim emitter-lit room. `tools/mockir/make_mock.py`.
+
+## 2026-12-08: FLIR anti-spoofing cannot separate synthetic NIR prints
+**Resolution:** both real and synthetic-print faces score ~1.0, because the synthetic print is a
+real NIR face. Added a bright-surround check (paper reflects NIR) which cut print acceptance from
+55% to 23% on calibration identities. Needs real print captures to validate.
+`crates/tess-face/src/pipeline.rs` (`surround_ratio`).
+
+## 2026-12-08: enrollment refused genuine users ("a different face appeared")
+**Resolution:** the identity-consistency check reused the 0.66 match threshold; glasses on/off
+lowers same-person similarity. It now uses 0.45. `crates/tess-face/src/pipeline.rs`.
+
+## 2026-12-08: `pkill -f <script>` over ssh killed its own session
+**Resolution:** the remote `bash -c` command line contains the pattern. Kill by PID instead.
