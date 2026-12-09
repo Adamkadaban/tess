@@ -1,0 +1,18 @@
+[Unit]
+Description=tess BPF-LSM runtime guard (stays armed until reboot)
+Documentation=https://github.com/Adamkadaban/LinuxTPMKeyring-v2
+# bpffs is mounted by PID 1 itself (there is no sys-fs-bpf.mount unit); the TPM nodes must exist
+# before their device numbers are captured.
+After=local-fs.target tpm2.target
+Wants=tpm2.target
+Before=tessd.service
+ConditionPathExists=/sys/kernel/btf/vmlinux
+ConditionPathExists=!/sys/fs/bpf/tess-guard
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/tess/tess-guard arm
+
+[Install]
+WantedBy=multi-user.target
