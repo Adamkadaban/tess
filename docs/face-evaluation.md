@@ -62,6 +62,17 @@ renderings, and measured once on three more, with different photos, distances, n
 - the right person accepted on the first try: **95.5%**, about 1.2 seconds after the camera starts
 - enrollments that failed: 1 of 197 people
 
+A later rendering, used to check guided enrolling (one view per direction), was less kind. With the same
+recordings:
+
+- before: 5 of 230,496 strangers accepted, the right person on the first try 94.0%
+- guided: 6 of 229,320 strangers accepted, the right person on the first try 95.8%
+
+All of these are one pair of people who look alike to all three recognizers. Taking the four
+renderings together, about 1 in 115,000 attempts by strangers succeeds, but not evenly: for most pairs
+it practically never does, and for a rare lookalike most attempts do. A look in color, which these
+infrared-only data cannot test, has to agree as well unless the head turn is used.
+
 On nine older renderings the whole-face score alone reached 3.6 for 2 of 2,071,236 stranger attempts.
 The extra checks can only lower that.
 

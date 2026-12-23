@@ -138,11 +138,11 @@ On it:
 
     ./deploy/install.sh
     tests/e2e.sh        # 53 checks: enrollment, PIN and password sign-in, lockout handling, recovery
-    tests/face.sh SESSIONS MODELS   # 58 checks through PAM with a mock IR camera
+    tests/face.sh SESSIONS MODELS   # 57 checks through PAM with a mock IR camera
     tests/camera.sh SESSIONS        # 13 checks with a software USB IR camera (needs linux-image-amd64)
     tests/guard.sh      # 42 checks: arms the guard, root denied (each with a control), sign-in works
     tests/reboot.sh     # after a reboot with the guard enabled
-    tests/lockscreen.sh SCENES MODELS   # the real GNOME greeter and lock screen (needs a desktop on the VM)
+    tests/lockscreen.sh SCENES MODELS   # 25 checks: the real GNOME greeter and lock screen (needs a desktop)
 
 `cargo test --workspace` runs the unit tests and needs no hardware.
 

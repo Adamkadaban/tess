@@ -44,7 +44,7 @@ plug SERIAL-A "genuine/$P-01"
 check "the enrolled camera signs in" face_login
 plug SERIAL-B "genuine/$P-01"
 check "the same face from another camera is refused" not face_login
-check "tessd noticed the other camera" log_has 6 "denied (FaceUnavailable)"
+check "tessd noticed the other camera" log_has 6 "denied (FaceOutdated)"
 plug SERIAL-A "genuine/$P-01"
 check "the enrolled camera still works" face_login
 unplug

@@ -155,7 +155,8 @@ Face is a **re-authentication convenience**, not a credential:
   This stops a plugged-in device that plays back an infrared recording (CVE-2021-34466 on Windows).
   Someone who has learned the camera's USB serial number can build a device that copies it. A camera
   without a serial number is only tied to its model and USB port.
-- In the mock evaluation about 1 in 345,000 attempts by another person was accepted, from 197 people.
+- In the mock evaluation about 1 in 115,000 attempts by another person was accepted, from 197 people.
+  Most of those come from a single pair of lookalikes, for whom nearly every attempt works.
   See `docs/face-evaluation.md` for what that does and does not show. Close relatives are more likely
   to pass.
 - The models and all of this code are public, so an attacker can compute a disguise against them. Ones
