@@ -3,6 +3,7 @@
 //! sign-in this boot.
 
 use std::path::Path;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -22,11 +23,23 @@ pub const CONFIG_PATH: &str = "/etc/tess/face.toml";
 pub enum FaceError {
     #[error("face engine unavailable: {0}")]
     Unavailable(String),
+    /// A failed attempt: someone else, or something that looked like a picture.
     #[error("not recognized: {0}")]
     NoMatch(String),
+    /// Nobody could be compared, for example an empty chair. Not an attempt.
+    #[error("{0}")]
+    NotSeen(String),
+}
+
+/// When face may be used, from the configuration file.
+#[derive(Clone, Debug)]
+pub struct FacePolicy {
+    pub services: Vec<String>,
+    pub reauth_after: Duration,
 }
 
 pub trait FaceEngine: Send {
+    fn policy(&self) -> FacePolicy;
     fn enroll(&mut self, samples: u32) -> Result<FaceTemplate, FaceError>;
     fn verify(&mut self, template: &FaceTemplate) -> Result<(), FaceError>;
 }
@@ -52,17 +65,25 @@ impl TessFace {
 }
 
 impl FaceEngine for TessFace {
+    fn policy(&self) -> FacePolicy {
+        FacePolicy {
+            services: self.pipeline.config.services.clone(),
+            reauth_after: Duration::from_secs(self.pipeline.config.reauth_after_secs),
+        }
+    }
+
     fn enroll(&mut self, samples: u32) -> Result<FaceTemplate, FaceError> {
         self.pipeline
             .enroll(self.camera.as_mut(), samples as usize)
-            .map_err(|e| FaceError::NoMatch(e.to_string()))
+            .map_err(|e| FaceError::NotSeen(e.to_string()))
     }
 
     fn verify(&mut self, template: &FaceTemplate) -> Result<(), FaceError> {
         match self.pipeline.verify(self.camera.as_mut(), template) {
-            Ok(Verdict::Match { .. }) => Ok(()),
-            Ok(Verdict::NoMatch { .. }) => Err(FaceError::NoMatch("face did not match".into())),
-            Ok(Verdict::Inconclusive { reason }) => Err(FaceError::NoMatch(reason)),
+            Ok(Verdict::Match) => Ok(()),
+            Ok(Verdict::NoMatch) => Err(FaceError::NoMatch("face did not match".into())),
+            Ok(Verdict::Suspicious { reason }) => Err(FaceError::NoMatch(reason)),
+            Ok(Verdict::Inconclusive { reason }) => Err(FaceError::NotSeen(reason)),
             Err(e) => Err(FaceError::Unavailable(e.to_string())),
         }
     }
@@ -126,9 +147,11 @@ mod tests {
     #[test]
     fn template_round_trips_only_with_the_right_secret_and_uid() {
         let t = FaceTemplate {
-            model_id: "m".into(),
-            embeddings: vec![vec![0.5, -0.5]],
-            threshold: 0.6,
+            camera: tess_face::CameraId::Mock,
+            galleries: vec![tess_face::Gallery {
+                model_id: "m".into(),
+                embeddings: vec![vec![0.5, -0.5]],
+            }],
         };
         let k = template_key(b"secret", 1000);
         let sealed = seal_template(&k, 1000, &t).unwrap();

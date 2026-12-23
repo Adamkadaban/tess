@@ -25,6 +25,17 @@ status_has() { sudo -u "$U" tessctl status --json | grep -q "$1"; }
 da_counter() { printf '%d' "$(sudo tpm2_getcap properties-variable | awk '/TPM2_PT_LOCKOUT_COUNTER/{print $2}')"; }
 da_clear() { sudo tpm2_dictionarylockout --clear-lockout >/dev/null; }
 
+# Sign-in works as soon as tessd starts; face follows once its models are loaded.
+wait_face() {
+  local pid
+  pid="$(systemctl show -p MainPID --value tessd)"
+  for _ in $(seq 150); do
+    sudo journalctl -u tessd "_PID=$pid" --no-pager | grep -q "face re-authentication enabled" && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
 stop_keyring() { sudo pkill -u "$U" -f gnome-keyring-daemon 2>/dev/null; sleep 0.5; }
 wait_keyring() { for _ in $(seq 50); do [[ -S "$RUN/keyring/control" ]] && break; sleep 0.1; done; sleep 0.5; }
 start_keyring_locked() {

@@ -20,7 +20,7 @@ Crates: `tess-tpm` (sealing), `tess-proto` (socket protocol), `tessd` (root daem
       cargo fmt --all --check
       cargo clippy --workspace --all-targets -- -D warnings
       cargo test --workspace
-      tests/e2e.sh && tests/face.sh SESSIONS MODELS 0.66 && tests/guard.sh   # then reboot, tests/reboot.sh
+      tests/e2e.sh && tests/face.sh SESSIONS MODELS && tests/camera.sh SESSIONS && tests/guard.sh   # then reboot, tests/reboot.sh
 
 - `unsafe` only in: `pam-tess/src/ffi.rs`, `tessd/src/shadow.rs`, `tess-face/src/v4l2_sys.rs`, and
   the generated BPF skeleton in `tess-guard`. Everything else is `forbid`/`deny(unsafe_code)`.
@@ -29,6 +29,10 @@ Crates: `tess-tpm` (sealing), `tess-proto` (socket protocol), `tessd` (root daem
 - Never persist `K`, a PIN, or anything derived from them outside the TPM, except the
   recovery-code ciphertext.
 - Face never releases `K` and is only offered after a PIN/password sign-in this boot.
+- Face is lock screen only by default, enrolling it needs the PIN or password, and only the enrolled
+  camera is accepted. Do not weaken these for convenience.
+- `face-eval` on mock data touches no TPM, PAM, or camera and may run anywhere. The test VM is
+  burstable and becomes very slow once its CPU credits run out.
 - Do not copy code from GPL projects (for example GunduLabs/gaze); learning interface facts is fine.
 
 ## Style

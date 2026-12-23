@@ -89,8 +89,13 @@ resets your password, run `tessctl recover` once.
 
        tessctl face enroll
 
-Face works at the lock screen, `sudo`, and polkit after you have signed in with your PIN or
-password since the last reboot. It never releases the keyring secret on its own.
+Enrolling asks for your PIN or password. Afterwards face unlocks the lock screen: look at the camera,
+then turn your head a little to show you are not a photo. It works once you have signed in with your
+PIN or password since the last restart and within the last 72 hours, only with the camera you enrolled
+with, and it never releases the keyring secret on its own.
+
+`/etc/tess/face.toml` has switches for the head turn, the time limit, and which services may use face.
+Leave `sudo` out: any program running as you could then get root whenever you are at your desk.
 
 ## Hardened profile
 
@@ -117,8 +122,9 @@ own computer. `deploy/azure/provision.sh` creates a Debian 13 Trusted Launch VM 
 On it:
 
     ./deploy/install.sh
-    tests/e2e.sh        # 50 checks: enrollment, PIN and password sign-in, lockout handling, recovery
-    tests/face.sh ...   # 24 checks through PAM with a mock IR camera (see docs/face-evaluation.md)
+    tests/e2e.sh        # 51 checks: enrollment, PIN and password sign-in, lockout handling, recovery
+    tests/face.sh SESSIONS MODELS   # 44 checks through PAM with a mock IR camera
+    tests/camera.sh SESSIONS        # 13 checks with a software USB IR camera (needs linux-image-amd64)
     tests/guard.sh      # 42 checks: arms the guard, root denied (each with a control), sign-in works
     tests/reboot.sh     # after a reboot with the guard enabled
 
@@ -127,4 +133,4 @@ On it:
 ## License
 
 MIT. The face models are downloaded separately and carry their own licenses (YuNet MIT, EdgeFace
-BSD-3, FLIR MIT).
+BSD-3, SFace Apache-2.0, FRIR MIT, FLIR MIT).

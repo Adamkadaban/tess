@@ -13,5 +13,5 @@ serde_json.workspace = true
 toml = "1"
 thiserror.workspace = true
 anyhow.workspace = true
-nix = { workspace = true, features = ["ioctl", "poll"] }
+nix = { workspace = true, features = ["fs", "ioctl", "poll"] }
 libc.workspace = true

@@ -24,7 +24,7 @@ hmac = "0.12"
 chacha20poly1305 = "0.10"
 getrandom = { version = "0.3", features = ["std"] }
 subtle = "2.6"
-nix = { version = "0.30", features = ["socket", "user", "mman", "process", "resource", "fs", "uio"] }
+nix = { version = "0.30", features = ["socket", "user", "mman", "process", "resource", "fs", "uio", "time"] }
 libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 rpassword = "7"

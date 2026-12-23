@@ -5,13 +5,22 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::align::{align, pose};
+use crate::align::{ALIGNED, align, pose};
 use crate::camera::{Camera, FrameStream};
+use crate::camera_id::CameraId;
 use crate::image::Gray;
+use crate::liveness::{self, Turn};
 use crate::models::{Detection, Detector, PadModel, PixelNorm, Recognizer, cosine};
 use crate::{Error, Result};
 
-const ENROLL_CONSISTENCY: f32 = 0.45;
+/// Similarity below which two frames are taken to show different people. Looser than the match
+/// threshold because glasses, or a turned head, lower similarity between frames of one person.
+const SAME_PERSON: f32 = 0.45;
+/// While waiting for a head turn, how many frames in a row may lack a usable face before the check
+/// starts over. Swapping a print for a real face takes longer than this.
+const MAX_TRACK_GAP: usize = 2;
+/// Similarity above which an enrollment view adds nothing new.
+const SAME_VIEW: f32 = 0.98;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,12 +30,21 @@ pub struct FaceConfig {
     pub detector: PathBuf,
     #[serde(default = "d_detector_size")]
     pub detector_size: usize,
-    pub recognizer: PathBuf,
-    pub recognizer_norm: PixelNorm,
-    /// Identifies the embedding space; templates from another model are refused.
-    pub model_id: String,
-    /// Cosine similarity a frame must reach against the enrolled gallery.
+    /// Average, over the recognizers, of how many `stranger_spread`s the similarity is above what
+    /// strangers score. Different models are fooled by different people, so together they separate
+    /// people far better than any one of them.
     pub threshold: f32,
+    #[serde(rename = "recognizer")]
+    pub recognizers: Vec<RecognizerConfig>,
+    #[serde(default)]
+    pub liveness: Liveness,
+    /// PAM services that may use face. Only the lock screen by default: anything running as the user
+    /// can call `sudo`, and the user's face would approve it without them noticing.
+    #[serde(default = "d_services")]
+    pub services: Vec<String>,
+    /// Face stops working this long after the last PIN or password sign-in.
+    #[serde(default = "d_reauth")]
+    pub reauth_after_secs: u64,
     #[serde(default)]
     pub pad_model: Option<PathBuf>,
     #[serde(default = "d_pad_threshold")]
@@ -42,6 +60,34 @@ pub struct FaceConfig {
     pub mock_fps: u32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecognizerConfig {
+    pub path: PathBuf,
+    pub norm: PixelNorm,
+    /// Identifies the embedding space; templates from another model are refused.
+    pub model_id: String,
+    /// Mean and standard deviation of the cosine similarity between different people.
+    pub stranger_mean: f32,
+    pub stranger_spread: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Liveness {
+    /// Also ask for a slight head turn, which a print cannot imitate.
+    #[default]
+    Turn,
+    /// Single-view checks only. A good infrared print can pass these.
+    Passive,
+}
+
+fn d_services() -> Vec<String> {
+    vec!["gdm-password".into()]
+}
+fn d_reauth() -> u64 {
+    72 * 3600
+}
 fn d_detector_size() -> usize {
     640
 }
@@ -49,7 +95,7 @@ fn d_pad_threshold() -> f32 {
     0.5
 }
 fn d_deadline() -> u64 {
-    4000
+    7000
 }
 fn d_enroll_deadline() -> u64 {
     30000
@@ -72,8 +118,9 @@ pub struct Quality {
     /// The face must brighten by at least this much between the emitter-off and -on frames.
     pub min_emitter_delta: f32,
     pub max_surround_ratio: f32,
-    pub min_frames: usize,
-    pub max_frames: usize,
+    /// Usable frames averaged into the one picture that is compared. There is exactly one
+    /// comparison per attempt, so an impostor does not get several chances.
+    pub frames: usize,
 }
 
 impl Default for Quality {
@@ -88,18 +135,27 @@ impl Default for Quality {
             max_saturated: 0.15,
             min_emitter_delta: 25.0,
             max_surround_ratio: 0.85,
-            min_frames: 3,
-            max_frames: 5,
+            frames: 5,
         }
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Template {
+    /// The camera used to enroll. No other camera is accepted.
+    pub camera: CameraId,
+    pub galleries: Vec<Gallery>,
+}
+
+/// One recognizer's view of the enrolled person.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Gallery {
     pub model_id: String,
     pub embeddings: Vec<Vec<f32>>,
-    pub threshold: f32,
 }
+
+/// One embedding per configured recognizer.
+pub type Embeddings = Vec<Vec<f32>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reject {
@@ -119,7 +175,8 @@ pub struct FrameResult {
     /// bright paper there (paper reflects near-IR strongly); a real head has a dimmer background.
     pub surround_ratio: Option<f32>,
     pub pad_live: Option<f32>,
-    pub embedding: Option<Vec<f32>>,
+    /// The aligned face, if every check passed.
+    pub aligned: Option<Gray>,
     pub reject: Option<Reject>,
 }
 
@@ -130,92 +187,122 @@ pub struct ScanOutcome {
     pub last_reject: Option<Reject>,
 }
 
-/// Multi-frame decision: the median similarity over at least `min_frames` accepted frames must
-/// clear the threshold, so one lucky frame cannot carry an impostor and one bad frame cannot sink
-/// the genuine user. Stops early once decided.
-pub struct Decider {
-    min_frames: usize,
-    max_frames: usize,
-    threshold: f32,
-    sims: Vec<f32>,
+/// Gathers aligned faces of one person into an average, which is much cleaner than any single frame.
+struct Average {
+    sum: Vec<f32>,
+    fronts: Vec<[(f32, f32); 5]>,
+    last: Option<Detection>,
 }
 
-impl Decider {
-    pub fn new(q: &Quality, threshold: f32) -> Self {
+impl Average {
+    fn new() -> Self {
         Self {
-            min_frames: q.min_frames,
-            max_frames: q.max_frames,
-            threshold,
-            sims: Vec::new(),
+            sum: vec![0.0; ALIGNED * ALIGNED],
+            fronts: Vec::new(),
+            last: None,
         }
     }
 
-    pub fn push(&mut self, similarity: f32) -> Option<Verdict> {
-        self.sims.push(similarity);
-        if self.sims.len() < self.min_frames {
-            return None;
+    /// Add a frame and return how many are in. A face that is not where the last one was starts
+    /// over, so two people are never blended.
+    fn push(&mut self, face: &Detection, aligned: &Gray) -> usize {
+        if self.last.as_ref().is_some_and(|last| !follows(last, face)) {
+            *self = Self::new();
         }
-        let m = median(&self.sims);
-        if m >= self.threshold {
-            Some(Verdict::Match {
-                similarity: m,
-                frames: self.sims.len(),
-            })
-        } else if self.sims.len() >= self.max_frames {
-            Some(Verdict::NoMatch {
-                similarity: m,
-                frames: self.sims.len(),
-            })
-        } else {
-            None
+        for (s, p) in self.sum.iter_mut().zip(&aligned.data) {
+            *s += f32::from(*p);
         }
+        self.fronts.push(face.landmarks);
+        self.last = Some(face.clone());
+        self.fronts.len()
     }
 
-    pub fn finish(&self, scan: &ScanOutcome) -> Verdict {
-        if self.sims.len() >= self.min_frames {
-            let m = median(&self.sims);
-            return if m >= self.threshold {
-                Verdict::Match {
-                    similarity: m,
-                    frames: self.sims.len(),
-                }
-            } else {
-                Verdict::NoMatch {
-                    similarity: m,
-                    frames: self.sims.len(),
-                }
-            };
+    fn picture(&self) -> Gray {
+        let n = self.fronts.len().max(1) as f32;
+        Gray {
+            width: ALIGNED,
+            height: ALIGNED,
+            data: self.sum.iter().map(|s| (s / n).round() as u8).collect(),
         }
-        Verdict::Inconclusive {
-            reason: match (scan.saw_warm, scan.saw_cold, &scan.last_reject) {
-                (false, _, _) => "nothing lit in front of the camera".into(),
-                (_, false, _) => "camera produced no emitter-off frame".into(),
-                (_, _, Some(r)) => format!("{r:?}"),
-                (_, _, None) => "no usable face frames".into(),
-            },
+    }
+}
+
+/// Whether `next` can be the same object as `last` a moment later.
+fn follows(last: &Detection, next: &Detection) -> bool {
+    let centre = |d: &Detection| ((d.bbox.0 + d.bbox.2) / 2.0, (d.bbox.1 + d.bbox.3) / 2.0);
+    let (a, b) = (centre(last), centre(next));
+    let (w, n) = (last.width(), next.width());
+    (a.0 - b.0).hypot(a.1 - b.1) < 0.4 * w && (0.75..=1.33).contains(&(n / w))
+}
+
+impl ScanOutcome {
+    fn verdict(&self) -> Verdict {
+        match &self.last_reject {
+            Some(r @ (Reject::NoEmitterResponse | Reject::BrightSurround | Reject::Spoof(_))) => {
+                Verdict::Suspicious {
+                    reason: format!("{r:?}"),
+                }
+            }
+            _ if !self.saw_warm => inconclusive("nothing lit in front of the camera"),
+            _ if !self.saw_cold => inconclusive("camera produced no emitter-off frame"),
+            Some(Reject::Quality(m)) => inconclusive(m),
+            _ => inconclusive("no usable face frames"),
         }
+    }
+}
+
+fn inconclusive(reason: &str) -> Verdict {
+    Verdict::Inconclusive {
+        reason: reason.into(),
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
-    Match { similarity: f32, frames: usize },
-    NoMatch { similarity: f32, frames: usize },
-    Inconclusive { reason: String },
+    Match,
+    NoMatch,
+    /// Looked like a picture or a fake, or was recognized but never showed depth. Counts as a failed
+    /// attempt.
+    Suspicious {
+        reason: String,
+    },
+    /// Nobody was compared, so this is not a failed attempt.
+    Inconclusive {
+        reason: String,
+    },
+}
+
+/// The person has been recognized and must now turn their head without leaving the camera's sight.
+struct Tracking {
+    front: [(f32, f32); 5],
+    last: Detection,
+    gap: usize,
 }
 
 pub struct Pipeline {
     pub config: FaceConfig,
     detector: Detector,
-    recognizer: Recognizer,
+    recognizers: Vec<Recognizer>,
     pad: Option<PadModel>,
 }
 
 impl Pipeline {
     pub fn load(config: FaceConfig) -> Result<Self> {
+        if config.recognizers.is_empty() {
+            return Err(Error::Config(
+                "at least one [[recognizer]] is needed".into(),
+            ));
+        }
+        if config.recognizers.iter().any(|m| m.stranger_spread <= 0.0) {
+            return Err(Error::Config("stranger_spread must be positive".into()));
+        }
         let mut detector = Detector::load(&config.detector, config.detector_size)?;
         detector.score_threshold = config.quality.min_score.min(0.6);
-        let recognizer = Recognizer::load(&config.recognizer, config.recognizer_norm)?;
+        let recognizers = config
+            .recognizers
+            .iter()
+            .map(|r| Recognizer::load(&r.path, r.norm))
+            .collect::<Result<_>>()?;
         let pad = config
             .pad_model
             .as_deref()
@@ -224,13 +311,16 @@ impl Pipeline {
         Ok(Self {
             config,
             detector,
-            recognizer,
+            recognizers,
             pad,
         })
     }
 
-    pub fn recognizer(&self) -> &Recognizer {
-        &self.recognizer
+    fn embed(&self, aligned: &Gray) -> Result<Embeddings> {
+        self.recognizers
+            .iter()
+            .map(|r| r.embed_aligned(aligned))
+            .collect()
     }
 
     pub fn detector(&self) -> &Detector {
@@ -254,7 +344,7 @@ impl Pipeline {
             emitter_delta: None,
             surround_ratio: None,
             pad_live: None,
-            embedding: None,
+            aligned: None,
             reject: None,
         };
         let Some(det) = self.primary_face(frame)? else {
@@ -300,7 +390,7 @@ impl Pipeline {
                 .map(Reject::Spoof)
         };
         if reject.is_none() {
-            r.embedding = Some(self.recognizer.embed_aligned(&aligned)?);
+            r.aligned = Some(aligned);
         }
         r.reject = reject;
         Ok(r)
@@ -308,13 +398,13 @@ impl Pipeline {
 
     /// Verify against `template` from a live stream within the configured deadline.
     pub fn verify(&self, camera: &mut dyn Camera, template: &Template) -> Result<Verdict> {
-        if template.model_id != self.config.model_id {
-            return Err(Error::Template(
-                "template was enrolled with a different model; re-enroll".into(),
-            ));
-        }
         let deadline = Instant::now() + Duration::from_millis(self.config.verify_deadline_ms);
         let mut stream = camera.stream()?;
+        if *stream.camera() != template.camera {
+            return Err(Error::Template(
+                "this is not the camera you enrolled with; sign in and enroll again".into(),
+            ));
+        }
         self.verify_stream(stream.as_mut(), template, deadline)
     }
 
@@ -324,23 +414,138 @@ impl Pipeline {
         template: &Template,
         deadline: Instant,
     ) -> Result<Verdict> {
-        let mut decider = Decider::new(&self.config.quality, template.threshold);
-        let mut verdict = None;
-        let outcome = self.scan(stream, deadline, |_, e| {
-            verdict = decider.push(best_similarity(&e, template));
-            verdict.is_some()
+        let configured = self.config.recognizers.iter().map(|r| &r.model_id);
+        if !configured.eq(template.galleries.iter().map(|g| &g.model_id)) {
+            return Err(Error::Template(
+                "enrolled with different recognition models; enroll again".into(),
+            ));
+        }
+        let mut average = Average::new();
+        let outcome = self.scan(stream, deadline, |_, face, aligned| {
+            average.push(face, aligned) >= self.config.quality.frames
         })?;
-        Ok(verdict.unwrap_or_else(|| decider.finish(&outcome)))
+        let (Some(last), true) = (
+            average.last.clone(),
+            average.fronts.len() >= self.config.quality.frames,
+        ) else {
+            return Ok(outcome.verdict());
+        };
+        let score = self.score(&similarities(&self.embed(&average.picture())?, template));
+        if score.is_nan() || score < self.config.threshold {
+            return Ok(Verdict::NoMatch);
+        }
+        if self.config.liveness == Liveness::Passive {
+            return Ok(Verdict::Match);
+        }
+        let tracking = Tracking {
+            front: liveness::average(&average.fronts),
+            last,
+            gap: 0,
+        };
+        // From here on every outcome but a match is a failed attempt, including a camera that is
+        // unplugged halfway.
+        self.await_turn(stream, template, tracking, deadline)
+            .or_else(|e| {
+                Ok(Verdict::Suspicious {
+                    reason: e.to_string(),
+                })
+            })
+    }
+
+    /// How far the similarities are above a stranger's, averaged over the recognizers.
+    pub fn score(&self, similarities: &[f32]) -> f32 {
+        let models = &self.config.recognizers;
+        similarities
+            .iter()
+            .zip(models)
+            .map(|(s, m)| (s - m.stranger_mean) / m.stranger_spread)
+            .sum::<f32>()
+            / models.len() as f32
+    }
+
+    /// The first complete average picture in a stream and the frame that completed it, exactly as
+    /// verification would compare it.
+    pub fn first_picture(
+        &self,
+        stream: &mut dyn FrameStream,
+        deadline: Instant,
+    ) -> Result<Option<(Embeddings, usize)>> {
+        let mut average = Average::new();
+        let mut at = 0;
+        self.scan(stream, deadline, |i, face, aligned| {
+            at = i;
+            average.push(face, aligned) >= self.config.quality.frames
+        })?;
+        if average.fronts.len() < self.config.quality.frames {
+            return Ok(None);
+        }
+        Ok(Some((self.embed(&average.picture())?, at)))
+    }
+
+    /// Follow the recognized face until it turns enough to show it has depth. The face must stay in
+    /// sight and stay the same person throughout, so a print cannot be swapped for a real head.
+    fn await_turn(
+        &self,
+        stream: &mut dyn FrameStream,
+        template: &Template,
+        mut tracking: Tracking,
+        deadline: Instant,
+    ) -> Result<Verdict> {
+        let suspicious = |reason: &str| {
+            Ok(Verdict::Suspicious {
+                reason: reason.into(),
+            })
+        };
+        // When the current run of turned views began, and how many it has.
+        let mut turned: Option<(Duration, usize)> = None;
+        while let Some(frame) = stream.next_frame(deadline)? {
+            if Instant::now() > deadline {
+                break;
+            }
+            let face = self
+                .primary_face(&frame)?
+                .filter(|_| frame.mean() >= self.config.quality.warm_min_mean);
+            let Some(face) = face else {
+                turned = None;
+                tracking.gap += 1;
+                if tracking.gap > MAX_TRACK_GAP {
+                    return suspicious("lost sight of your face");
+                }
+                continue;
+            };
+            if !follows(&tracking.last, &face) {
+                return suspicious("the face jumped");
+            }
+            // One recognizer is enough to notice another person, and keeps the view rate up.
+            let seen = self.recognizers[0].embed_aligned(&align(&frame, &face.landmarks))?;
+            if best_similarity(&seen, &template.galleries[0].embeddings) < SAME_PERSON {
+                return suspicious("the face changed");
+            }
+            let turn = liveness::turn(&tracking.front, &face.landmarks);
+            turned = turn.filter(Turn::shows_depth).map(|_| {
+                let (since, views) = turned.unwrap_or((stream.time(), 0));
+                (since, views + 1)
+            });
+            if turned.is_some_and(|(since, views)| {
+                views >= liveness::VIEWS && stream.time() - since >= liveness::HOLD
+            }) {
+                return Ok(Verdict::Match);
+            }
+            tracking.last = face;
+            tracking.gap = 0;
+        }
+        // Counted as a failed attempt, or a print could be tried at any number of angles.
+        suspicious("turn your head a little")
     }
 
     /// Walk a stream the way verification does: track the coldest emitter-off frame, analyze warm
-    /// frames, and hand each accepted frame's embedding (with its frame index) to `on_frame` until it
-    /// returns `true`.
+    /// frames, and hand each usable face and its aligned picture (with the frame index) to `on_frame`
+    /// until it returns `true`.
     pub fn scan(
         &self,
         stream: &mut dyn FrameStream,
         deadline: Instant,
-        mut on_frame: impl FnMut(usize, Vec<f32>) -> bool,
+        mut on_frame: impl FnMut(usize, &Detection, &Gray) -> bool,
     ) -> Result<ScanOutcome> {
         let q = &self.config.quality;
         let mut cold: Option<Gray> = None;
@@ -360,19 +565,19 @@ impl Pipeline {
             out.saw_warm = true;
             out.saw_cold |= cold.is_some();
             let r = self.analyze(&frame, cold.as_ref())?;
-            match r.embedding {
-                Some(e) => {
-                    if on_frame(index, e) {
+            match (r.detection, r.aligned) {
+                (Some(face), Some(aligned)) => {
+                    if on_frame(index, &face, &aligned) {
                         break;
                     }
                 }
-                None => out.last_reject = r.reject,
+                _ => out.last_reject = r.reject,
             }
         }
         Ok(out)
     }
 
-    /// Collect `samples` diverse, quality-gated embeddings of one consistent identity.
+    /// Collect `samples` diverse, quality-gated views of one consistent identity.
     pub fn enroll(&self, camera: &mut dyn Camera, samples: usize) -> Result<Template> {
         let deadline = Instant::now() + Duration::from_millis(self.config.enroll_deadline_ms);
         let mut stream = camera.stream()?;
@@ -385,49 +590,58 @@ impl Pipeline {
         samples: usize,
         deadline: Instant,
     ) -> Result<Template> {
-        let q = &self.config.quality;
-        let mut cold: Option<Gray> = None;
-        let mut gallery: Vec<Vec<f32>> = Vec::new();
-        while gallery.len() < samples {
-            let Some(frame) = stream.next_frame(deadline)? else {
-                break;
-            };
-            if frame.mean() < q.warm_min_mean {
-                if cold.as_ref().is_none_or(|c| frame.mean() < c.mean()) {
-                    cold = Some(frame);
-                }
-                continue;
+        let camera = stream.camera().clone();
+        let mut views: Vec<Embeddings> = Vec::new();
+        let mut average = Average::new();
+        let mut intruder = false;
+        let mut failure = None;
+        self.scan(stream, deadline, |_, face, aligned| {
+            if average.push(face, aligned) < self.config.quality.frames {
+                return false;
             }
-            let Some(e) = self.analyze(&frame, cold.as_ref())?.embedding else {
-                continue;
+            let view = match self.embed(&std::mem::replace(&mut average, Average::new()).picture())
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    failure = Some(e);
+                    return true;
+                }
             };
-            if let Some(first) = gallery.first() {
-                // Another person stepping in mid-enrollment must not be absorbed into the template.
-                // Looser than the match threshold: glasses on/off legitimately lowers similarity
-                // between one person's samples, while different people score far lower.
-                if cosine(first, &e) < ENROLL_CONSISTENCY.min(self.config.threshold) {
-                    return Err(Error::Template(
-                        "a different face appeared during enrollment".into(),
-                    ));
-                }
-                // Near-duplicates add nothing; wait for a slightly different pose or distance.
-                if gallery.iter().any(|g| cosine(g, &e) > 0.97) {
-                    continue;
-                }
+            // Another person stepping in mid-enrollment must not be absorbed into the template.
+            intruder = views
+                .first()
+                .is_some_and(|first| cosine(&first[0], &view[0]) < SAME_PERSON);
+            // Near-duplicates add nothing; wait for a slightly different pose or distance.
+            if !intruder && views.iter().all(|v| cosine(&v[0], &view[0]) <= SAME_VIEW) {
+                views.push(view);
             }
-            gallery.push(e);
+            intruder || views.len() >= samples
+        })?;
+        if let Some(e) = failure {
+            return Err(e);
         }
-        if gallery.len() < samples.min(3) {
+        if intruder {
+            return Err(Error::Template(
+                "a different face appeared during enrollment".into(),
+            ));
+        }
+        if views.len() < samples.min(3) {
             return Err(Error::Template(format!(
                 "only {} usable samples captured",
-                gallery.len()
+                views.len()
             )));
         }
-        Ok(Template {
-            model_id: self.config.model_id.clone(),
-            embeddings: gallery,
-            threshold: self.config.threshold,
-        })
+        let galleries = self
+            .config
+            .recognizers
+            .iter()
+            .enumerate()
+            .map(|(i, r)| Gallery {
+                model_id: r.model_id.clone(),
+                embeddings: views.iter().map(|v| v[i].clone()).collect(),
+            })
+            .collect();
+        Ok(Template { camera, galleries })
     }
 }
 
@@ -449,10 +663,19 @@ pub fn surround_ratio(frame: &Gray, bbox: (f32, f32, f32, f32)) -> Option<f32> {
     Some(vals.iter().sum::<f32>() / vals.len() as f32 / face)
 }
 
+/// Similarity to the enrolled person, per recognizer.
+pub fn similarities(e: &Embeddings, t: &Template) -> Vec<f32> {
+    t.galleries
+        .iter()
+        .zip(e)
+        .map(|(g, e)| best_similarity(e, &g.embeddings))
+        .collect()
+}
+
 /// Mean of the two best gallery matches: robust to one unlucky enrollment sample without letting a
 /// single outlier sample carry an impostor.
-pub fn best_similarity(e: &[f32], t: &Template) -> f32 {
-    let mut s: Vec<f32> = t.embeddings.iter().map(|g| cosine(e, g)).collect();
+pub fn best_similarity(e: &[f32], gallery: &[Vec<f32>]) -> f32 {
+    let mut s: Vec<f32> = gallery.iter().map(|g| cosine(e, g)).collect();
     s.sort_by(|a, b| b.total_cmp(a));
     match s.len() {
         0 => -1.0,
@@ -461,49 +684,84 @@ pub fn best_similarity(e: &[f32], t: &Template) -> f32 {
     }
 }
 
-pub fn median(v: &[f32]) -> f32 {
-    let mut s = v.to_vec();
-    s.sort_by(f32::total_cmp);
-    let n = s.len();
-    if n == 0 {
-        f32::NAN
-    } else if n % 2 == 1 {
-        s[n / 2]
-    } else {
-        s[n / 2 - 1]
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn median_uses_lower_middle_for_even_counts() {
-        assert_eq!(median(&[0.9, 0.1, 0.5]), 0.5);
-        assert_eq!(median(&[0.9, 0.1, 0.5, 0.7]), 0.5);
+    fn best_similarity_averages_top_two() {
+        let gallery = [vec![1.0, 0.0], vec![0.0, 1.0], vec![0.6, 0.8]];
+        let s = best_similarity(&[1.0, 0.0], &gallery);
+        assert!((s - 0.8).abs() < 1e-6);
+    }
+
+    fn face(x: f32, w: f32) -> Detection {
+        Detection {
+            bbox: (x, 100.0, x + w, 100.0 + w),
+            landmarks: [(x, 0.0); 5],
+            score: 1.0,
+        }
     }
 
     #[test]
-    fn best_similarity_averages_top_two() {
-        let t = Template {
-            model_id: "m".into(),
-            embeddings: vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![0.6, 0.8]],
-            threshold: 0.5,
+    fn averaging_starts_over_when_the_face_jumps() {
+        let shade = |v| Gray::filled(ALIGNED, ALIGNED, v);
+        let mut a = Average::new();
+        assert_eq!(a.push(&face(100.0, 100.0), &shade(10)), 1);
+        assert_eq!(a.push(&face(105.0, 98.0), &shade(20)), 2);
+        assert_eq!(a.picture().data[0], 15);
+        assert_eq!(a.push(&face(220.0, 100.0), &shade(200)), 1);
+        assert_eq!(a.picture().data[0], 200);
+    }
+
+    #[test]
+    fn only_suspicious_rejections_count_as_attempts() {
+        let outcome = |r| {
+            ScanOutcome {
+                saw_warm: true,
+                saw_cold: true,
+                last_reject: Some(r),
+            }
+            .verdict()
         };
-        let s = best_similarity(&[1.0, 0.0], &t);
-        assert!((s - 0.8).abs() < 1e-6);
+        assert!(matches!(
+            outcome(Reject::Spoof(0.1)),
+            Verdict::Suspicious { .. }
+        ));
+        assert!(matches!(
+            outcome(Reject::NoFace),
+            Verdict::Inconclusive { .. }
+        ));
+    }
+
+    #[test]
+    fn a_face_that_jumps_is_not_the_same_object() {
+        let last = face(100.0, 100.0);
+        assert!(follows(&last, &face(115.0, 95.0)));
+        assert!(!follows(&last, &face(180.0, 100.0)));
+        assert!(!follows(&last, &face(100.0, 150.0)));
+    }
+
+    const CONFIG: &str = r#"camera = "mock:/x"
+detector = "/d"
+threshold = 3.5
+[[recognizer]]
+path = "/r"
+norm = "raw"
+model_id = "m"
+stranger_mean = 0.1
+stranger_spread = 0.2
+"#;
+
+    #[test]
+    fn face_is_lock_screen_only_and_asks_for_a_turn_by_default() {
+        let c: FaceConfig = toml::from_str(CONFIG).unwrap();
+        assert_eq!(c.services, ["gdm-password"]);
+        assert_eq!(c.liveness, Liveness::Turn);
     }
 
     #[test]
     fn config_rejects_unknown_fields() {
-        let bad = r#"camera = "mock:/x"
-detector = "/d"
-recognizer = "/r"
-recognizer_norm = "raw"
-model_id = "m"
-threshold = 0.5
-typo_field = 1"#;
-        assert!(toml::from_str::<FaceConfig>(bad).is_err());
+        assert!(toml::from_str::<FaceConfig>(&format!("typo_field = 1\n{CONFIG}")).is_err());
     }
 }

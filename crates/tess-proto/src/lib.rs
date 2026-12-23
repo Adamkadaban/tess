@@ -20,8 +20,11 @@ pub type Secret = Zeroizing<String>;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    /// `service` is the PAM service asking, which decides whether face is offered to it.
     Status {
         user: String,
+        #[serde(default)]
+        service: Option<String>,
     },
     /// Root only. `token` is whatever the user typed at the prompt: PIN or login password.
     Authenticate {
@@ -37,6 +40,7 @@ pub enum Request {
     /// Root only. Biometric re-authentication; releases nothing.
     Face {
         user: String,
+        service: String,
     },
     /// `keyring_password` defaults to `password`. With `no_keyring`, enrollment proceeds even if
     /// the user's keyring daemon is not running (the keyring is then created at first sign-in).
@@ -67,8 +71,11 @@ pub enum Request {
         #[serde(default)]
         no_keyring: bool,
     },
+    /// `token` is the PIN or login password: an unlocked session alone must not be enough to add
+    /// another person's face.
     FaceEnroll {
         user: String,
+        token: Secret,
         samples: u32,
     },
     FaceRemove {
@@ -133,7 +140,8 @@ pub struct Status {
     pub tpm_max_failures: u32,
     pub pin_available: bool,
     pub face_enrolled: bool,
-    /// Face can be used now: enrolled and the user already authenticated with PIN/password this boot.
+    /// Face can be used now by the asking service: enrolled, and the user signed in with PIN or
+    /// password recently enough this boot.
     pub face_ready: bool,
 }
 

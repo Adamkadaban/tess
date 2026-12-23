@@ -177,10 +177,17 @@ fn main() -> anyhow::Result<()> {
         Cmd::Face {
             cmd: FaceCmd::Enroll { samples },
         } => {
-            println!("Look at the camera; capturing {samples} samples...");
-            expect_ok(call(&Request::FaceEnroll { user, samples }, FACE_TIMEOUT)?)?;
+            let token = input.secret("PIN or login password: ")?;
+            println!("Look at the camera and move your head slightly...");
+            let request = Request::FaceEnroll {
+                user,
+                token,
+                samples,
+            };
+            expect_ok(call(&request, FACE_TIMEOUT)?)?;
             println!(
-                "Face enrolled. It will be offered after you sign in with your PIN or password."
+                "Face enrolled for this camera. It unlocks the lock screen after a PIN or password \
+                 sign-in."
             );
             Ok(())
         }
@@ -195,7 +202,14 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn status(user: &str, json: bool) -> anyhow::Result<()> {
-    let Response::Status(s) = call(&Request::Status { user: user.into() }, TIMEOUT)? else {
+    let Response::Status(s) = call(
+        &Request::Status {
+            user: user.into(),
+            service: None,
+        },
+        TIMEOUT,
+    )?
+    else {
         bail!("unexpected response");
     };
     if json {

@@ -33,7 +33,7 @@ impl Options {
             socket: tess_proto::SOCKET_PATH.to_string(),
             status_timeout: Duration::from_secs(3),
             auth_timeout: Duration::from_secs(10),
-            face_timeout: Duration::from_secs(8),
+            face_timeout: Duration::from_secs(9),
         };
         for a in args {
             match a.split_once('=') {
@@ -69,18 +69,24 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
     }
     let status = match call_at(
         &opts.socket,
-        &Request::Status { user: user.clone() },
+        &Request::Status {
+            user: user.clone(),
+            service: pam.service(),
+        },
         opts.status_timeout,
     ) {
         Ok(Response::Status(s)) if s.enrolled => s,
         _ => return PAM_IGNORE,
     };
 
-    if opts.face && status.face_ready {
+    if let Some(service) = pam.service().filter(|_| opts.face && status.face_ready) {
         if !silent {
-            pam.info("Looking for you...");
+            pam.info("Look at the camera, then turn your head a little");
         }
-        let request = Request::Face { user: user.clone() };
+        let request = Request::Face {
+            user: user.clone(),
+            service,
+        };
         match call_at(&opts.socket, &request, opts.face_timeout) {
             Ok(Response::Authenticated { .. }) => return PAM_SUCCESS,
             Ok(Response::Denied { message, .. }) if !silent => {

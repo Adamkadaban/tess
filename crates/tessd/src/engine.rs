@@ -12,7 +12,7 @@ use tess_tpm::{Error as TpmError, Tpm};
 use zeroize::Zeroizing;
 
 use crate::face::{
-    FaceEngine, FaceError, FaceTemplate, open_template, seal_template, template_key,
+    FaceEngine, FaceError, FacePolicy, FaceTemplate, open_template, seal_template, template_key,
 };
 use crate::keyring::{self, Outcome};
 use crate::store::{STATE_VERSION, Store, UserState};
@@ -30,6 +30,23 @@ const UNLOCK_WINDOW: Duration = Duration::from_secs(90);
 /// so templates can only be decrypted after such a sign-in.
 struct Session {
     face_key: Zeroizing<[u8; 32]>,
+    signed_in: Duration,
+}
+
+impl Session {
+    fn new(key: &[u8], uid: u32) -> Self {
+        Self {
+            face_key: template_key(key, uid),
+            signed_in: since_boot(),
+        }
+    }
+}
+
+/// Time since boot including suspend, which `Instant` leaves out.
+fn since_boot() -> Duration {
+    nix::time::clock_gettime(nix::time::ClockId::CLOCK_BOOTTIME)
+        .map(Duration::from)
+        .expect("CLOCK_BOOTTIME exists on every supported kernel")
 }
 
 pub type SharedFace = Arc<Mutex<Box<dyn FaceEngine>>>;
@@ -68,6 +85,7 @@ pub struct Engine {
     store: Store,
     tpm: Option<Tpm>,
     face: Option<SharedFace>,
+    face_policy: Option<FacePolicy>,
     /// Users who proved PIN or password since tessd started (i.e. this boot). Face is only
     /// accepted for them, so a cold boot always needs a knowledge factor that the TPM checks.
     established: HashMap<u32, Session>,
@@ -134,15 +152,21 @@ fn map_tpm(e: TpmError) -> Response {
 }
 
 impl Engine {
-    pub fn new(store: Store, face: Option<Box<dyn FaceEngine>>) -> Self {
+    pub fn new(store: Store) -> Self {
         Self {
             store,
             tpm: None,
-            face: face.map(|f| Arc::new(Mutex::new(f))),
+            face_policy: None,
+            face: None,
             established: HashMap::new(),
             unlocking: Arc::new(Mutex::new(HashSet::new())),
             face_failures: HashMap::new(),
         }
+    }
+
+    pub fn enable_face(&mut self, face: Box<dyn FaceEngine>) {
+        self.face_policy = Some(face.policy());
+        self.face = Some(Arc::new(Mutex::new(face)));
     }
 
     fn tpm(&mut self) -> Result<&mut Tpm, Response> {
@@ -166,12 +190,16 @@ impl Engine {
 
     pub fn begin(&mut self, peer: u32, request: Request) -> Step {
         let job = match request {
-            Request::Face { user } => self
+            Request::Face { user, service } => self
                 .authorize(peer, &user, Access::RootOnly)
-                .and_then(|uid| self.face_verify_job(uid)),
-            Request::FaceEnroll { user, samples } => self
+                .and_then(|uid| self.face_verify_job(uid, &service)),
+            Request::FaceEnroll {
+                user,
+                token,
+                samples,
+            } => self
                 .authorize(peer, &user, Access::SelfOrRoot)
-                .and_then(|uid| self.face_enroll_job(uid, samples)),
+                .and_then(|uid| self.face_enroll_job(uid, &user, &token, samples)),
             other => {
                 return Step::Done(match self.dispatch(peer, other) {
                     Ok(r) | Err(r) => r,
@@ -226,9 +254,9 @@ impl Engine {
 
     fn dispatch(&mut self, peer: u32, request: Request) -> Result<Response, Response> {
         match request {
-            Request::Status { user } => {
+            Request::Status { user, service } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.status(uid).map(Response::Status)
+                self.status(uid, service.as_deref()).map(Response::Status)
             }
             Request::Authenticate { user, token } => {
                 let uid = self.authorize(peer, &user, Access::RootOnly)?;
@@ -330,7 +358,7 @@ impl Engine {
         self.store.save(state).map_err(error)
     }
 
-    fn status(&mut self, uid: u32) -> Result<Status, Response> {
+    fn status(&mut self, uid: u32, service: Option<&str>) -> Result<Status, Response> {
         let state = self.store.load(uid).map_err(error)?;
         let lockout = self.tpm_call(|t| t.lockout_state())?;
         let (boot_state_ok, pcrs) = match &state {
@@ -350,10 +378,7 @@ impl Engine {
             tpm_max_failures: lockout.max_auth_fail,
             pin_available: pin_attempt_allowed(&lockout),
             face_enrolled,
-            face_ready: face_enrolled
-                && self.face.is_some()
-                && self.established.contains_key(&uid)
-                && self.face_failures.get(&uid).copied().unwrap_or(0) < MAX_FACE_FAILURES,
+            face_ready: face_enrolled && self.face_allowed(uid, service).is_ok(),
         })
     }
 
@@ -392,12 +417,7 @@ impl Engine {
     /// Record the sign-in and hand the keyring secret to the user's own gnome-keyring-daemon in the
     /// background. The secret leaves tessd only towards that verified daemon.
     fn signed_in(&mut self, uid: u32, key: &[u8]) {
-        self.established.insert(
-            uid,
-            Session {
-                face_key: template_key(key, uid),
-            },
-        );
+        self.established.insert(uid, Session::new(key, uid));
         self.face_failures.remove(&uid);
         let Some(gid) = user_gid(uid) else { return };
         if !self
@@ -586,12 +606,7 @@ impl Engine {
         }
         state.committed = true;
         self.save(&state)?;
-        self.established.insert(
-            uid,
-            Session {
-                face_key: template_key(&key, uid),
-            },
-        );
+        self.established.insert(uid, Session::new(&key, uid));
         Ok(Response::Enrolled {
             recovery_code: code,
         })
@@ -713,39 +728,67 @@ impl Engine {
             .ok_or_else(|| deny(DenyReason::FaceUnavailable, "no face engine configured"))
     }
 
-    fn face_enroll_job(&mut self, uid: u32, samples: u32) -> Result<FaceJob, Response> {
-        self.require_state(uid)?;
-        if !self.established.contains_key(&uid) {
-            return Err(deny(
-                DenyReason::FaceNotEstablished,
-                "authenticate with PIN or password first (log in again)",
-            ));
-        }
+    fn face_enroll_job(
+        &mut self,
+        uid: u32,
+        user: &str,
+        token: &str,
+        samples: u32,
+    ) -> Result<FaceJob, Response> {
+        let face = self.face_engine()?;
+        self.authenticate(uid, user, token)?;
         Ok(FaceJob {
-            face: self.face_engine()?,
+            face,
             uid,
             kind: FaceJobKind::Enroll(samples.clamp(3, 20)),
         })
     }
 
-    fn face_verify_job(&mut self, uid: u32) -> Result<FaceJob, Response> {
-        let state = self.require_state(uid)?;
-        let sealed = state
-            .face
-            .ok_or_else(|| deny(DenyReason::FaceUnavailable, "face not enrolled"))?;
+    /// Whether face may be used now. `service` is `None` when only reporting status.
+    fn face_allowed(&self, uid: u32, service: Option<&str>) -> Result<&Session, Response> {
+        let policy = self
+            .face_policy
+            .as_ref()
+            .ok_or_else(|| deny(DenyReason::FaceUnavailable, "no face engine configured"))?;
+        if service.is_some_and(|s| !policy.services.iter().any(|allowed| allowed == s)) {
+            return Err(deny(
+                DenyReason::NotPermitted,
+                "face is not enabled for this service",
+            ));
+        }
         let session = self.established.get(&uid).ok_or_else(|| {
             deny(
                 DenyReason::FaceNotEstablished,
                 "PIN or password required after restart",
             )
         })?;
-        let template = open_template(&session.face_key, uid, &sealed).map_err(error)?;
+        if since_boot().saturating_sub(session.signed_in) >= policy.reauth_after {
+            return Err(deny(
+                DenyReason::FaceNotEstablished,
+                "it has been a while; use your PIN or password",
+            ));
+        }
         if self.face_failures.get(&uid).copied().unwrap_or(0) >= MAX_FACE_FAILURES {
             return Err(deny(
                 DenyReason::FaceNotEstablished,
                 "too many face attempts; use your PIN",
             ));
         }
+        Ok(session)
+    }
+
+    fn face_verify_job(&mut self, uid: u32, service: &str) -> Result<FaceJob, Response> {
+        let sealed = self
+            .require_state(uid)?
+            .face
+            .ok_or_else(|| deny(DenyReason::FaceUnavailable, "face not enrolled"))?;
+        let session = self.face_allowed(uid, Some(service))?;
+        let template = open_template(&session.face_key, uid, &sealed).map_err(|e| {
+            deny(
+                DenyReason::FaceUnavailable,
+                format!("enroll your face again: {e}"),
+            )
+        })?;
         Ok(FaceJob {
             face: self.face_engine()?,
             uid,
@@ -770,7 +813,7 @@ fn current_hash(user: &str) -> Result<String, Response> {
 fn face_response(e: FaceError) -> Response {
     match e {
         FaceError::NoMatch(m) => deny(DenyReason::FaceNoMatch, m),
-        FaceError::Unavailable(m) => deny(DenyReason::FaceUnavailable, m),
+        FaceError::NotSeen(m) | FaceError::Unavailable(m) => deny(DenyReason::FaceUnavailable, m),
     }
 }
 

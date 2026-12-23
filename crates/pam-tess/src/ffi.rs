@@ -16,6 +16,7 @@ pub const PAM_SUCCESS: c_int = 0;
 pub const PAM_AUTH_ERR: c_int = 7;
 pub const PAM_IGNORE: c_int = 25;
 
+const PAM_SERVICE: c_int = 1;
 const PAM_RHOST: c_int = 4;
 const PAM_AUTHTOK: c_int = 6;
 const PAM_OLDAUTHTOK: c_int = 7;
@@ -81,6 +82,10 @@ impl Pam {
         // SAFETY: as above.
         let s = unsafe { CStr::from_ptr(p.cast()) }.to_str().ok()?;
         Some(Zeroizing::new(s.to_string()))
+    }
+
+    pub fn service(&self) -> Option<String> {
+        self.string_item(PAM_SERVICE).map(|s| s.to_string())
     }
 
     pub fn rhost(&self) -> Option<String> {

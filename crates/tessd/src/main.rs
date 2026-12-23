@@ -39,22 +39,25 @@ fn main() -> anyhow::Result<()> {
     let state_dir =
         PathBuf::from(std::env::var("TESS_STATE_DIR").unwrap_or_else(|_| STATE_DIR.into()));
     let store = Store::new(&state_dir).context("open state directory")?;
-    let face: Option<Box<dyn face::FaceEngine>> =
-        match face::TessFace::from_config(Path::new(face::CONFIG_PATH)) {
-            Ok(Some(f)) => {
-                eprintln!("tessd: face re-authentication enabled");
-                Some(Box::new(f))
-            }
-            Ok(None) => None,
-            Err(e) => {
-                // A broken face setup must never take PIN/password sign-in down with it.
-                eprintln!("tessd: face disabled: {e:#}");
-                None
-            }
-        };
-    let engine = Arc::new(Mutex::new(Engine::new(store, face)));
+    let engine = Arc::new(Mutex::new(Engine::new(store)));
     let listener = bind(&socket)?;
     eprintln!("tessd: listening on {}", socket.display());
+    // Loading the models takes a while, and neither that nor a broken face setup may hold up PIN and
+    // password sign-in.
+    let face_engine = Arc::clone(&engine);
+    std::thread::spawn(
+        move || match face::TessFace::from_config(Path::new(face::CONFIG_PATH)) {
+            Ok(Some(f)) => {
+                face_engine
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .enable_face(Box::new(f));
+                eprintln!("tessd: face re-authentication enabled");
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("tessd: face disabled: {e:#}"),
+        },
+    );
 
     for conn in listener.incoming() {
         match conn {

@@ -1,23 +1,24 @@
 //! Evaluation harness for tess-face, driving the exact pipeline code that ships.
 //!
 //! face-eval recog    --detector D --recognizer R --norm raw|symmetric --raw DIR [--far 1e-4]
-//! face-eval sessions --config CFG --mock DIR [--far-templates N]
+//! face-eval sessions --config CFG --mock DIR [--dump FILE]
+//! face-eval verify   --config CFG --mock DIR --kind KIND
 //! face-eval stats    --detector D --mock DIR
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
-use tess_face::camera::{FrameStream, session_frames};
+use tess_face::camera::{FrameStream, MOCK_FPS, session_frames};
+use tess_face::camera_id::CameraId;
 use tess_face::image::Gray;
 use tess_face::models::{Detector, PixelNorm, Recognizer};
-use tess_face::pipeline::{
-    Decider, Pipeline, ScanOutcome, Template, Verdict, best_similarity, median,
-};
+use tess_face::pipeline::{Embeddings, Pipeline, Template, best_similarity, similarities};
 
-type Scanned = Result<(Vec<(usize, Vec<f32>)>, ScanOutcome), String>;
-type KindStats = (usize, usize, usize, Vec<f32>, BTreeMap<String, usize>);
+const ENROLL_SAMPLES: usize = 5;
+
 type StatRow = (f32, f32, usize, Option<f32>, Option<f32>, f32);
 type CueRow = (Option<f32>, Option<f32>, Option<f32>);
 
@@ -35,6 +36,36 @@ fn threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
+}
+
+/// The complete sign-in decision, including the head turn, for every KIND session against the person
+/// it shows.
+fn verify(args: &[String]) -> anyhow::Result<()> {
+    let pipeline = Pipeline::load(tess_face::load_config(Path::new(&req(args, "--config")?))?)?;
+    let root = PathBuf::from(req(args, "--mock")?).join("sessions");
+    let deadline = Instant::now() + Duration::from_secs(24 * 3600);
+    let dirs = list(&root.join(req(args, "--kind")?));
+    let verdicts = par_map(&dirs, |d| -> anyhow::Result<String> {
+        let enroll = root.join("enroll").join(format!("{:04}", pid_of(d)));
+        let template =
+            pipeline.enroll_stream(&mut counted(&enroll, usize::MAX)?, ENROLL_SAMPLES, deadline)?;
+        let verdict = pipeline.verify_stream(&mut counted(d, usize::MAX)?, &template, deadline)?;
+        Ok(format!("{verdict:?}"))
+    });
+    let mut count: BTreeMap<String, usize> = BTreeMap::new();
+    for v in verdicts {
+        *count
+            .entry(v.unwrap_or_else(|e| format!("error: {e}")))
+            .or_default() += 1;
+    }
+    println!("{}", serde_json::to_string_pretty(&count)?);
+    Ok(())
+}
+
+fn median(v: &[f32]) -> f32 {
+    let mut s = v.to_vec();
+    s.sort_by(f32::total_cmp);
+    s.get(s.len() / 2).copied().unwrap_or(f32::NAN)
 }
 
 /// Run `f` over `items` on all cores, preserving order.
@@ -57,6 +88,7 @@ fn main() -> anyhow::Result<()> {
     match args.get(1).map(String::as_str) {
         Some("recog") => recog(&args),
         Some("sessions") => sessions(&args),
+        Some("verify") => verify(&args),
         Some("stats") => stats(&args),
         Some("pad-stats") => pad_stats(&args),
         _ => bail!("usage: face-eval recog|sessions|stats ..."),
@@ -145,18 +177,10 @@ fn recog(args: &[String]) -> anyhow::Result<()> {
     let per_img_ms = t0.elapsed().as_secs_f64() * 1000.0 * threads() as f64 / files.len() as f64;
     let embedded: Vec<_> = embedded.into_iter().flatten().collect();
 
-    let mut templates: BTreeMap<u32, Template> = BTreeMap::new();
+    let mut templates: BTreeMap<u32, Vec<Vec<f32>>> = BTreeMap::new();
     for (pid, gallery, e) in &embedded {
         if *gallery {
-            templates
-                .entry(*pid)
-                .or_insert_with(|| Template {
-                    model_id: String::new(),
-                    embeddings: Vec::new(),
-                    threshold: 0.0,
-                })
-                .embeddings
-                .push(e.clone());
+            templates.entry(*pid).or_default().push(e.clone());
         }
     }
     let score = |calib: bool| {
@@ -214,6 +238,14 @@ struct Counted {
 }
 
 impl FrameStream for Counted {
+    fn time(&self) -> Duration {
+        Duration::from_secs(1) * self.consumed as u32 / MOCK_FPS
+    }
+
+    fn camera(&self) -> &CameraId {
+        &CameraId::Mock
+    }
+
     fn next_frame(&mut self, _deadline: Instant) -> tess_face::Result<Option<Gray>> {
         if self.consumed >= self.max {
             return Ok(None);
@@ -256,201 +288,99 @@ fn pid_of(p: &Path) -> u32 {
         .unwrap_or(0)
 }
 
+/// Every session against every enrolled person: how often the right person is recognized, and how
+/// often anyone or anything else is. `--dump` writes one line per attempt for choosing thresholds.
 fn sessions(args: &[String]) -> anyhow::Result<()> {
-    let mut cfg = tess_face::load_config(Path::new(&req(args, "--config")?))?;
-    if let Some(t) = arg(args, "--threshold") {
-        cfg.threshold = t.parse()?;
-    }
-    let far_templates: usize = arg(args, "--far-templates")
-        .map(|s| s.parse())
-        .transpose()?
-        .unwrap_or(10);
-    let min_pid: u32 = arg(args, "--min-pid")
-        .map(|s| s.parse())
-        .transpose()?
-        .unwrap_or(0);
-    let max_pid: u32 = arg(args, "--max-pid")
-        .map(|s| s.parse())
-        .transpose()?
-        .unwrap_or(u32::MAX);
+    let cfg = tess_face::load_config(Path::new(&req(args, "--config")?))?;
     let max_frames = (cfg.verify_deadline_ms as usize * 30) / 1000;
     let pipeline = Pipeline::load(cfg.clone())?;
     let root = PathBuf::from(req(args, "--mock")?).join("sessions");
-    let far_deadline = Instant::now() + Duration::from_secs(3600);
+    let far_deadline = Instant::now() + Duration::from_secs(24 * 3600);
 
-    let enroll_dirs: Vec<PathBuf> = list(&root.join("enroll"))
-        .into_iter()
-        .filter(|d| pid_of(d) > min_pid && pid_of(d) <= max_pid)
-        .collect();
-    let enrolled: Vec<(u32, Result<Template, String>)> = par_map(&enroll_dirs, |d| {
+    let enroll_dirs = list(&root.join("enroll"));
+    let enrolled = par_map(&enroll_dirs, |d| {
         let r = counted(d, usize::MAX)
-            .map_err(|e| e.to_string())
-            .and_then(|mut s| {
-                pipeline
-                    .enroll_stream(&mut s, 5, far_deadline)
-                    .map_err(|e| e.to_string())
-            });
+            .and_then(|mut s| Ok(pipeline.enroll_stream(&mut s, ENROLL_SAMPLES, far_deadline)?));
         (pid_of(d), r)
     });
-    let enroll_fail = enrolled.iter().filter(|(_, r)| r.is_err()).count();
-    for (pid, r) in &enrolled {
-        if let Err(e) = r {
-            eprintln!("enroll {pid}: {e}");
-        }
-    }
-    let templates: BTreeMap<u32, Template> = enrolled
-        .into_iter()
-        .filter_map(|(p, r)| r.ok().map(|t| (p, t)))
-        .collect();
-    let pids: Vec<u32> = templates.keys().copied().collect();
-
-    // (session dir, template pid, expected-accept)
-    let mut jobs: Vec<(String, PathBuf, u32)> = Vec::new();
-    for d in list(&root.join("genuine")) {
-        let p = pid_of(&d);
-        if !templates.contains_key(&p) {
-            continue;
-        }
-        jobs.push(("genuine".into(), d.clone(), p));
-        let idx = pids.iter().position(|&x| x == p).unwrap_or(0);
-        for k in 1..=far_templates.min(pids.len() - 1) {
-            let other = pids[(idx + k * 7) % pids.len()];
-            if other != p {
-                jobs.push(("impostor".into(), d.clone(), other));
+    let mut templates: BTreeMap<u32, Template> = BTreeMap::new();
+    let mut enroll_failures = 0;
+    for (pid, r) in enrolled {
+        match r {
+            Ok(t) => {
+                templates.insert(pid, t);
+            }
+            Err(e) => {
+                enroll_failures += 1;
+                eprintln!("enroll {pid}: {e}");
             }
         }
     }
-    for kind in ["print_nir", "print_dye", "screen"] {
-        for d in list(&root.join(kind)) {
-            if templates.contains_key(&pid_of(&d)) {
-                jobs.push((kind.into(), d.clone(), pid_of(&d)));
-            }
-        }
-    }
-    for (i, d) in list(&root.join("empty")).into_iter().enumerate() {
-        jobs.push(("empty".into(), d, pids[i % pids.len()]));
-    }
 
-    // Analyze every session once; the decision rule is then replayed per template.
-    let mut dirs: Vec<PathBuf> = jobs.iter().map(|j| j.1.clone()).collect();
-    dirs.sort();
-    dirs.dedup();
-    let scanned: BTreeMap<PathBuf, Scanned> = dirs
+    let kinds = ["genuine", "print_nir", "print_dye", "screen", "empty"];
+    let jobs: Vec<(&str, PathBuf)> = kinds
         .iter()
-        .cloned()
-        .zip(par_map(&dirs, |d| {
-            let mut s = counted(d, max_frames).map_err(|e| e.to_string())?;
-            let mut frames = Vec::new();
-            let o = pipeline
-                .scan(&mut s, far_deadline, |i, e| {
-                    frames.push((i, e));
-                    false
-                })
-                .map_err(|e| e.to_string())?;
-            Ok((frames, o))
-        }))
+        .flat_map(|k| list(&root.join(k)).into_iter().map(move |d| (*k, d)))
         .collect();
-    let mut calib_sims: BTreeMap<String, Vec<f32>> = BTreeMap::new();
-    let results: Vec<(String, Result<Verdict, String>, usize, PathBuf)> = jobs
-        .iter()
-        .map(|(kind, dir, tp)| match &scanned[dir] {
-            Err(e) => (kind.clone(), Err(e.clone()), 0, dir.clone()),
-            Ok((frames, outcome)) => {
-                let t = &templates[tp];
-                let mut d = Decider::new(&cfg.quality, cfg.threshold);
-                let mut at = frames.last().map(|f| f.0).unwrap_or(max_frames);
-                let mut verdict = None;
-                let mut all = Vec::new();
-                for (i, e) in frames {
-                    let sim = best_similarity(e, t);
-                    all.push(sim);
-                    if verdict.is_none() {
-                        verdict = d.push(sim);
-                        if verdict.is_some() {
-                            at = *i;
-                        }
-                    }
-                }
-                if all.len() >= cfg.quality.min_frames {
-                    let n = all.len().min(cfg.quality.max_frames);
-                    calib_sims
-                        .entry(kind.clone())
-                        .or_default()
-                        .push(median(&all[..n]));
-                }
-                (
-                    kind.clone(),
-                    Ok(verdict.unwrap_or_else(|| d.finish(outcome))),
-                    at,
-                    dir.clone(),
-                )
-            }
-        })
-        .collect();
-    let mut calibration = serde_json::Map::new();
-    if let Some(imp) = calib_sims.get("impostor") {
-        for far in [1e-2, 1e-3, 1e-4] {
-            let thr = threshold_at_far(imp, far);
-            let tar = calib_sims
-                .get("genuine")
-                .map(|g| rate(g, thr))
-                .unwrap_or(0.0);
-            calibration.insert(
-                format!("far_{far:e}"),
-                serde_json::json!({"threshold": thr, "tar": tar}),
-            );
-        }
-        calibration.insert("impostor_sessions".into(), serde_json::json!(imp.len()));
-    }
+    // Analyze each session once, exactly as a real attempt would; then score it per person.
+    let scanned = par_map(
+        &jobs,
+        |(_, d)| -> anyhow::Result<Option<(Embeddings, usize)>> {
+            Ok(pipeline.first_picture(&mut counted(d, max_frames)?, far_deadline)?)
+        },
+    );
 
-    let mut table: BTreeMap<String, KindStats> = BTreeMap::new();
-    for (kind, v, frames, dir) in &results {
-        let e = table.entry(kind.clone()).or_default();
-        e.0 += 1;
-        match v {
-            Ok(Verdict::Match { .. }) => {
-                e.1 += 1;
-                e.3.push(*frames as f32 / 30.0);
-                if kind != "genuine" {
-                    eprintln!("ACCEPTED {kind}: {}", dir.display());
+    let mut dump = arg(args, "--dump")
+        .map(|p| std::fs::File::create(p).map(std::io::BufWriter::new))
+        .transpose()?;
+    // kind -> (attempts, accepted, never compared)
+    let mut table: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+    let mut seconds = Vec::new();
+    for ((kind, dir), scan) in jobs.iter().zip(scanned) {
+        let picture = scan?;
+        for (person, template) in &templates {
+            let own = pid_of(dir) == *person;
+            let label = match (*kind, own) {
+                ("genuine", false) => "impostor",
+                ("genuine" | "empty", _) | (_, true) => kind,
+                (_, false) => continue,
+            };
+            let row = table.entry(label).or_default();
+            row.0 += 1;
+            let Some((embeddings, at)) = &picture else {
+                row.2 += 1;
+                continue;
+            };
+            let sims = similarities(embeddings, template);
+            if pipeline.score(&sims) >= cfg.threshold {
+                row.1 += 1;
+                if label == "genuine" {
+                    seconds.push(*at as f32 / 30.0);
+                } else {
+                    eprintln!("ACCEPTED {label}: {} as {person}", dir.display());
                 }
             }
-            Ok(Verdict::Inconclusive { reason }) => {
-                e.2 += 1;
-                *e.4.entry(reason.clone()).or_default() += 1;
+            if let Some(out) = &mut dump {
+                let sims: Vec<String> = sims.iter().map(f32::to_string).collect();
+                writeln!(out, "{label},{},{person},{}", pid_of(dir), sims.join(","))?;
             }
-            Ok(Verdict::NoMatch { .. }) => *e.4.entry("no match".into()).or_default() += 1,
-            Err(err) => *e.4.entry(format!("error: {err}")).or_default() += 1,
         }
     }
     let mut out = serde_json::Map::new();
-    out.insert("threshold".into(), serde_json::json!(cfg.threshold));
+    out.insert("people".into(), templates.len().into());
+    out.insert("enroll_failures".into(), enroll_failures.into());
     out.insert(
-        "pad_model".into(),
-        serde_json::json!(cfg.pad_model.is_some()),
+        "median_camera_seconds_to_recognize".into(),
+        median(&seconds).into(),
     );
-    out.insert("enrolled".into(), serde_json::json!(templates.len()));
-    out.insert("enroll_failures".into(), serde_json::json!(enroll_fail));
-    out.insert(
-        "session_score_calibration".into(),
-        serde_json::Value::Object(calibration),
-    );
-    for (kind, (n, acc, inc, lat, reasons)) in table {
-        let mut lat = lat;
-        lat.sort_by(f32::total_cmp);
-        let pct = |q: f32| {
-            lat.get(((lat.len() as f32 - 1.0) * q).round() as usize)
-                .copied()
-        };
+    for (kind, (n, accepted, not_compared)) in table {
         out.insert(
-            kind,
+            kind.into(),
             serde_json::json!({
-                "sessions": n,
-                "accept_rate": acc as f64 / n as f64,
-                "inconclusive_rate": inc as f64 / n as f64,
-                "accept_latency_s_median": pct(0.5),
-                "accept_latency_s_p95": pct(0.95),
-                "outcomes": reasons,
+                "attempts": n,
+                "accepted": accepted,
+                "rate": accepted as f64 / n.max(1) as f64,
+                "never_compared": not_compared,
             }),
         );
     }

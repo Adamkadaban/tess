@@ -1,7 +1,7 @@
 # Face evaluation
 
 How the face pipeline was chosen and calibrated without a physical camera, and how well it works.
-All numbers come from `face-eval` running the exact code that ships, on an Azure VM.
+All numbers come from `face-eval` running the code that ships, unless a section says otherwise.
 
 ## Data
 
@@ -34,76 +34,106 @@ caught it; exposure is now set from the face region.
 range, paper texture, bright paper margin), a visible-light dye-ink print (nearly blank in
 near-infrared), a phone screen (emits almost no near-infrared), plus 40 empty scenes.
 
-**Split.** Identities 1 to 98 were used for every choice and threshold. Identities 99 to 197 were
-only used once, for the final numbers below.
+**A mislabelled pair.** Identities 19 and 101 are almost certainly one volunteer photographed on two
+occasions: every model matches them as strongly as it matches a person to themselves, and the
+pictures agree. They are left out of the stranger counts below. If they are twins after all, tess
+cannot tell them apart (98 of 108 attempts accepted), as Windows Hello also warns about twins.
 
-## Recognizer choice
+## How a face is compared
 
-Each candidate, with YuNet detection and 5-point alignment, on the real NIR images. Gallery of 8
-images per person, every probe compared with every gallery. Threshold chosen for a false-accept
-rate of 1e-4 on identities 1 to 98, then measured on identities 99 to 197.
+1. Five usable frames in a row are aligned and averaged into one picture. Averaging removes most of
+   the sensor noise: with everything else equal it raised first-try acceptance from 92.7% to 97.1%.
+2. Three recognizers embed that picture: EdgeFace-S (BSD-3), SFace (Apache-2.0) and FRIR (MIT,
+   trained on near-infrared).
+3. Each similarity is expressed as standard deviations above what strangers score, and the three are
+   averaged. The models are fooled by different people, so this separates people better than any
+   single model or than requiring each model to agree.
+4. The score must reach **3.7**. There is one comparison per attempt. The first version compared
+   after 3, 4 and 5 frames, which gave an impostor several chances.
 
-- **EdgeFace-S** (BSD-3, 15 MB): accepts 99.68% of genuine probes, false-accept 1.6e-5, EER 0.08%
-- FRIR (MIT, trained on NIR, 13 MB): 99.76% genuine, false-accept 1.2e-4, EER 0.24%
-- EdgeFace-XS (BSD-3, 7 MB): 99.60% genuine, false-accept 1.9e-4, EER 0.24%
-- SFace (Apache-2.0, the previous project's model): 99.68% genuine, false-accept 6.1e-4, EER 0.32%
+## Strangers and the right person
 
-Detection rate was 100% for all. EdgeFace-S is the default. FRIR is a good alternative.
+The model constants and the threshold were fixed on one rendering of the data (230,484 stranger
+attempts, highest stranger score 3.46). Then nine new renderings, with different photos, distances,
+noise and head motion, were scored once:
 
-## Full sign-in sessions
+- strangers accepted: **0 of 2,071,236** (highest score 3.66)
+- the right person accepted on the first try: **95.5%**, about 1.2 seconds after the camera starts
+- enrollments that failed: 1 of 197 people
 
-Enrollment from one session per person (several gallery images as the person shifts slightly).
-Verification needs at least 3 good frames and decides on the median similarity, stopping early.
-Deadline 4 seconds. Threshold **0.66**, chosen from the score distributions: replaying a fixed
-5-frame median, the calibration split needed 0.633 and the held-out split 0.654 for a false-accept
-rate of 1e-4.
+The previous version (EdgeFace-S alone at 0.66) accepted 2.0e-4, so it would have let in about 400.
 
-Held-out identities 99 to 197 at the shipped threshold 0.66:
+Microsoft requires a false accept rate below 1 in 100,000 and a true accept rate above 95% for
+Windows Hello face, and suggests 2.5 million comparisons to claim the former with 96% confidence.
+These results are consistent with that bar, with three limits that matter:
 
-- enrollments that succeeded: 104 of 104
-- genuine attempts accepted on the first try: **96.2%**
-- time to accept, including about 1 second of emitter warm-up: median 1.17 s
-- impostor attempts accepted: **5 of 24,960 (2.0e-4)**
-- phone screen, dye print, empty scene accepted: **0%**
-- near-infrared print of the user accepted: **10.6%** per attempt
+- The two million attempts come from 197 people, so they are not independent. What is really tested
+  is about 19,300 pairs of people, none of whom could pass as each other.
+- The people are mostly from one region and one age group. False accepts are more common between
+  people who look alike, including close relatives.
+- Nearly every person was photographed in one sitting. Day-to-day change will lower the 95.5%.
 
-The live impostor rate is about twice the replayed estimate because verification may accept after
-3, 4, or 5 frames, which gives an impostor more than one chance per attempt. It is far from Windows
-Hello's published target of 1 in 100,000, which assumes certified sensors and multi-sample
-enrollment on the real device. With the 5-attempt limit, an impostor's chance per PIN sign-in is
-about 1 in 1,000.
+A different threshold trades one for the other (same nine renderings): 3.5 gives 5 strangers and
+96.4%; 3.9 gives none and 94.4%.
 
-At threshold 0.63 the same split gave 97.0% genuine, 4.5e-4 impostor, 8.9% NIR print. On the
-calibration identities: 96.5% genuine, 1.5e-4 impostor, 23% NIR print.
+## Pictures instead of a person
 
-## Presentation-attack detection, honestly
+Rejected in every session, because no face is found: phone screens, ordinary photo prints, an empty
+chair. A print made from a **near-infrared** photo is the hard case. It passes the single-view checks
+in roughly 1 session in 10 (17 of 196).
 
-- The bright-surround check (paper reflects near-infrared strongly, a real head sits in front of a
-  dimmer background) cut NIR-print acceptance from 55% to 23% on the calibration split without
-  rejecting any more genuine users. Most remaining prints are rejected as over-exposed.
-- The FLIR NIR anti-spoofing model (MIT) scored synthetic prints and real faces both near 1.0. The
-  synthetic print is a real NIR face with reduced contrast and lacks the print artifacts FLIR was
-  trained on, so this says nothing about FLIR on real prints. It stays enabled; it never rejected a
-  genuine frame (1st percentile 0.98 against a 0.5 threshold).
-- Not modelled, so not measured: 3-D masks, cut-out prints held against a dark background,
-  head-motion parallax.
+**Head turn** (`liveness = "turn"`, the default). After recognizing you, tess asks for a slight head
+turn. A nose sticks out, so it moves sideways against the eyes and mouth; on a print it cannot. The
+face must stay in view and stay the same person throughout, so a print cannot be swapped for a head.
 
-Face is therefore restricted to re-authentication after a PIN or password sign-in, never releases
-the keyring secret, and stops after 5 consecutive failures. See `docs/threat-model.md`.
+The study used to choose the limits tilts real near-infrared photos through exact perspective and
+runs the same landmark detector on every frame:
+
+- A naive rule (the nose moved enough) let 25% of tilting attempts through, because the detector
+  expects real faces and misplaces points on steeply tilted prints.
+- Also limiting how squashed the face may look, in any direction, and requiring the turn to be held
+  for a sixth of a second: `face-eval verify` accepted 1 of 197 two-second sweeps with the most
+  favourable print (full contrast, no paper margin).
+- 168 of 197 (85%) simulated head turns out to 34 degrees and back were accepted. Not turning far
+  enough counts as a failed attempt, since otherwise a print could be tried at any number of angles.
+
+What this does **not** settle:
+
+- 62 of those 197 prints looked deep in at least one single frame. Someone who finds that angle and
+  holds the print still could pass. This needs an infrared photo of you, a printer whose ink is dark
+  in infrared, and at most five tries.
+- A print bent around a curve as tight as a head passes the turn check far more often: about 40% of
+  sweeps in a coarser study with nearly the same limits.
+- Masks are not modelled at all.
+- The simulated head turn uses a rough relief of a face. How often real people pass is unknown.
+
+The FLIR anti-spoofing model stays enabled but scores synthetic prints and real faces alike, so
+nothing here shows that it helps.
+
+## The camera
+
+tess enrolls a camera together with the face and refuses any other, so a USB device that plays back
+an infrared recording is not trusted just because it is plugged in. Only USB cameras on the kernel's
+`uvcvideo` driver are accepted, which rules out virtual ones. `tests/camera.sh` checks this with an
+infrared USB webcam implemented in software (`tools/mockir/usbcam.py`): the capture code and the
+kernel driver are the real ones. The identity is the USB vendor, product and serial number, which a
+custom device can copy once someone has read them from your camera. A camera without a serial number
+is identified by the USB port it is plugged into instead, so another of the same model in that port is
+accepted. The Logitech Brio has a serial number.
 
 ## Before trusting it on real hardware
 
-The capture path for a real camera (`v4l2:auto`) is ported from code validated on a Brio, but it has
-not been exercised with this pipeline. When the camera is connected: enroll, then run several days
-of normal sign-ins, and collect a few real print attempts to re-check the surround threshold.
+No real camera has been used with this version. When one is connected: enroll with and without
+glasses, use it for several days, and try real infrared prints against it. Checking that the face
+also looks like skin to the ordinary color camera would catch grey infrared prints and is worth
+adding then; Microsoft added a color camera requirement for the same reason.
 
 ## Reproducing
 
-On a test machine (not a personal laptop), with `uv` installed:
+With `uv` installed. This part touches no TPM, camera, or PAM, so any machine will do. Fill in the
+paths in a copy of `deploy/face.toml.example`.
 
     uv run tools/mockir/make_mock.py CBSR_DIR mock
-    face-eval stats    --detector yunet.onnx --mock mock
+    face-eval sessions --config eval.toml --mock mock --dump scores.csv
+    face-eval verify   --config eval.toml --mock mock --kind turn        # or print_tilt
     face-eval recog    --detector yunet.onnx --recognizer edgeface_s.onnx --norm symmetric --raw mock/raw
-    face-eval sessions --config eval.toml --mock mock --max-pid 98 --far-templates 40
-    face-eval sessions --config eval.toml --mock mock --min-pid 98 --far-templates 40 --threshold 0.66
-    face-eval pad-stats --config eval.toml --mock mock

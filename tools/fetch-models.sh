@@ -24,6 +24,14 @@ fetch yunet.onnx \
 fetch edgeface_s.onnx \
   https://github.com/yakhyo/edgeface-onnx/releases/download/weights/edgeface_s_gamma_05.onnx \
   b850767cf791bda585600b5c4c7d7432b2f998ccd862caae34ef1afa967d2e54
+# SFace face recognizer (OpenCV Zoo, Apache-2.0).
+fetch sface.onnx \
+  https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx \
+  0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79
+# FRIR near-infrared face recognizer (ModelScope iic/cv_manual_face-recognition_frir, MIT).
+fetch frir.onnx \
+  "https://modelscope.cn/api/v1/models/iic/cv_manual_face-recognition_frir/repo?Revision=master&FilePath=model.onnx" \
+  5e53827c5f88bbae6ee963ea924e3cc670a2a8a719790d0a5f3b43a4a1ff5c36
 # FLIR near-infrared anti-spoofing model (ModelScope iic/cv_manual_face-liveness_flir, MIT).
 fetch flir.onnx \
   "https://modelscope.cn/api/v1/models/iic/cv_manual_face-liveness_flir/repo?Revision=master&FilePath=model.onnx" \

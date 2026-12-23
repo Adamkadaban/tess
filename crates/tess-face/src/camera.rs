@@ -4,10 +4,17 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::camera_id::CameraId;
 use crate::image::Gray;
 use crate::{Error, Result};
 
 pub trait FrameStream {
+    /// The camera these frames really come from, established from the open device.
+    fn camera(&self) -> &CameraId;
+
+    /// When the latest frame was taken, since the stream started.
+    fn time(&self) -> Duration;
+
     /// The next frame, or `None` when the source has nothing more before `deadline`.
     fn next_frame(&mut self, deadline: Instant) -> Result<Option<Gray>>;
 }
@@ -52,6 +59,7 @@ impl Camera for MockCamera {
             frames: session_frames(&dir)?.into_iter(),
             interval: self.frame_interval,
             next_due: Instant::now(),
+            played: 0,
         }))
     }
 }
@@ -60,9 +68,21 @@ struct MockStream {
     frames: std::vec::IntoIter<PathBuf>,
     interval: Option<Duration>,
     next_due: Instant,
+    played: u32,
 }
 
+/// Recordings are made at this rate, whatever speed they are played back at.
+pub const MOCK_FPS: u32 = 30;
+
 impl FrameStream for MockStream {
+    fn time(&self) -> Duration {
+        Duration::from_secs(1) * self.played / MOCK_FPS
+    }
+
+    fn camera(&self) -> &CameraId {
+        &CameraId::Mock
+    }
+
     fn next_frame(&mut self, deadline: Instant) -> Result<Option<Gray>> {
         if let Some(iv) = self.interval {
             if self.next_due > deadline {
@@ -75,7 +95,10 @@ impl FrameStream for MockStream {
             self.next_due += iv;
         }
         match self.frames.next() {
-            Some(p) => Gray::read_pgm(&p).map(Some),
+            Some(p) => {
+                self.played += 1;
+                Gray::read_pgm(&p).map(Some)
+            }
             None => Ok(None),
         }
     }

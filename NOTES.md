@@ -76,3 +76,27 @@ systemd-coredump storage.
 ## 2026-12-09: test VM disk filled up
 **Resolution:** 12 GB of mock sessions plus 8.6 GB of debug build output filled the 30 GB disk.
 Keep only the sessions `tests/face.sh` uses; regenerate with `tools/mockir/make_mock.py` when needed.
+
+## 2026-12-22: false accepts at 2e-4, twenty times the Windows Hello limit
+**Resolution:** average five aligned frames, compare once, and average three recognizers' scores in
+standard deviations. 0 of 2,071,236. `crates/tess-face/src/pipeline.rs` (`Average`, `score`).
+
+## 2026-12-22: CBSR identities 19 and 101 are the same person
+**Resolution:** they caused nearly all false accepts. Excluded from stranger counts and reported
+separately. `docs/face-evaluation.md`.
+
+## 2026-12-22: any infrared camera was trusted, and face could approve sudo
+**Resolution:** the template records the camera (`camera_id.rs`), face is limited to listed PAM
+services, and enrolling needs the PIN or password (`engine.rs`, `face_allowed`, `face_enroll_job`).
+
+## 2026-12-22: the head-turn rule looked perfect in theory and leaked in practice
+**Resolution:** landmark detectors misplace points on tilted prints. Rules must be tested by running
+the detector on warped photos frame by frame, not on ideal points. `liveness.rs`.
+
+## 2026-12-22: emulating a USB camera
+**Resolution:** `dummy_hcd` has no isochronous endpoints, so the kernel's UVC gadget cannot bind to
+it. A USB/IP device in Python with a bulk endpoint works with `uvcvideo`. `tools/mockir/usbcam.py`.
+
+## 2026-12-22: tessd answered late after starting
+**Resolution:** it loaded the face models before binding its socket, which grew noticeable with three
+recognizers. It now listens first and loads them in a thread. `crates/tessd/src/main.rs`.

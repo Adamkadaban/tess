@@ -136,6 +136,13 @@ t_daemon_hung() {
   sudo kill -CONT "$pid"
 }
 
+t_starts_at_once() {
+  say "PIN sign-in does not wait for the face models"
+  sudo systemctl restart tessd
+  sleep 0.3
+  check "tessd answers within a third of a second of starting" status_has '"enrolled": true'
+}
+
 t_unprivileged() {
   say "non-root callers cannot obtain the keyring secret"
   local reply
@@ -175,6 +182,7 @@ t_boot_state
 t_wrong_recovery
 t_daemon_down
 t_daemon_hung
+t_starts_at_once
 t_unprivileged
 t_unenroll
 

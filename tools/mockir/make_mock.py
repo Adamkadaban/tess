@@ -126,6 +126,55 @@ def with_room(scene, room, face_level):
     return scene + room * dark
 
 
+def head_view(img, eyes, yaw):
+    """The photographed head turned by yaw degrees, by moving each pixel according to a rough face
+    relief: an ellipsoid plus a nose. Good enough to exercise the turn check, not to measure it."""
+    iod, cx, cy = face_box(eyes)
+    h, w = img.shape
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+    x, y = (xs - cx) / iod, (ys - cy) / iod
+    head = 1.35 * np.sqrt(np.clip(1 - (x / 1.25) ** 2 - ((y - 0.45) / 1.75) ** 2, 0, None))
+    nose = 0.42 * np.exp(-((x / 0.17) ** 2) - ((y - 0.55) / 0.26) ** 2)
+    depth = head - float(1.35 * np.sqrt(1 - (0.5 / 1.25) ** 2 - (0.45 / 1.75) ** 2)) + nose
+    t = np.radians(yaw)
+    src = x.copy()
+    for _ in range(12):  # invert x -> x cos + depth sin, which has no closed form
+        d = cv2.remap(depth, (cx + src * iod).astype(np.float32), ys, cv2.INTER_LINEAR, borderValue=0)
+        src = 0.5 * src + 0.5 * (x - d * np.sin(t)) / np.cos(t)
+    return cv2.remap(img, (cx + src * iod).astype(np.float32), ys, cv2.INTER_LINEAR,
+                     borderValue=float(np.percentile(img, 5)))
+
+
+def tilted(img, yaw, pitch, distance):
+    """Exact pinhole view of a flat sheet turned by yaw and pitch, `distance` half-widths away."""
+    h, w = img.shape
+    a, b, f = np.radians(yaw), np.radians(pitch), distance * w / 2
+    ry = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    rx = np.array([[1, 0, 0], [0, np.cos(b), -np.sin(b)], [0, np.sin(b), np.cos(b)]])
+    corners = np.array([[-w, -h, 0], [w, -h, 0], [w, h, 0], [-w, h, 0]]) / 2
+    seen = corners @ (ry @ rx).T
+    flat = seen[:, :2] * f / (seen[:, 2:] + f)
+    centre = np.array([w / 2, h / 2])
+    m = cv2.getPerspectiveTransform((corners[:, :2] + centre).astype(np.float32),
+                                    (flat + centre).astype(np.float32))
+    return cv2.warpPerspective(img, m, (w, h), borderValue=4.0)
+
+
+def render_motion(out, look, rng, view, gain, meta, still=20, moving=60):
+    """Warm up, face the camera for `still` frames, then play view(0..1) back and forth."""
+    look.frames = look.warm_frame + still + moving
+
+    class Clock:
+        k = -1
+
+    def base(m):
+        Clock.k += 1
+        t = max(Clock.k - look.warm_frame - still, 0) / moving
+        return warp(view(np.sin(np.pi * t)), m, 4.0)
+
+    render_session(out, look, rng, base, gain, meta)
+
+
 def render_session(out, look, rng, base, gain, meta):
     os.makedirs(out, exist_ok=True)
     room = room_field(rng, look.room_level)
@@ -181,7 +230,7 @@ def face_box(eyes):
     return iod, (lx + rx) / 2, (ly + ry) / 2
 
 
-def print_base(img, eyes, rng, nir_faithful):
+def print_base(img, eyes, rng, nir_faithful, raw=False):
     """A photo on paper: flat (shading baked in), reduced dynamic range, bright paper margin."""
     iod, cx, cy = face_box(eyes)
     h, w = img.shape
@@ -198,6 +247,8 @@ def print_base(img, eyes, rng, nir_faithful):
     photo = np.zeros((h, w), np.float32)
     photo[max(int(cy - 1.0 * iod), 0):min(int(cy + 2.1 * iod), h), max(int(cx - 1.15 * iod), 0):min(int(cx + 1.15 * iod), w)] = 1
     composite = np.where(photo > 0, content + texture, paper_level + texture) * plane * sheet + 4.0 * (1 - sheet)
+    if raw:
+        return composite
     return lambda m: warp(composite, m, 4.0)
 
 
@@ -226,6 +277,9 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--max-pid", type=int, default=10**6)
+    ap.add_argument("--motion", type=int, nargs="*", default=[150, 151],
+                    help="people to also render turning their head, and as a tilted print")
+    ap.add_argument("--motion-only", action="store_true", help="render nothing else")
     args = ap.parse_args()
     rng = np.random.default_rng(args.seed)
     truth = load_truth(args.cbsr)
@@ -241,7 +295,7 @@ def main():
 
     sess = os.path.join(args.out, "sessions")
     for pid, sets in sorted(by_pid.items()):
-        if pid > args.max_pid:
+        if pid > args.max_pid or args.motion_only:
             continue
         gallery = sorted(sets["gallery"])[:6]
         render_enroll(os.path.join(sess, "enroll", f"{pid:04d}"),
@@ -264,6 +318,28 @@ def main():
             look.roll = rng.uniform(-4, 4)
             render_session(os.path.join(sess, kind, f"{pid:04d}"), look, rng, base, face_gain(look, img),
                            dict(kind=kind, pid=pid, source=fn))
+    for pid in args.motion:
+        fn = sorted(by_pid[pid]["probe"])[0]
+        img, eyes = read_img(args.cbsr, fn), truth[fn]["eyes"]
+        side = rng.choice([-1, 1])
+        for kind in ("turn", "print_tilt"):
+            look = Look(rng, eyes)
+            look.roll, look.blur = 0.0, min(look.blur, 0.6)
+            if kind == "turn":
+                def view(t):
+                    return head_view(img, eyes, side * 34 * t)
+            else:
+                sheet = print_base(img, eyes, rng, True, raw=True)
+                # The most favourable print: no paper margin for the surround check to notice.
+                sheet = np.where(sheet > 4.0, img.astype(np.float32), 4.0).astype(np.float32)
+                pitch, distance = rng.uniform(-50, 50), rng.uniform(5, 10)
+
+                def view(t):
+                    return tilted(sheet, side * 60 * t, pitch * t, distance)
+            render_motion(os.path.join(sess, kind, f"{pid:04d}"), look, rng, view,
+                          face_gain(look, img), dict(kind=kind, pid=pid, source=fn))
+    if args.motion_only:
+        return
     for i in range(40):
         look = Look(rng, ((200.0, 300.0), (280.0, 300.0)))
         look.room_level = 0.0

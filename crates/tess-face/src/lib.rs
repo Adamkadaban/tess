@@ -5,7 +5,9 @@
 
 pub mod align;
 pub mod camera;
+pub mod camera_id;
 pub mod image;
+pub mod liveness;
 pub mod models;
 pub mod pipeline;
 pub mod v4l2;
@@ -13,7 +15,8 @@ pub mod v4l2;
 mod v4l2_sys;
 
 pub use camera::{Camera, MockCamera};
-pub use pipeline::{FaceConfig, Pipeline, Template, Verdict};
+pub use camera_id::CameraId;
+pub use pipeline::{FaceConfig, Gallery, Pipeline, Template, Verdict};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
