@@ -47,8 +47,12 @@ fn verify(args: &[String]) -> anyhow::Result<()> {
     let dirs = list(&root.join(req(args, "--kind")?));
     let verdicts = par_map(&dirs, |d| -> anyhow::Result<String> {
         let enroll = root.join("enroll").join(format!("{:04}", pid_of(d)));
-        let template =
-            pipeline.enroll_stream(&mut counted(&enroll, usize::MAX)?, ENROLL_SAMPLES, deadline)?;
+        let template = pipeline.enroll_stream(
+            &mut counted(&enroll, usize::MAX)?,
+            ENROLL_SAMPLES,
+            deadline,
+            &mut |_| {},
+        )?;
         let verdict = pipeline.verify_stream(&mut counted(d, usize::MAX)?, &template, deadline)?;
         Ok(format!("{verdict:?}"))
     });
@@ -299,8 +303,9 @@ fn sessions(args: &[String]) -> anyhow::Result<()> {
 
     let enroll_dirs = list(&root.join("enroll"));
     let enrolled = par_map(&enroll_dirs, |d| {
-        let r = counted(d, usize::MAX)
-            .and_then(|mut s| Ok(pipeline.enroll_stream(&mut s, ENROLL_SAMPLES, far_deadline)?));
+        let r = counted(d, usize::MAX).and_then(|mut s| {
+            Ok(pipeline.enroll_stream(&mut s, ENROLL_SAMPLES, far_deadline, &mut |_| {})?)
+        });
         (pid_of(d), r)
     });
     let mut templates: BTreeMap<u32, Template> = BTreeMap::new();

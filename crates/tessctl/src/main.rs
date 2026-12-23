@@ -178,7 +178,9 @@ fn main() -> anyhow::Result<()> {
             cmd: FaceCmd::Enroll { samples },
         } => {
             let token = input.secret("PIN or login password: ")?;
-            println!("Look at the camera and move your head slightly...");
+            println!(
+                "Look straight at the camera, then slowly turn your head a little left, right, up and down..."
+            );
             let request = Request::FaceEnroll {
                 user,
                 token,

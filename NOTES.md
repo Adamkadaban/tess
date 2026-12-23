@@ -115,3 +115,9 @@ The items were safe on disk under the new secret; `tests/e2e.sh` now crashes it 
 missing face, which also restarted the hold, so no turn could pass; with frames dropped on top it gave
 up after a second. One dark frame after a lit one is now ignored (`Tracking::missed` in `pipeline.rs`).
 The simulated camera stayed lit; `tools/mockir/flash.py` makes sessions flash.
+
+## 2026-12-23: enrolling on a real camera finished at once
+**Resolution:** small changes in exposure made near-identical views count as different, so eight of them
+arrived within seconds. Enrolling now wants one view per direction, measured from the first straight
+one (`Enrollment` in `pipeline.rs`). Nodding shifts the nose far less than turning, so it has its own
+limit. Someone who cannot move that way still gets enrolled when the time is up.

@@ -13,7 +13,7 @@ type Landmarks = [(f32, f32); 5];
 /// Smallest nose shift, in eye distances, that counts as a turned head.
 pub const MIN_NOSE_SHIFT: f32 = 0.18;
 /// Most squashed the face may look compared with the frontal view (1 is not at all).
-const MIN_ROUNDNESS: f32 = 0.8;
+pub const MIN_ROUNDNESS: f32 = 0.8;
 /// How long the turn must be held, in at least this many views. Prints reach the limits only briefly,
 /// at lucky angles. It is a time so that the check is equally strict on fast and slow machines. All
 /// values are measured against tilted and bent prints in docs/face-evaluation.md.
@@ -94,8 +94,13 @@ impl Affine {
     }
 }
 
-pub fn turn(front: &Landmarks, now: &Landmarks) -> Option<Turn> {
-    let map = Affine::fit(front, now)?;
+/// How far the nose moved against the eyes and mouth since the frontal view, in eye distances:
+/// sideways (positive when people turn to their own left) and downwards.
+pub fn facing(front: &Landmarks, now: &Landmarks) -> Option<(f32, f32)> {
+    shift(&Affine::fit(front, now)?, front, now)
+}
+
+fn shift(map: &Affine, front: &Landmarks, now: &Landmarks) -> Option<(f32, f32)> {
     let predicted = map.apply(front[2]);
     let eyes = (now[1].0 - now[0].0, now[1].1 - now[0].1);
     let width = eyes.0.hypot(eyes.1);
@@ -103,8 +108,17 @@ pub fn turn(front: &Landmarks, now: &Landmarks) -> Option<Turn> {
         return None;
     }
     let error = (now[2].0 - predicted.0, now[2].1 - predicted.1);
+    let scale = width * width;
+    Some((
+        (error.0 * eyes.0 + error.1 * eyes.1) / scale,
+        (error.1 * eyes.0 - error.0 * eyes.1) / scale,
+    ))
+}
+
+pub fn turn(front: &Landmarks, now: &Landmarks) -> Option<Turn> {
+    let map = Affine::fit(front, now)?;
     Some(Turn {
-        nose_shift: (error.0 * eyes.0 + error.1 * eyes.1).abs() / (width * width),
+        nose_shift: shift(&map, front, now)?.0.abs(),
         roundness: map.roundness(),
     })
 }
@@ -153,6 +167,17 @@ mod tests {
         }
         let still = turn(&front, &photograph(&FACE, 3.0, 0.0)).unwrap();
         assert!(!still.shows_depth());
+    }
+
+    #[test]
+    fn facing_tells_the_directions_apart() {
+        let front = photograph(&FACE, 0.0, 0.0);
+        let at = |yaw, pitch| facing(&front, &photograph(&FACE, yaw, pitch)).unwrap();
+        // Positive yaw moves the nose to the right of the picture, which is the person's left.
+        assert!(at(20.0, 0.0).0 > 0.1 && at(-20.0, 0.0).0 < -0.1);
+        // Positive pitch raises the nose.
+        assert!(at(0.0, 20.0).1 < -0.1 && at(0.0, -20.0).1 > 0.1);
+        assert!(at(20.0, 0.0).1.abs() < 0.05 && at(0.0, 20.0).0.abs() < 0.05);
     }
 
     #[test]

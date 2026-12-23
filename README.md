@@ -84,13 +84,14 @@ resets your password, run `tessctl recover` once.
        sudo install -D -m 0644 deploy/face.toml.example /etc/tess/face.toml
        sudo systemctl restart tessd
 
-2. Sign in with your PIN or password, then enroll while looking at the camera, moving your head
-   slightly, with and without glasses if you wear them:
+2. Sign in with your PIN or password, then enroll: look straight at the camera, then turn your head a
+   little left, right, up and down, with and without glasses if you wear them:
 
        tessctl face enroll
 
-To try face unlock with your camera before installing anything, run `tools/camera-test.sh`. It needs
-only the Rust toolchain, enrolls you in memory, and saves scores and timings but no pictures.
+To try face unlock with your camera before installing anything, run `tools/camera-test.sh`. It opens a
+window that guides you through enrolling and unlocking, with the scores behind each decision. It needs
+the Rust toolchain, enrolls you in memory, and saves scores and timings but no pictures.
 
 Enrolling asks for your PIN or password. Afterwards face unlocks the lock screen: look at the camera,
 then turn your head a little to show you are not a photo. It works once you have signed in with your

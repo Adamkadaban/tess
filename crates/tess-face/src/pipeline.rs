@@ -22,6 +22,11 @@ const SAME_PERSON: f32 = 0.45;
 const MAX_TRACK_GAP: usize = 2;
 /// Similarity above which an enrollment view adds nothing new.
 const SAME_VIEW: f32 = 0.98;
+/// How far, as measured by [`liveness::facing`], a head must turn sideways or nod to count as another
+/// enrollment pose. Nodding moves the nose against the eyes and mouth much less than turning does.
+const POSE_SHIFT: (f32, f32) = (0.09, 0.035);
+/// Furthest nose offset, as measured by [`pose`], at which someone counts as looking straight ahead.
+const STRAIGHT: f32 = 0.15;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -241,17 +246,60 @@ pub struct Note {
     pub face_width: Option<f32>,
     pub saturated: Option<f32>,
     pub skipped: Option<String>,
+    /// Where the face is. For showing, not for keeping.
+    #[serde(skip)]
+    pub face: Option<Detection>,
     /// While waiting for the head turn: likeness to the enrolled person, and how far it has turned.
     pub similarity: Option<f32>,
     pub nose_shift: Option<f32>,
     pub roundness: Option<f32>,
 }
 
+/// Where the head points, as seen by its owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pose {
+    Straight,
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Pose {
+    pub const TURNS: [Self; 4] = [Self::Left, Self::Right, Self::Up, Self::Down];
+
+    fn of((x, y): (f32, f32)) -> Self {
+        if x.abs().max(y.abs()) < 1.0 {
+            Self::Straight
+        } else if x.abs() >= y.abs() {
+            if x > 0.0 { Self::Left } else { Self::Right }
+        } else if y > 0.0 {
+            Self::Down
+        } else {
+            Self::Up
+        }
+    }
+}
+
+/// Progress, for programs that show it. Nothing depends on it.
+pub enum Event<'a> {
+    /// A lit frame was looked at.
+    Frame { image: &'a Gray, note: &'a Note },
+    /// How far the head points to its owner's left, and down. 1 is far enough for an enrollment pose,
+    /// or to unlock.
+    Facing(f32, f32),
+    /// While enrolling: a view in this pose was kept.
+    Kept(Pose),
+    /// The person has been recognized and should turn their head now.
+    Recognized,
+}
+
+pub type Watch<'a> = dyn FnMut(Event) + 'a;
+
 /// What happened during one verification, in numbers. For tuning on real cameras.
 #[derive(Clone, Debug, Default)]
 pub struct Trace {
-    /// Called when the person has been recognized and should turn their head.
-    pub on_recognized: Option<fn()>,
     pub turn_notes: Vec<Note>,
     pub scan: ScanOutcome,
     /// Scores per [`View`], once a picture was compared, and when.
@@ -322,12 +370,107 @@ fn follows(last: &Detection, next: &Detection) -> bool {
     (a.0 - b.0).hypot(a.1 - b.1) < 0.4 * w && (0.75..=1.33).contains(&(n / w))
 }
 
+/// The views collected so far while enrolling.
+struct Enrollment<'a> {
+    pipeline: &'a Pipeline,
+    samples: usize,
+    /// One view per pose, starting with the one straight ahead, and a second of those at the end.
+    kept: Vec<(Pose, Embeddings)>,
+    /// Further views that differ from all others.
+    extra: Vec<Embeddings>,
+    /// The landmarks of the first view, which directions are measured from.
+    front: [(f32, f32); 5],
+    average: Average,
+    facing: Pose,
+}
+
+impl<'a> Enrollment<'a> {
+    fn new(pipeline: &'a Pipeline, samples: usize) -> Self {
+        Self {
+            pipeline,
+            samples,
+            kept: Vec::new(),
+            extra: Vec::new(),
+            front: [(0.0, 0.0); 5],
+            average: Average::new(),
+            facing: Pose::Straight,
+        }
+    }
+
+    fn needs(&self, pose: Pose) -> bool {
+        let have = self.kept.iter().filter(|(p, _)| *p == pose).count();
+        let back = self.kept.last().is_some_and(|(p, _)| *p != Pose::Straight);
+        have == 0 || (pose == Pose::Straight && have == 1 && back)
+    }
+
+    fn complete(&self) -> bool {
+        self.kept.len() == Pose::TURNS.len() + 2
+    }
+
+    /// Take in one usable frame.
+    fn add(&mut self, face: &Detection, aligned: &Gray, watch: &mut Watch) -> Result<()> {
+        let mut now = Pose::Straight;
+        if self.kept.is_empty() {
+            if pose(&face.landmarks).1.abs() > STRAIGHT {
+                return Ok(());
+            }
+        } else {
+            let Some((x, y)) = liveness::facing(&self.front, &face.landmarks) else {
+                return Ok(());
+            };
+            let shift = (x / POSE_SHIFT.0, y / POSE_SHIFT.1);
+            watch(Event::Facing(shift.0, shift.1));
+            now = Pose::of(shift);
+        }
+        if now != self.facing {
+            self.facing = now;
+            self.average = Average::new();
+        }
+        let needed = self.needs(now);
+        if (!needed && self.extra.len() >= self.samples)
+            || self.average.push(face, aligned) < self.pipeline.config.quality.frames
+        {
+            return Ok(());
+        }
+        let average = std::mem::replace(&mut self.average, Average::new());
+        let picture = average.picture();
+        let quick = self.pipeline.recognizers[0].embed_aligned(&picture)?;
+        let mut others = self.kept.iter().map(|(_, v)| v).chain(&self.extra);
+        // Another person stepping in mid-enrollment must not be absorbed into the template.
+        if self
+            .kept
+            .first()
+            .is_some_and(|(_, v)| cosine(&v[0], &quick) < SAME_PERSON)
+        {
+            return Err(Error::Template(
+                "a different face appeared during enrollment".into(),
+            ));
+        }
+        if needed {
+            if self.kept.is_empty() {
+                self.front = liveness::average(&average.fronts);
+            }
+            self.kept.push((now, self.pipeline.embed(&picture)?));
+            watch(Event::Kept(now));
+        } else if others.all(|v| cosine(&v[0], &quick) <= SAME_VIEW) {
+            self.extra.push(self.pipeline.embed(&picture)?);
+        }
+        Ok(())
+    }
+
+    /// Every direction matters more than another view.
+    fn views(self) -> Vec<Embeddings> {
+        let kept = self.kept.into_iter().map(|(_, v)| v);
+        kept.chain(self.extra).take(self.samples).collect()
+    }
+}
+
 impl ScanOutcome {
     fn verdict(&self) -> Verdict {
         match &self.last_reject {
             Some(r @ (Reject::NoEmitterResponse | Reject::BrightSurround | Reject::Spoof(_))) => {
                 Verdict::Suspicious {
-                    reason: format!("{r:?}"),
+                    reason: r.to_string(),
                 }
             }
             _ if !self.saw_warm => inconclusive("nothing lit in front of the camera"),
@@ -540,7 +683,13 @@ impl Pipeline {
         template: &Template,
         deadline: Instant,
     ) -> Result<Verdict> {
-        self.verify_traced(stream, template, deadline, &mut Trace::default())
+        self.verify_traced(
+            stream,
+            template,
+            deadline,
+            &mut Trace::default(),
+            &mut |_| {},
+        )
     }
 
     pub fn verify_traced(
@@ -549,8 +698,9 @@ impl Pipeline {
         template: &Template,
         deadline: Instant,
         trace: &mut Trace,
+        watch: &mut Watch,
     ) -> Result<Verdict> {
-        let verdict = self.decide(stream, template, deadline, trace);
+        let verdict = self.decide(stream, template, deadline, trace, watch);
         trace.ended_at = stream.time();
         verdict
     }
@@ -561,6 +711,7 @@ impl Pipeline {
         template: &Template,
         deadline: Instant,
         trace: &mut Trace,
+        watch: &mut Watch,
     ) -> Result<Verdict> {
         if !self
             .gallery_ids()
@@ -571,7 +722,7 @@ impl Pipeline {
             ));
         }
         let mut average = Average::new();
-        let outcome = self.scan(stream, deadline, |_, face, aligned| {
+        let outcome = self.scan(stream, deadline, watch, |_, face, aligned, _| {
             average.push(face, aligned) >= self.config.quality.frames
         })?;
         trace.scan = outcome.clone();
@@ -596,12 +747,10 @@ impl Pipeline {
             gap: 0,
             dark: false,
         };
-        if let Some(tell) = trace.on_recognized {
-            tell();
-        }
+        watch(Event::Recognized);
         // From here on every outcome but a match is a failed attempt, including a camera that is
         // unplugged halfway.
-        self.await_turn(stream, template, tracking, deadline, trace)
+        self.await_turn(stream, template, tracking, deadline, trace, watch)
             .or_else(|e| {
                 Ok(Verdict::Suspicious {
                     reason: e.to_string(),
@@ -637,7 +786,7 @@ impl Pipeline {
     ) -> Result<Option<(Embeddings, usize)>> {
         let mut average = Average::new();
         let mut at = 0;
-        self.scan(stream, deadline, |i, face, aligned| {
+        self.scan(stream, deadline, &mut |_| {}, |i, face, aligned, _| {
             at = i;
             average.push(face, aligned) >= self.config.quality.frames
         })?;
@@ -656,6 +805,7 @@ impl Pipeline {
         mut tracking: Tracking,
         deadline: Instant,
         trace: &mut Trace,
+        watch: &mut Watch,
     ) -> Result<Verdict> {
         let suspicious = |reason: &str| {
             Ok(Verdict::Suspicious {
@@ -681,6 +831,12 @@ impl Pipeline {
             };
             let Some(face) = face else {
                 note.skipped = Some(if lit { "no face" } else { "dark" }.into());
+                if lit {
+                    watch(Event::Frame {
+                        image: &frame,
+                        note: &note,
+                    });
+                }
                 trace.turn_notes.push(note);
                 if tracking.missed(lit) {
                     return suspicious("lost sight of your face");
@@ -703,6 +859,14 @@ impl Pipeline {
             note.similarity = Some(similarity);
             note.nose_shift = turn.map(|t| t.nose_shift);
             note.roundness = turn.map(|t| t.roundness);
+            note.face = Some(face.clone());
+            watch(Event::Frame {
+                image: &frame,
+                note: &note,
+            });
+            if let Some((x, _)) = liveness::facing(&tracking.front, &face.landmarks) {
+                watch(Event::Facing(x / liveness::MIN_NOSE_SHIFT, 0.0));
+            }
             trace.turn_notes.push(note);
             if similarity < SAME_PERSON {
                 return suspicious("the face changed");
@@ -735,7 +899,8 @@ impl Pipeline {
         &self,
         stream: &mut dyn FrameStream,
         deadline: Instant,
-        mut on_frame: impl FnMut(usize, &Detection, &Gray) -> bool,
+        watch: &mut Watch,
+        mut on_frame: impl FnMut(usize, &Detection, &Gray, &mut Watch) -> bool,
     ) -> Result<ScanOutcome> {
         let q = &self.config.quality;
         let mut cold: Option<Gray> = None;
@@ -757,17 +922,23 @@ impl Pipeline {
             out.first_lit_at.get_or_insert_with(|| stream.time());
             out.saw_cold |= cold.is_some();
             let r = self.analyze(&frame, cold.as_ref())?;
-            out.notes.push(Note {
+            let note = Note {
                 seconds: stream.time().as_secs_f32(),
                 brightness: frame.mean(),
                 face_width: r.detection.as_ref().map(Detection::width),
                 saturated: r.saturated,
                 skipped: r.reject.as_ref().map(ToString::to_string),
+                face: r.detection.clone(),
                 ..Note::default()
+            };
+            watch(Event::Frame {
+                image: &frame,
+                note: &note,
             });
+            out.notes.push(note);
             match (r.detection, r.aligned) {
                 (Some(face), Some(aligned)) => {
-                    if on_frame(index, &face, &aligned) {
+                    if on_frame(index, &face, &aligned, watch) {
                         break;
                     }
                 }
@@ -782,11 +953,13 @@ impl Pipeline {
         Ok(out)
     }
 
-    /// Collect `samples` diverse, quality-gated views of one consistent identity.
+    /// Collect up to `samples` views of one consistent identity: looking straight ahead, then turned a
+    /// little to each side in any order. Ends early once it has every pose, and otherwise keeps what
+    /// it got, because not everyone can move their head in every direction.
     pub fn enroll(&self, camera: &mut dyn Camera, samples: usize) -> Result<Template> {
         let deadline = Instant::now() + Duration::from_millis(self.config.enroll_deadline_ms);
         let mut stream = camera.stream()?;
-        self.enroll_stream(stream.as_mut(), samples, deadline)
+        self.enroll_stream(stream.as_mut(), samples, deadline, &mut |_| {})
     }
 
     pub fn enroll_stream(
@@ -794,42 +967,19 @@ impl Pipeline {
         stream: &mut dyn FrameStream,
         samples: usize,
         deadline: Instant,
+        watch: &mut Watch,
     ) -> Result<Template> {
         let camera = stream.camera().clone();
-        let mut views: Vec<Embeddings> = Vec::new();
-        let mut average = Average::new();
-        let mut intruder = false;
+        let mut enrollment = Enrollment::new(self, samples);
         let mut failure = None;
-        self.scan(stream, deadline, |_, face, aligned| {
-            if average.push(face, aligned) < self.config.quality.frames {
-                return false;
-            }
-            let view = match self.embed(&std::mem::replace(&mut average, Average::new()).picture())
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    failure = Some(e);
-                    return true;
-                }
-            };
-            // Another person stepping in mid-enrollment must not be absorbed into the template.
-            intruder = views
-                .first()
-                .is_some_and(|first| cosine(&first[0], &view[0]) < SAME_PERSON);
-            // Near-duplicates add nothing; wait for a slightly different pose or distance.
-            if !intruder && views.iter().all(|v| cosine(&v[0], &view[0]) <= SAME_VIEW) {
-                views.push(view);
-            }
-            intruder || views.len() >= samples
+        self.scan(stream, deadline, watch, |_, face, aligned, watch| {
+            failure = enrollment.add(face, aligned, watch).err();
+            failure.is_some() || enrollment.complete()
         })?;
         if let Some(e) = failure {
             return Err(e);
         }
-        if intruder {
-            return Err(Error::Template(
-                "a different face appeared during enrollment".into(),
-            ));
-        }
+        let views = enrollment.views();
         if views.len() < samples.min(3) {
             return Err(Error::Template(format!(
                 "only {} usable samples captured",
@@ -968,6 +1118,15 @@ model_id = "m"
 stranger_mean = [0.1, 0.1, 0.1, 0.1]
 stranger_spread = [0.2, 0.2, 0.2, 0.2]
 "#;
+
+    #[test]
+    fn poses_are_named_from_the_owners_side() {
+        assert_eq!(Pose::of((0.9, -0.9)), Pose::Straight);
+        assert_eq!(Pose::of((3.0, -1.2)), Pose::Left);
+        assert_eq!(Pose::of((-1.1, 0.2)), Pose::Right);
+        assert_eq!(Pose::of((0.6, -1.3)), Pose::Up);
+        assert_eq!(Pose::of((0.6, 1.3)), Pose::Down);
+    }
 
     #[test]
     fn a_light_that_flashes_every_other_frame_does_not_lose_the_face() {

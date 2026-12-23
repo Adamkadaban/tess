@@ -1,20 +1,302 @@
-//! Guided test of face unlock with a real infrared camera. It makes the decisions the lock screen
-//! would, but touches no TPM, PAM, or keyring. The enrolled face stays in memory; only numbers are
-//! written, never pictures or anything a face could be recovered from.
+//! Try face unlock with a real infrared camera. It makes the decisions the lock screen would, but
+//! touches no TPM, PAM, or keyring. The enrolled face stays in memory; only numbers are written, never
+//! pictures or anything a face could be recovered from.
 //!
-//! face-live CONFIG RESULTS.json      (normally started by tools/camera-test.sh)
+//! face-live CONFIG RESULTS.json            in the terminal
+//! face-live CONFIG RESULTS.json --serve    driven by tools/face-window.py
+//!
+//! With --serve it reads one command per line (`check`, `enroll`, `try LABEL`, `stop`, `finish`) and writes one
+//! JSON message per line. A message with "image": [width, height] is followed by that many gray
+//! bytes. `finish` ends an enrollment with the views it has; `stop` throws them away. The camera is on only while a command runs, and the program ends when its input does.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
-use tess_face::pipeline::{Trace, Verdict};
+use tess_face::camera::FrameStream;
+use tess_face::image::Gray;
+use tess_face::pipeline::{Event, Pose, Trace, Verdict, Watch};
 use tess_face::{Camera, CameraId, Pipeline, Template};
 
 const SAMPLES: usize = 8;
 const VIEW_NAMES: [&str; 4] = ["whole face", "no forehead", "no eyes", "no mouth"];
+
+/// A camera stream that ends early once `stop` is set.
+struct Stoppable<'a> {
+    inner: Box<dyn FrameStream + 'a>,
+    stop: &'a AtomicBool,
+}
+
+impl FrameStream for Stoppable<'_> {
+    fn camera(&self) -> &CameraId {
+        self.inner.camera()
+    }
+
+    fn time(&self) -> Duration {
+        self.inner.time()
+    }
+
+    fn next_frame(&mut self, deadline: Instant) -> tess_face::Result<Option<Gray>> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        self.inner.next_frame(deadline)
+    }
+}
+
+/// Everything one run of the program learns.
+struct Session {
+    pipeline: Pipeline,
+    camera: Box<dyn Camera>,
+    stop: Arc<AtomicBool>,
+    finish: Arc<AtomicBool>,
+    results: String,
+    check: Value,
+    enrolled: Value,
+    template: Option<Template>,
+    /// How many enrollments there were, so that tries can be told apart.
+    enrollments: usize,
+    attempts: Vec<(String, bool, Value)>,
+}
+
+impl Session {
+    fn stream(&mut self) -> anyhow::Result<Stoppable<'_>> {
+        Ok(Stoppable {
+            inner: self.camera.stream()?,
+            stop: &self.stop,
+        })
+    }
+
+    /// Watch the camera for `seconds` and measure what it delivers.
+    fn check(&mut self, seconds: u64, watch: &mut Watch) -> anyhow::Result<Value> {
+        let warm = self.pipeline.config.quality.warm_min_mean;
+        let mut stream = self.stream()?;
+        let camera = match stream.camera() {
+            CameraId::Usb {
+                vendor, product, ..
+            } => format!("USB {vendor}:{product}"),
+            CameraId::Mock => "recording".into(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let (mut dark, mut lit) = (Vec::new(), Vec::new());
+        let (mut lit_at, mut cold, mut last) = (None, None, None);
+        while let Some(frame) = stream.next_frame(deadline)? {
+            let brightness = frame.mean();
+            if brightness < warm {
+                dark.push(brightness);
+                cold = Some(frame);
+            } else {
+                lit.push(brightness);
+                lit_at.get_or_insert(stream.time());
+                watch(Event::Frame {
+                    image: &frame,
+                    note: &tess_face::pipeline::Note {
+                        seconds: stream.time().as_secs_f32(),
+                        brightness,
+                        ..Default::default()
+                    },
+                });
+                last = Some(frame);
+            }
+        }
+        let took = stream.time().as_secs_f32().max(0.001);
+        drop(stream);
+        if self.stop.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        let mut face = Value::Null;
+        if let Some(frame) = &last {
+            let t = Instant::now();
+            let r = self.pipeline.analyze(frame, cold.as_ref())?;
+            face = json!({
+                "milliseconds": t.elapsed().as_millis() as u64,
+                "width": r.detection.as_ref().map(|d| d.width()),
+                "problem": r.reject.as_ref().map(ToString::to_string),
+                "emitter_rise": r.emitter_delta,
+                "surround": r.surround_ratio,
+                "saturated": r.saturated,
+                "picture_model": r.pad_live,
+            });
+        }
+        let average = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+        self.check = json!({
+            "camera": camera,
+            "fps": (dark.len() + lit.len()) as f32 / took,
+            "dark_frames": dark.len(),
+            "dark_mean": average(&dark),
+            "lit_frames": lit.len(),
+            "lit_mean": average(&lit),
+            "lit_after": lit_at.map(|t| t.as_secs_f32()),
+            "face": face,
+        });
+        Ok(self.check.clone())
+    }
+
+    fn enroll(&mut self, watch: &mut Watch) -> anyhow::Result<Value> {
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(self.pipeline.config.enroll_deadline_ms);
+        let (stop, finish) = (self.stop.clone(), self.finish.clone());
+        let mut poses: Vec<Pose> = Vec::new();
+        let mut stream = Stoppable {
+            inner: self.camera.stream()?,
+            stop: &stop,
+        };
+        let template = self
+            .pipeline
+            .enroll_stream(&mut stream, SAMPLES, deadline, &mut |e| {
+                if let Event::Kept(pose) = &e {
+                    poses.push(*pose);
+                }
+                watch(e);
+            });
+        drop(stream);
+        if stop.load(Ordering::Relaxed) && !finish.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        let template = template?;
+        self.enrollments += 1;
+        self.enrolled = json!({
+            "views": template.galleries.first().map_or(0, |g| g.embeddings.len()),
+            "poses": poses,
+            "seconds": started.elapsed().as_secs_f32(),
+        });
+        self.template = Some(template);
+        Ok(self.enrolled.clone())
+    }
+
+    /// One unlock try. `shown` is what the camera is looking at, in the user's words.
+    fn attempt(&mut self, shown: &str, watch: &mut Watch) -> anyhow::Result<Value> {
+        let template = self.template.as_ref().context("enroll first")?;
+        let deadline =
+            Instant::now() + Duration::from_millis(self.pipeline.config.verify_deadline_ms);
+        let mut stream = Stoppable {
+            inner: self.camera.stream()?,
+            stop: &self.stop,
+        };
+        if *stream.camera() != template.camera {
+            bail!("this is not the camera you enrolled with");
+        }
+        let mut trace = Trace::default();
+        let verdict =
+            self.pipeline
+                .verify_traced(&mut stream, template, deadline, &mut trace, watch)?;
+        drop(stream);
+        if self.stop.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        let seconds = |t: Option<Duration>| t.map(|t| t.as_secs_f32());
+        let part = self.pipeline.config.part_threshold;
+        let row = json!({
+            "shown": shown,
+            "enrollment": self.enrollments,
+            "unlocked": verdict == Verdict::Match,
+            "reason": match &verdict {
+                Verdict::Match => None,
+                Verdict::NoMatch => Some("not recognized"),
+                Verdict::Suspicious { reason } | Verdict::Inconclusive { reason } => Some(reason.as_str()),
+            },
+            "counts_as_failure": matches!(verdict, Verdict::NoMatch | Verdict::Suspicious { .. }),
+            "scores": trace.scores,
+            "needed": [self.pipeline.config.threshold, part, part, part],
+            "lit_after": seconds(trace.scan.first_lit_at),
+            "compared_after": seconds(trace.compared_at),
+            "ended_after": trace.ended_at.as_secs_f32(),
+            "frames": trace.scan.frames,
+            "skipped": trace.scan.rejects,
+            "nose_shift": trace.best_turn.map(|t| t.nose_shift),
+            "nose_shift_needed": tess_face::liveness::MIN_NOSE_SHIFT,
+            "roundness": trace.best_turn.map(|t| t.roundness),
+            "roundness_needed": tess_face::liveness::MIN_ROUNDNESS,
+            "recognizing": trace.scan.notes,
+            "turning": trace.turn_notes,
+        });
+        self.attempts
+            .push((shown.into(), verdict == Verdict::Match, row.clone()));
+        self.save()?;
+        Ok(row)
+    }
+
+    /// Called after every try, so stopping early loses nothing.
+    fn save(&self) -> anyhow::Result<()> {
+        let all: Vec<&Value> = self.attempts.iter().map(|a| &a.2).collect();
+        let out = json!({
+            "camera_check": self.check,
+            "enrolled": self.enrolled,
+            "attempts": all,
+        });
+        std::fs::write(&self.results, serde_json::to_string_pretty(&out)?)
+            .with_context(|| format!("write {}", self.results))
+    }
+}
+
+fn number(v: &Value) -> f64 {
+    v.as_f64().unwrap_or(0.0)
+}
+
+fn print_check(c: &Value) {
+    println!(
+        "  camera: {}, {:.0} frames per second",
+        c["camera"].as_str().unwrap_or("?"),
+        number(&c["fps"])
+    );
+    println!(
+        "  emitter off: {} frames, brightness {:.0}. On: {} frames, brightness {:.0}",
+        c["dark_frames"],
+        number(&c["dark_mean"]),
+        c["lit_frames"],
+        number(&c["lit_mean"])
+    );
+    let face = &c["face"];
+    match (face["width"].as_f64(), face["problem"].as_str()) {
+        (Some(w), None) => println!("  your face: {w:.0} pixels wide, all checks passed"),
+        (Some(w), Some(p)) => println!("  your face: {w:.0} pixels wide, but: {p}"),
+        (None, _) => println!("  no face found in the last frame"),
+    }
+    if c["lit_frames"] == 0 {
+        println!("  The infrared light never came on. Is the lens cover open?");
+    } else if c["dark_frames"] == 0 {
+        println!("  The light was already on in the first frame; tess needs to see it switch on.");
+    }
+}
+
+fn print_attempt(a: &Value) {
+    let result = match a["reason"].as_str() {
+        None => "UNLOCKED".into(),
+        Some(reason) => format!("refused: {reason}"),
+    };
+    println!("  {result} ({:.1} s)", number(&a["ended_after"]));
+    if let (Some(scores), Some(needed)) = (a["scores"].as_array(), a["needed"].as_array()) {
+        let parts: Vec<String> = VIEW_NAMES
+            .iter()
+            .zip(scores.iter().zip(needed))
+            .map(|(name, (s, n))| {
+                let (s, n) = (number(s), number(n));
+                format!("{name} {s:.1}/{n:.1}{}", if s < n { " LOW" } else { "" })
+            })
+            .collect();
+        println!("  scores/needed: {}", parts.join(", "));
+    }
+    if let Some(shift) = a["nose_shift"].as_f64() {
+        println!(
+            "  furthest head turn: {shift:.2} (needs {:.2}, held briefly)",
+            number(&a["nose_shift_needed"])
+        );
+    }
+    if let Some(skipped) = a["skipped"].as_object().filter(|s| !s.is_empty()) {
+        let list: Vec<String> = skipped
+            .iter()
+            .map(|(why, n)| format!("{why} x{n}"))
+            .collect();
+        println!("  frames skipped: {}", list.join(", "));
+        if skipped.get("overexposed").is_some_and(|n| number(n) > 5.0) {
+            println!("  Your face is too bright for the camera. Moving back a little helps.");
+        }
+    }
+}
 
 fn ask(prompt: &str) -> anyhow::Result<Option<String>> {
     print!("{prompt}");
@@ -26,177 +308,7 @@ fn ask(prompt: &str) -> anyhow::Result<Option<String>> {
     Ok(Some(line.trim().to_string()))
 }
 
-/// Watch the camera for a few seconds and describe what it delivers.
-fn check(pipeline: &Pipeline, camera: &mut dyn Camera) -> anyhow::Result<Value> {
-    let quality = &pipeline.config.quality;
-    let mut stream = camera.stream()?;
-    let id = match stream.camera() {
-        CameraId::Usb {
-            vendor, product, ..
-        } => format!("USB {vendor}:{product}"),
-        CameraId::Mock => "recording".into(),
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let (mut frames, mut dark, mut lit) = (0usize, Vec::new(), Vec::new());
-    let (mut lit_at, mut cold, mut last) = (None, None, None);
-    while let Some(frame) = stream.next_frame(deadline)? {
-        frames += 1;
-        let mean = frame.mean();
-        if mean < quality.warm_min_mean {
-            dark.push(mean);
-            cold = Some(frame);
-        } else {
-            lit.push(mean);
-            lit_at.get_or_insert(stream.time());
-            last = Some(frame);
-        }
-    }
-    let seconds = stream.time().as_secs_f32().max(0.001);
-    drop(stream);
-    let average = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
-    let fps = frames as f32 / seconds;
-    println!("  camera: {id}, {fps:.0} frames per second");
-    println!(
-        "  emitter off: {} frames, brightness {:.0}. On: {} frames, brightness {:.0}",
-        dark.len(),
-        average(&dark),
-        lit.len(),
-        average(&lit)
-    );
-    let mut face = Value::Null;
-    if let Some(frame) = &last {
-        let t = Instant::now();
-        let r = pipeline.analyze(frame, cold.as_ref())?;
-        let took = t.elapsed().as_millis() as u64;
-        let width = r.detection.as_ref().map(|d| d.width());
-        let problem = r.reject.as_ref().map(ToString::to_string);
-        match (width, &problem) {
-            (Some(w), None) => println!("  your face: {w:.0} pixels wide, all checks passed"),
-            (Some(w), Some(p)) => println!("  your face: {w:.0} pixels wide, but: {p}"),
-            (None, _) => println!("  no face found in the last frame"),
-        }
-        println!("  this computer needs {took} ms per frame");
-        face = json!({
-            "width": width,
-            "problem": problem,
-            "milliseconds": took,
-            "emitter_rise": r.emitter_delta,
-            "surround": r.surround_ratio,
-            "picture_model": r.pad_live,
-        });
-    }
-    if lit.is_empty() {
-        println!("  The infrared light never came on. Is the lens cover open?");
-    } else if dark.is_empty() {
-        println!("  The light was already on in the first frame; tess needs to see it switch on.");
-    }
-    Ok(json!({
-        "camera": id,
-        "fps": fps,
-        "dark_frames": dark.len(),
-        "dark_mean": average(&dark),
-        "lit_frames": lit.len(),
-        "lit_mean": average(&lit),
-        "lit_after": lit_at.map(|t| t.as_secs_f32()),
-        "face": face,
-    }))
-}
-
-fn attempt(
-    pipeline: &Pipeline,
-    camera: &mut dyn Camera,
-    template: &Template,
-) -> anyhow::Result<(Verdict, Trace)> {
-    let deadline = Instant::now() + Duration::from_millis(pipeline.config.verify_deadline_ms);
-    let mut stream = camera.stream()?;
-    if *stream.camera() != template.camera {
-        bail!("this is not the camera you enrolled with");
-    }
-    let mut trace = Trace {
-        on_recognized: Some(|| println!("  Recognized. Turn your head a little to one side now.")),
-        ..Trace::default()
-    };
-    let verdict = pipeline.verify_traced(stream.as_mut(), template, deadline, &mut trace)?;
-    Ok((verdict, trace))
-}
-
-fn describe(pipeline: &Pipeline, verdict: &Verdict, trace: &Trace) {
-    let result = match verdict {
-        Verdict::Match => "UNLOCKED".into(),
-        Verdict::NoMatch => "refused: not recognized".into(),
-        Verdict::Suspicious { reason } | Verdict::Inconclusive { reason } => {
-            format!("refused: {reason}")
-        }
-    };
-    println!("  {result} ({:.1} s)", trace.ended_at.as_secs_f32());
-    if let Some(scores) = trace.scores {
-        let part = pipeline.config.part_threshold;
-        let needed = [pipeline.config.threshold, part, part, part];
-        let parts: Vec<String> = VIEW_NAMES
-            .iter()
-            .zip(scores)
-            .zip(needed)
-            .map(|((name, s), n)| {
-                format!("{name} {s:.1}/{n:.1}{}", if s < n { " LOW" } else { "" })
-            })
-            .collect();
-        println!("  scores/needed: {}", parts.join(", "));
-    }
-    if let Some(t) = trace.best_turn {
-        println!(
-            "  furthest head turn: {:.2} (needs {:.2}, held briefly)",
-            t.nose_shift,
-            tess_face::liveness::MIN_NOSE_SHIFT
-        );
-    }
-    if !trace.scan.rejects.is_empty() {
-        let list: Vec<String> = trace
-            .scan
-            .rejects
-            .iter()
-            .map(|(why, n)| format!("{why} x{n}"))
-            .collect();
-        println!("  frames skipped: {}", list.join(", "));
-    }
-    if trace
-        .scan
-        .rejects
-        .get("overexposed")
-        .is_some_and(|n| *n > 5)
-    {
-        println!("  Your face is too bright for the camera. Moving back a little helps.");
-    }
-}
-
-fn record(shown: &str, verdict: &Verdict, trace: &Trace) -> Value {
-    let seconds = |t: Option<Duration>| t.map(|t| t.as_secs_f32());
-    json!({
-        "shown": shown,
-        "verdict": format!("{verdict:?}"),
-        "scores": trace.scores,
-        "lit_after": seconds(trace.scan.first_lit_at),
-        "compared_after": seconds(trace.compared_at),
-        "ended_after": trace.ended_at.as_secs_f32(),
-        "frames": trace.scan.frames,
-        "skipped": trace.scan.rejects,
-        "turn_frames": trace.turn_frames,
-        "nose_shift": trace.best_turn.map(|t| t.nose_shift),
-        "roundness": trace.best_turn.map(|t| t.roundness),
-        "recognizing": trace.scan.notes,
-        "turning": trace.turn_notes,
-    })
-}
-
-fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let [config, results] = args.as_slice() else {
-        bail!("usage: face-live CONFIG RESULTS.json");
-    };
-    let config = tess_face::load_config(Path::new(config))?;
-    let mut camera = tess_face::open_camera(&config)?;
-    println!("Loading the face models...");
-    let pipeline = Pipeline::load(config)?;
-
+fn terminal(session: &mut Session) -> anyhow::Result<()> {
     println!();
     println!(
         "This uses your infrared camera, which is on only while a step is running. No pictures"
@@ -206,25 +318,30 @@ fn main() -> anyhow::Result<()> {
     if ask("1. Camera check. Sit as you normally would and press Enter. ")?.is_none() {
         return Ok(());
     }
-    let camera_check = check(&pipeline, camera.as_mut())?;
+    print_check(&session.check(4, &mut |_| {})?);
 
-    let template = loop {
+    loop {
         println!();
         println!(
-            "2. Enroll. Look at the camera and slowly move your head a little: closer, further,"
+            "2. Enroll. Look straight at the camera for a second. Then slowly turn your head a little"
         );
-        println!("   slightly left, right, up and down. It stops by itself once it has {SAMPLES}");
-        println!("   different views, often within seconds, and after 30 seconds at most.");
+        println!("   left, right, up and down, and back to the middle. It says what it has got.");
         if ask("   Press Enter to start. ")?.is_none() {
             return Ok(());
         }
-        match pipeline.enroll(camera.as_mut(), SAMPLES) {
-            Ok(t) => break t,
+        let result = session.enroll(&mut |e| {
+            if let Event::Kept(pose) = e {
+                println!("  got: {pose:?}");
+            }
+        });
+        match result {
+            Ok(r) => {
+                println!("  Enrolled with {} views.", r["views"]);
+                break;
+            }
             Err(e) => println!("  That did not work: {e}. Try again."),
         }
-    };
-    let views = template.galleries.first().map_or(0, |g| g.embeddings.len());
-    println!("  Enrolled with {views} of {SAMPLES} views.");
+    }
 
     println!();
     println!(
@@ -232,49 +349,136 @@ fn main() -> anyhow::Result<()> {
     );
     println!("   to one side and hold it. Aim for ten normal tries. To test something else, first");
     println!("   type what it is (phone, photo, other person, glasses, dark room). q finishes.");
-    let mut attempts: Vec<(String, bool, Value)> = Vec::new();
     while let Some(shown) = ask("\n> ")? {
         if shown == "q" {
             break;
         }
         let shown = if shown.is_empty() { "me" } else { &shown };
-        match attempt(&pipeline, camera.as_mut(), &template) {
-            Ok((verdict, trace)) => {
-                describe(&pipeline, &verdict, &trace);
-                let row = record(shown, &verdict, &trace);
-                attempts.push((shown.to_string(), verdict == Verdict::Match, row));
+        let result = session.attempt(shown, &mut |e| {
+            if let Event::Recognized = e {
+                println!("  Recognized. Turn your head a little to one side now.");
             }
+        });
+        match result {
+            Ok(row) => print_attempt(&row),
             Err(e) => println!("  Error: {e:#}"),
         }
-        // Written after every try, so stopping early loses nothing.
-        let all: Vec<&Value> = attempts.iter().map(|a| &a.2).collect();
-        let out = json!({
-            "camera_check": camera_check,
-            "enrolled_views": views,
-            "attempts": all,
-        });
-        std::fs::write(results, serde_json::to_string_pretty(&out)?)
-            .with_context(|| format!("write {results}"))?;
     }
 
     println!();
     let mut seen: Vec<&str> = Vec::new();
-    for (shown, _, _) in &attempts {
+    for (shown, _, _) in &session.attempts {
         if !seen.contains(&shown.as_str()) {
             seen.push(shown);
         }
     }
     for shown in seen {
-        let tries: Vec<bool> = attempts
-            .iter()
-            .filter(|a| a.0 == shown)
-            .map(|a| a.1)
-            .collect();
-        let unlocked = tries.iter().filter(|u| **u).count();
-        println!("{shown}: unlocked {unlocked} of {}", tries.len());
+        let of = session.attempts.iter().filter(|a| a.0 == shown);
+        let (tries, unlocked) = of.fold((0, 0), |n, a| (n.0 + 1, n.1 + usize::from(a.1)));
+        println!("{shown}: unlocked {unlocked} of {tries}");
     }
-    if !attempts.is_empty() {
-        println!("Scores and timings saved to {results}");
+    if !session.attempts.is_empty() {
+        println!("Scores and timings saved to {}", session.results);
     }
     Ok(())
+}
+
+/// Write one message. If nobody is listening any more, end, which also switches the camera off.
+fn send(message: &Value, image: Option<&Gray>) {
+    let mut out = std::io::stdout().lock();
+    let sent = writeln!(out, "{message}")
+        .and_then(|()| image.map_or(Ok(()), |i| out.write_all(&i.data)))
+        .and_then(|()| out.flush());
+    if sent.is_err() {
+        std::process::exit(0);
+    }
+}
+
+fn send_event(event: Event) {
+    match event {
+        Event::Frame { image, note } => {
+            let face = note
+                .face
+                .as_ref()
+                .map(|f| json!({ "box": f.bbox, "points": f.landmarks }));
+            send(
+                &json!({
+                    "event": "frame", "image": [image.width, image.height], "note": note, "face": face,
+                }),
+                Some(image),
+            );
+        }
+        Event::Facing(x, y) => send(&json!({ "event": "facing", "left": x, "down": y }), None),
+        Event::Kept(pose) => send(&json!({ "event": "kept", "pose": pose }), None),
+        Event::Recognized => send(&json!({ "event": "recognized" }), None),
+    }
+}
+
+fn serve(session: &mut Session) {
+    let (commands, next) = mpsc::channel::<String>();
+    let (stop, finish) = (session.stop.clone(), session.finish.clone());
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if line == "stop" || line == "finish" {
+                finish.store(line == "finish", Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+            } else {
+                // Cleared here rather than when the command starts, so a stop sent right after a
+                // command is never lost.
+                stop.store(false, Ordering::Relaxed);
+                if commands.send(line).is_err() {
+                    break;
+                }
+            }
+        }
+        // The window is gone, so the camera must not stay on.
+        std::process::exit(0);
+    });
+    send(&json!({ "event": "ready" }), None);
+    for line in next {
+        let (command, label) = line.split_once(' ').unwrap_or((&line, "me"));
+        let result = match command {
+            "check" => session.check(3, &mut send_event),
+            "enroll" => session.enroll(&mut send_event),
+            "try" => session.attempt(label, &mut send_event),
+            other => Err(anyhow::anyhow!("unknown command {other:?}")),
+        };
+        let done = match result {
+            Ok(result) => json!({ "event": "done", "step": command, "result": result }),
+            Err(e) => json!({ "event": "done", "step": command, "error": format!("{e:#}") }),
+        };
+        send(&done, None);
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (config, results, in_window) = match args.as_slice() {
+        [config, results] => (config, results, false),
+        [config, results, flag] if flag == "--serve" => (config, results, true),
+        _ => bail!("usage: face-live CONFIG RESULTS.json [--serve]"),
+    };
+    let config = tess_face::load_config(Path::new(config))?;
+    let camera = tess_face::open_camera(&config)?;
+    if !in_window {
+        println!("Loading the face models...");
+    }
+    let mut session = Session {
+        pipeline: Pipeline::load(config)?,
+        camera,
+        stop: Arc::default(),
+        finish: Arc::default(),
+        results: results.clone(),
+        check: Value::Null,
+        enrolled: Value::Null,
+        template: None,
+        enrollments: 0,
+        attempts: Vec::new(),
+    };
+    if in_window {
+        serve(&mut session);
+        Ok(())
+    } else {
+        terminal(&mut session)
+    }
 }
