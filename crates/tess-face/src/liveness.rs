@@ -11,7 +11,7 @@ use std::time::Duration;
 type Landmarks = [(f32, f32); 5];
 
 /// Smallest nose shift, in eye distances, that counts as a turned head.
-const MIN_NOSE_SHIFT: f32 = 0.18;
+pub const MIN_NOSE_SHIFT: f32 = 0.18;
 /// Most squashed the face may look compared with the frontal view (1 is not at all).
 const MIN_ROUNDNESS: f32 = 0.8;
 /// How long the turn must be held, in at least this many views. Prints reach the limits only briefly,

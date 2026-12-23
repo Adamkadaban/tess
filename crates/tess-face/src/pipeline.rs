@@ -1,5 +1,6 @@
 //! Enrollment and verification decisions on top of the models.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -204,6 +205,18 @@ pub enum Reject {
     Spoof(f32),
 }
 
+impl std::fmt::Display for Reject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoFace => "no face",
+            Self::Quality(m) => m,
+            Self::NoEmitterResponse => "not lit by the infrared emitter",
+            Self::BrightSurround => "bright surround, like paper",
+            Self::Spoof(_) => "looks like a picture",
+        })
+    }
+}
+
 /// Per-frame analysis, exposed for the evaluation harness.
 #[derive(Clone, Debug)]
 pub struct FrameResult {
@@ -218,8 +231,24 @@ pub struct FrameResult {
     pub reject: Option<Reject>,
 }
 
+/// What happened during one verification, in numbers. For tuning on real cameras.
+#[derive(Clone, Debug, Default)]
+pub struct Trace {
+    pub scan: ScanOutcome,
+    /// Scores per [`View`], once a picture was compared, and when.
+    pub scores: Option<[f32; VIEWS.len()]>,
+    pub compared_at: Option<Duration>,
+    /// Frames looked at while waiting for the head turn, and the furthest turn among them.
+    pub turn_frames: usize,
+    pub best_turn: Option<Turn>,
+    pub ended_at: Duration,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ScanOutcome {
+    pub frames: usize,
+    pub first_lit_at: Option<Duration>,
+    pub rejects: BTreeMap<String, usize>,
     pub saw_warm: bool,
     pub saw_cold: bool,
     pub last_reject: Option<Reject>,
@@ -467,6 +496,28 @@ impl Pipeline {
         template: &Template,
         deadline: Instant,
     ) -> Result<Verdict> {
+        self.verify_traced(stream, template, deadline, &mut Trace::default())
+    }
+
+    pub fn verify_traced(
+        &self,
+        stream: &mut dyn FrameStream,
+        template: &Template,
+        deadline: Instant,
+        trace: &mut Trace,
+    ) -> Result<Verdict> {
+        let verdict = self.decide(stream, template, deadline, trace);
+        trace.ended_at = stream.time();
+        verdict
+    }
+
+    fn decide(
+        &self,
+        stream: &mut dyn FrameStream,
+        template: &Template,
+        deadline: Instant,
+        trace: &mut Trace,
+    ) -> Result<Verdict> {
         if !self
             .gallery_ids()
             .eq(template.galleries.iter().map(|g| g.model_id.clone()))
@@ -479,13 +530,17 @@ impl Pipeline {
         let outcome = self.scan(stream, deadline, |_, face, aligned| {
             average.push(face, aligned) >= self.config.quality.frames
         })?;
+        trace.scan = outcome.clone();
         let (Some(last), true) = (
             average.last.clone(),
             average.fronts.len() >= self.config.quality.frames,
         ) else {
             return Ok(outcome.verdict());
         };
-        if !self.accepts(&similarities(&self.embed(&average.picture())?, template)) {
+        let similarities = similarities(&self.embed(&average.picture())?, template);
+        trace.scores = Some(self.scores(&similarities));
+        trace.compared_at = Some(stream.time());
+        if !self.accepts(&similarities) {
             return Ok(Verdict::NoMatch);
         }
         if self.config.liveness == Liveness::Passive {
@@ -498,7 +553,7 @@ impl Pipeline {
         };
         // From here on every outcome but a match is a failed attempt, including a camera that is
         // unplugged halfway.
-        self.await_turn(stream, template, tracking, deadline)
+        self.await_turn(stream, template, tracking, deadline, trace)
             .or_else(|e| {
                 Ok(Verdict::Suspicious {
                     reason: e.to_string(),
@@ -552,6 +607,7 @@ impl Pipeline {
         template: &Template,
         mut tracking: Tracking,
         deadline: Instant,
+        trace: &mut Trace,
     ) -> Result<Verdict> {
         let suspicious = |reason: &str| {
             Ok(Verdict::Suspicious {
@@ -584,6 +640,12 @@ impl Pipeline {
                 return suspicious("the face changed");
             }
             let turn = liveness::turn(&tracking.front, &face.landmarks);
+            trace.turn_frames += 1;
+            if let Some(t) = turn {
+                if trace.best_turn.is_none_or(|b| t.nose_shift > b.nose_shift) {
+                    trace.best_turn = Some(t);
+                }
+            }
             turned = turn.filter(Turn::shows_depth).map(|_| {
                 let (since, views) = turned.unwrap_or((stream.time(), 0));
                 (since, views + 1)
@@ -615,6 +677,7 @@ impl Pipeline {
         let mut index = 0;
         while let Some(frame) = stream.next_frame(deadline)? {
             index += 1;
+            out.frames = index;
             if Instant::now() > deadline {
                 break;
             }
@@ -625,6 +688,7 @@ impl Pipeline {
                 continue;
             }
             out.saw_warm = true;
+            out.first_lit_at.get_or_insert_with(|| stream.time());
             out.saw_cold |= cold.is_some();
             let r = self.analyze(&frame, cold.as_ref())?;
             match (r.detection, r.aligned) {
@@ -633,7 +697,12 @@ impl Pipeline {
                         break;
                     }
                 }
-                _ => out.last_reject = r.reject,
+                _ => {
+                    if let Some(why) = &r.reject {
+                        *out.rejects.entry(why.to_string()).or_default() += 1;
+                    }
+                    out.last_reject = r.reject;
+                }
             }
         }
         Ok(out)
@@ -792,6 +861,7 @@ mod tests {
                 saw_warm: true,
                 saw_cold: true,
                 last_reject: Some(r),
+                ..ScanOutcome::default()
             }
             .verdict()
         };

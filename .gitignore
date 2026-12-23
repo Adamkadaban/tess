@@ -2,3 +2,4 @@ target/
 *.swp
 /mock-data/
 /models/
+/camera-tests/

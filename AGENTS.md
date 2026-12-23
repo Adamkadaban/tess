@@ -15,6 +15,8 @@ Crates: `tess-tpm` (sealing), `tess-proto` (socket protocol), `tessd` (root daem
 - **Nothing touching a TPM, PAM, keyring, or camera runs on the developer's laptop.** Build and
   test on the Azure test VM (`deploy/azure/provision.sh`; Trusted Launch, real vTPM). Deallocate it
   whenever idle (`deploy/azure/deallocate.sh`) and delete it when done (`deploy/azure/teardown.sh`).
+  The one exception is `tools/camera-test.sh`, which a person runs on themselves. Agents never run it
+  against a real camera; set `TESS_CAMERA_CONFIG` to a config with a `mock:` camera to test it.
 - No GitHub Actions CI. Quality gates run on the test VM before every push:
 
       cargo fmt --all --check

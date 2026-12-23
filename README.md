@@ -89,6 +89,9 @@ resets your password, run `tessctl recover` once.
 
        tessctl face enroll
 
+To try face unlock with your camera before installing anything, run `tools/camera-test.sh`. It needs
+only the Rust toolchain, enrolls you in memory, and saves scores and timings but no pictures.
+
 Enrolling asks for your PIN or password. Afterwards face unlocks the lock screen: look at the camera,
 then turn your head a little to show you are not a photo. It works once you have signed in with your
 PIN or password since the last restart and within the last 72 hours, only with the camera you enrolled

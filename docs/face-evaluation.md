@@ -150,7 +150,8 @@ accepted. The Logitech Brio has a serial number.
 
 ## Before trusting it on real hardware
 
-No real camera has been used with this version. When one is connected: enroll with and without
+No real camera has been used with this version. `tools/camera-test.sh` tries it with yours, without
+installing tess, and writes scores and timings to `camera-tests/`. After that: enroll with and without
 glasses, use it for several days, and try real infrared prints against it. Checking that the face
 also looks like skin to the ordinary color camera would catch grey infrared prints and is worth
 adding then; Microsoft added a color camera requirement for the same reason.
