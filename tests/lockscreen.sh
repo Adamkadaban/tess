@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# The real GNOME greeter and lock screen, driven with a virtual keyboard, with recordings as the camera.
+# Run on a test VM with a desktop (gdm3, gnome-shell, python3-evdev, ffmpeg), after deploy/install.sh.
+#   tests/lockscreen.sh SCENES_DIR MODELS_DIR
+#
+# SCENES_DIR holds sessions with a color sensor, made with tools/mockir/{flash,color}.py: enroll, me and
+# me_still (the same person, turning their head or not), other (someone else), gray_print and
+# gray_print_still (the same person in infrared, but gray in color).
+set -uo pipefail
+source "$(dirname "$0")/lib.sh"
+
+SCENES="${1:?scenes dir}"
+MODELS="${2:?models dir}"
+U=tessdesk
+PIN=4829
+CAM=/var/lib/tess-mock
+EXT=tess-face@adamkadaban.github.io
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SHOTS="${SHOTS:-}"
+
+desk() { sudo "$HERE/desktop.py" "$@"; }
+shot() { [[ -z "$SHOTS" ]] || desk shot "$SHOTS/$1.png" || true; }
+cam() { sudo ln -sfn "$CAM/$1" "$CAM/current"; }
+session() { loginctl list-sessions --no-legend | awk -v u="$U" '$3 == u && $4 == "seat0" {print $1}'; }
+in_session() { as_user env WAYLAND_DISPLAY=wayland-0 "$@"; }
+hint() { loginctl show-session "$(session)" -p LockedHint --value; }
+locked() { [[ "$(hint)" == yes ]]; }
+unlocks_within() { for _ in $(seq $(($1 * 10))); do [[ "$(hint)" == no ]] && return 0; sleep 0.1; done; return 1; }
+stays_locked() { sleep "$1"; locked; }
+# Locking twice would take the keyboard away from a prompt that is already open.
+lock() { locked && return; sudo loginctl lock-session "$(session)"; for _ in $(seq 50); do locked && break; sleep 0.1; done; sleep 2; }
+pin_unlock() { locked || return 0; desk key esc; sleep 1; desk type "$PIN"$'\n'; unlocks_within 8; }
+since() { sudo journalctl -u tessd --since "@$1" --no-pager; }
+# At the greeter with one user in the list, Enter picks that user.
+greet() {
+  for _ in 1 2 3; do
+    for _ in $(seq 40); do loginctl list-sessions --no-legend | grep -q "seat0.*greeter" && break; sleep 0.5; done
+    sleep 8
+    desk key esc; sleep 1; desk key enter; sleep 3; desk type "$1"$'\n'
+    for _ in $(seq 30); do [[ -n "$(session)" ]] && sleep 7 && return 0; sleep 0.5; done
+  done
+  return 1
+}
+must() { "$@" || { echo "FAIL: cannot go on"; exit 1; }; }
+
+say "setup"
+sudo loginctl terminate-user "$U" 2>/dev/null; sleep 2
+id "$U" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$U"
+for other in $(awk -F: -v u="$U" '$3 >= 1000 && $3 < 60000 && $1 != u {print $1}' /etc/passwd); do
+  printf '[User]\nSystemAccount=true\n' | sudo tee "/var/lib/AccountsService/users/$other" >/dev/null
+done
+RUN="/run/user/$(id -u "$U")"
+echo "$U:$PW" | sudo chpasswd
+sudo systemctl stop tessd; sudo rm -rf /var/lib/tess/users "/home/$U/.local/share/keyrings"
+sudo install -d /usr/share/tess/models /etc/tess "$CAM"
+sudo install -m 0644 "$MODELS"/{yunet,edgeface_s,sface,frir,flir}.onnx /usr/share/tess/models/
+sudo rm -rf "${CAM:?}"/*; sudo cp -r "$SCENES"/. "$CAM/"; sudo chmod -R a+rX "$CAM"
+cam enroll
+sed "s|^camera = .*|camera = \"mock:$CAM/current\"|" "$HERE/../deploy/face.toml.example" | sudo tee /etc/tess/face.toml >/dev/null
+sudo systemctl start tessd; wait_face; da_clear
+sudo systemctl restart gdm; sleep 3
+must greet "$PW"
+ok "password signs in at the greeter before anything is set up"
+in_session gsettings set org.gnome.desktop.session idle-delay 0
+in_session gsettings set org.gnome.shell welcome-dialog-last-shown-version 999
+desk key esc
+
+say "set up a PIN and a face in a real session"
+printf '%s\n%s\n%s\n' "$PW" "$PIN" "$PIN" | in_session tessctl --stdin enroll >/dev/null
+check "PIN is set up and the real keyring took the new secret" status_has '"committed": true'
+echo "$PIN" | in_session tessctl --stdin face enroll
+check "face is set up, in color too" status_has '"face_in_color": true'
+in_session gnome-extensions enable "$EXT"
+
+say "signing in after a restart needs the PIN"
+sudo loginctl terminate-user "$U"; sleep 3; sudo systemctl restart tessd; wait_face
+cam me_still; T=$(date +%s)
+must greet "$PIN"
+ok "PIN signs in at the greeter"
+check "the login keyring is unlocked" keyring_unlocked
+check "face was not tried at the greeter" bash -c "! sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face '"
+
+say "face at the lock screen"
+lock; desk key space; sleep 0.4; shot looking
+check "looking at the camera unlocks, with nothing typed" unlocks_within 8
+cam other; lock; T=$(date +%s); desk key space
+check "someone else stays locked out" stays_locked 4
+shot someone-else
+desk type "$PIN"$'\n'
+check "typing the PIN works while face keeps trying" unlocks_within 4
+
+cam me_dark_still; lock; T=$(date +%s); desk key space; sleep 4; desk key 4; sleep 1
+check "the first digit stops the camera" bash -c "sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face_cancel -> ok' && sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face -> denied'"
+cam me_still
+check "and face does not unlock behind a half typed PIN" stays_locked 6
+desk type "829"$'\n'
+check "finishing the PIN does" unlocks_within 4
+
+say "pictures"
+sleep 20 # tess remembers for a while that it was dark
+cam gray_print_still; lock; desk key space
+check "a perfect infrared print that is gray in color stays locked" stays_locked 9
+shot print
+pin_unlock
+
+say "always ask for a head turn"
+check "switched on" in_session tessctl face always-turn true
+cam me_still; lock; desk key space; sleep 5; shot turn
+check "looking alone is no longer enough" stays_locked 4
+pin_unlock
+cam me; lock; desk key space
+check "turning the head unlocks" unlocks_within 12
+check "switching it off with a wrong PIN is refused" not bash -c "echo 5555 | sudo -u $U tessctl --stdin face always-turn false >/dev/null 2>&1"
+check "and works with the right one" bash -c "echo $PIN | sudo -u $U tessctl --stdin face always-turn false >/dev/null"
+
+say "waking the screen is enough"
+cam me_still
+in_session gsettings set org.gnome.desktop.screensaver lock-delay 0
+in_session gsettings set org.gnome.desktop.session idle-delay 5
+sleep 20
+check "the idle session locked itself" locked
+in_session gsettings set org.gnome.desktop.session idle-delay 60 # or it blanks again while face is looking
+desk key shift
+check "one key press that opens no prompt by itself lets face unlock" unlocks_within 10
+in_session gsettings set org.gnome.desktop.session idle-delay 0
+
+say "limits"
+cam other; lock
+for _ in 1 2 3; do desk key esc; sleep 1; desk key space; sleep 8; done
+shot too-many
+cam me_still; desk key esc; sleep 1; desk key space
+check "after five failures face stays off, even for the right person" stays_locked 7
+check "the PIN still works" pin_unlock
+lock; desk key space
+check "and turns face back on" unlocks_within 8
+sudo systemctl stop tessd; lock; desk key space; sleep 1.5; desk type "$PW"$'\n'
+check "without tessd the password unlocks" unlocks_within 10
+sudo systemctl start tessd
+
+ERRORS="$(sudo journalctl -b _UID="$(id -u "$U")" --no-pager | grep -A3 "JS ERROR" | grep "$EXT")"
+echo "$ERRORS" | head
+check "no errors from the extension" test -z "$ERRORS"
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[[ "$FAIL" -eq 0 ]]

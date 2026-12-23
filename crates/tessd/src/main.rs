@@ -8,18 +8,23 @@ mod face;
 mod harden;
 mod keyring;
 mod recovery;
+mod seat;
 mod shadow;
 mod store;
 
 use std::fs;
+use std::io::Write as _;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+use nix::sys::socket::{MsgFlags, getsockopt, recv, sockopt::PeerCredentials};
+use tess_face::Halt;
 use tess_proto::{Request, Response, read_message, write_message};
 
 use crate::engine::{Engine, Step};
@@ -114,12 +119,31 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
     let response = match step {
         Step::Done(r) => r,
         Step::Face(job) => {
-            let uid = job.uid;
-            let result = job.run();
+            let (uid, started, cancelled) = (job.uid, job.started, Arc::clone(&job.cancelled));
+            let enrolling = peer.uid() != 0;
+            let mut out = stream.try_clone()?;
+            let gone = std::cell::Cell::new(false);
+            let result = job.run(face::Client {
+                halt: &|| {
+                    if gone.get()
+                        || cancelled.load(Ordering::Relaxed)
+                        || (enrolling && !seat::is_active(uid))
+                    {
+                        Halt::Stop
+                    } else {
+                        wishes(&stream)
+                    }
+                },
+                report: &mut |progress, bytes| {
+                    let sent = write_message(&mut out, &Response::Progress(progress))
+                        .and_then(|()| Ok(out.write_all(bytes)?));
+                    gone.set(gone.get() || sent.is_err());
+                },
+            });
             engine
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .finish_face(uid, result)
+                .finish_face(uid, started, &cancelled, result)
         }
     };
     eprintln!(
@@ -130,6 +154,21 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
     );
     write_message(&mut stream, &response)?;
     Ok(())
+}
+
+/// Whether the client of a face request still wants it. Closing the connection, as happens when the
+/// user signs in with the PIN meanwhile, switches the camera off.
+fn wishes(stream: &UnixStream) -> Halt {
+    let mut word = [0u8; 6];
+    match recv(
+        stream.as_raw_fd(),
+        &mut word,
+        MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT,
+    ) {
+        Err(nix::errno::Errno::EAGAIN) => Halt::Continue,
+        Ok(n) if n > 0 && b"finish".starts_with(&word[..n]) => Halt::Finish,
+        _ => Halt::Stop,
+    }
 }
 
 fn op_name(r: &Request) -> &'static str {
@@ -144,6 +183,8 @@ fn op_name(r: &Request) -> &'static str {
         Request::Unenroll { .. } => "unenroll",
         Request::FaceEnroll { .. } => "face_enroll",
         Request::FaceRemove { .. } => "face_remove",
+        Request::FaceSettings { .. } => "face_settings",
+        Request::FaceCancel { .. } => "face_cancel",
     }
 }
 
@@ -151,6 +192,7 @@ fn op_name(r: &Request) -> &'static str {
 fn outcome(r: &Response) -> String {
     match r {
         Response::Status(_) => "status".into(),
+        Response::Progress(_) => "progress".into(),
         Response::Authenticated { method, .. } => format!("authenticated via {method:?}"),
         Response::Enrolled { .. } => "enrolled".into(),
         Response::Ok => "ok".into(),

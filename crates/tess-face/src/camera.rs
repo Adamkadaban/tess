@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::camera_id::CameraId;
-use crate::image::Gray;
+use crate::image::{Gray, Rgb};
 use crate::{Error, Result};
 
 pub trait FrameStream {
@@ -19,11 +19,21 @@ pub trait FrameStream {
     fn next_frame(&mut self, deadline: Instant) -> Result<Option<Gray>>;
 }
 
-pub trait Camera: Send {
-    fn stream(&mut self) -> Result<Box<dyn FrameStream>>;
+/// Pictures from the camera's ordinary color sensor.
+pub trait ColorStream {
+    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Rgb>>;
 }
 
-/// Replays a recorded or synthesized session: a directory of `NNNN.pgm` frames. If `path` is a
+pub trait Camera: Send {
+    fn stream(&mut self) -> Result<Box<dyn FrameStream>>;
+
+    /// The color sensor of the very camera `like`, or `None` if it has none. Cameras such as the
+    /// Logitech Brio cannot deliver infrared and color at once, so drop one stream before the other.
+    fn color(&mut self, like: &CameraId) -> Result<Option<Box<dyn ColorStream>>>;
+}
+
+/// Replays a recorded or synthesized session: a directory of `NNNN.pgm` frames, and `color/NNNN.ppm`
+/// if the camera is to have a color sensor. If `path` is a
 /// symlink it is resolved at the start of every stream, so tests can switch what the "camera sees".
 pub struct MockCamera {
     path: PathBuf,
@@ -42,10 +52,14 @@ impl MockCamera {
 }
 
 pub fn session_frames(dir: &Path) -> Result<Vec<PathBuf>> {
+    files(dir, "pgm")
+}
+
+fn files(dir: &Path, kind: &str) -> Result<Vec<PathBuf>> {
     let mut frames: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| Error::Camera(format!("{}: {e}", dir.display())))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "pgm"))
+        .filter(|p| p.extension().is_some_and(|x| x == kind))
         .collect();
     frames.sort();
     Ok(frames)
@@ -61,6 +75,34 @@ impl Camera for MockCamera {
             next_due: Instant::now(),
             played: 0,
         }))
+    }
+
+    fn color(&mut self, _like: &CameraId) -> Result<Option<Box<dyn ColorStream>>> {
+        let dir = self.path.join("color");
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(MockColor {
+            frames: files(&dir, "ppm")?.into_iter(),
+            interval: self.frame_interval,
+        })))
+    }
+}
+
+struct MockColor {
+    frames: std::vec::IntoIter<PathBuf>,
+    interval: Option<Duration>,
+}
+
+impl ColorStream for MockColor {
+    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Rgb>> {
+        if let Some(wait) = self.interval {
+            if Instant::now() + wait > deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(wait);
+        }
+        self.frames.next().map(|p| Rgb::read_ppm(&p)).transpose()
     }
 }
 

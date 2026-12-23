@@ -33,6 +33,11 @@ pub struct UserState {
     /// password sign-in.
     #[serde(default)]
     pub face: Option<SealedTemplate>,
+    /// The face can also be checked in color.
+    #[serde(default)]
+    pub face_in_color: bool,
+    #[serde(default)]
+    pub face_always_turn: bool,
 }
 
 pub struct Store {

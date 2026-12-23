@@ -4,13 +4,15 @@
 # only the camera you enrolled with is accepted afterwards.
 camera = "v4l2:auto"
 
-# "turn" asks for a slight head turn after recognizing you, which a printed photo cannot imitate.
-# "passive" skips it: faster, but a good infrared print of you can pass.
-liveness = "turn"
+# How to tell you from a picture of you. "color" also looks at your face through the camera's color
+# sensor, and asks for a slight head turn if it is too dark for that or the colors look wrong. "turn"
+# always asks for the head turn as well; people can choose that for themselves in the settings.
+# "passive" does neither: a good infrared print of you can pass.
+liveness = "color"
 
 # PAM services that may use face. Think before adding sudo or polkit-1: any program running as you
 # can trigger them, and your face would approve it while you just sit there.
-services = ["gdm-password"]
+services = ["gdm-tess-face"]
 
 # Ask for the PIN or password again after this long, even without a restart.
 reauth_after_secs = 259200
@@ -25,6 +27,8 @@ pad_threshold = 0.5
 # docs/face-evaluation.md before lowering either.
 threshold = 3.6
 part_threshold = 1.5
+# How much you must look like yourself in color to skip the head turn.
+color_threshold = 3.5
 
 # The cosine similarity between different people: whole face, then with the forehead, eyes, and mouth
 # hidden.
@@ -34,6 +38,7 @@ norm = "symmetric"
 model_id = "edgeface_s_gamma_05"
 stranger_mean = [0.2427, 0.2703, 0.3044, 0.3618]
 stranger_spread = [0.1170, 0.1244, 0.1248, 0.1379]
+stranger_color = [0.0131, 0.1055]
 
 [[recognizer]]
 path = "/usr/share/tess/models/sface.onnx"
@@ -41,6 +46,7 @@ norm = "raw"
 model_id = "sface_2021dec"
 stranger_mean = [0.2724, 0.3530, 0.4054, 0.3335]
 stranger_spread = [0.1108, 0.1171, 0.1209, 0.1188]
+stranger_color = [0.0890, 0.0890]
 
 [[recognizer]]
 path = "/usr/share/tess/models/frir.onnx"

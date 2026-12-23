@@ -121,3 +121,18 @@ The simulated camera stayed lit; `tools/mockir/flash.py` makes sessions flash.
 arrived within seconds. Enrolling now wants one view per direction, measured from the first straight
 one (`Enrollment` in `pipeline.rs`). Nodding shifts the nose far less than turning, so it has its own
 limit. Someone who cannot move that way still gets enrolled when the time is up.
+
+## 2026-12-23: tess could not talk to the keyring in a real GNOME session
+**Resolution:** systemd listens on the control socket and hands it to gnome-keyring-daemon, so
+`SO_PEERCRED` named systemd and tess refused. The kernel's socket diagnostics tell who accepted a
+connection (`peer_inode` in `keyring.rs`); the inode is 0 until someone has. The artificial test session
+had started the daemon by hand. Only a real desktop shows such things: `tests/lockscreen.sh`.
+
+## 2026-12-23: a second PAM service next to the PIN field
+**Resolution:** GDM runs any service name a client asks for, in parallel, as GNOME does for fingerprints.
+A background service that fails is restarted forever unless it returns `PAM_AUTHINFO_UNAVAIL`, or the
+extension handles `_onConversationStopped` itself.
+
+## 2026-12-23: the Logitech Brio delivers infrared or color, never both
+**Resolution:** with both streams open, only infrared arrives. tess closes one before opening the other;
+the first color picture comes 0.2 to 1 second later, and is dark or bright until the exposure settles.

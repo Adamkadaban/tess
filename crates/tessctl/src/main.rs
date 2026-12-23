@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
-use tess_proto::{Request, Response, Secret};
+use tess_proto::{Progress, Request, Response, Secret};
 use zeroize::Zeroizing;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -67,6 +67,11 @@ enum FaceCmd {
         samples: u32,
     },
     Remove,
+    /// Always ask for a head turn: slower, and harder to fool with a picture of you.
+    AlwaysTurn {
+        #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+        on: bool,
+    },
 }
 
 struct Input {
@@ -98,8 +103,11 @@ impl Input {
 }
 
 fn call(req: &Request, timeout: Duration) -> anyhow::Result<Response> {
-    let resp = tess_proto::call(req, timeout).context("cannot reach tessd (is it running?)")?;
-    match resp {
+    accepted(tess_proto::call(req, timeout).context("cannot reach tessd (is it running?)")?)
+}
+
+fn accepted(answer: Response) -> anyhow::Result<Response> {
+    match answer {
         Response::Denied { message, reason } => bail!("{message} ({reason:?})"),
         Response::Error { message } => bail!("tessd error: {message}"),
         other => Ok(other),
@@ -185,8 +193,16 @@ fn main() -> anyhow::Result<()> {
                 user,
                 token,
                 samples,
+                pictures: false,
             };
-            expect_ok(call(&request, FACE_TIMEOUT)?)?;
+            let answer =
+                tess_proto::call_with(tess_proto::SOCKET_PATH, &request, FACE_TIMEOUT, &mut |p| {
+                    if let Progress::Kept { pose } = p {
+                        println!("  got: {pose}");
+                    }
+                })
+                .context("cannot reach tessd (is it running?)")?;
+            expect_ok(accepted(answer)?)?;
             println!(
                 "Face enrolled for this camera. It unlocks the lock screen after a PIN or password \
                  sign-in."
@@ -198,6 +214,30 @@ fn main() -> anyhow::Result<()> {
         } => {
             expect_ok(call(&Request::FaceRemove { user }, TIMEOUT)?)?;
             println!("Face removed.");
+            Ok(())
+        }
+        Cmd::Face {
+            cmd: FaceCmd::AlwaysTurn { on },
+        } => {
+            let token = if on {
+                None
+            } else {
+                Some(input.secret("PIN or login password: ")?)
+            };
+            let request = Request::FaceSettings {
+                user,
+                always_turn: on,
+                token,
+            };
+            expect_ok(call(&request, TIMEOUT)?)?;
+            println!(
+                "Face {}.",
+                if on {
+                    "now always asks for a head turn"
+                } else {
+                    "asks for a head turn only when it is too dark to check you in color"
+                }
+            );
             Ok(())
         }
     }

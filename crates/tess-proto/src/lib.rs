@@ -1,5 +1,6 @@
 //! Wire protocol for `/run/tess/tessd.sock`: one newline-terminated JSON request per connection,
-//! one newline-terminated JSON response. Secret-bearing fields are `Zeroizing<String>` so they are
+//! one newline-terminated JSON response. Face requests may send any number of [`Response::Progress`]
+//! messages first; closing the connection stops them and switches the camera off. Secret-bearing fields are `Zeroizing<String>` so they are
 //! wiped when dropped. The daemon authorizes every request by the peer's kernel-reported
 //! credentials (`SO_PEERCRED`), never by anything inside the message.
 
@@ -7,7 +8,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -77,8 +78,24 @@ pub enum Request {
         user: String,
         token: Secret,
         samples: u32,
+        /// Also send what the camera sees, for a window that guides the user. A line `finish` from the
+        /// client ends the enrollment with the views it has.
+        #[serde(default)]
+        pictures: bool,
+    },
+    /// Whether face always asks for a head turn. Switching that off needs the PIN or password.
+    FaceSettings {
+        user: String,
+        always_turn: bool,
+        #[serde(default)]
+        token: Option<Secret>,
     },
     FaceRemove {
+        user: String,
+    },
+    /// Stop looking for this user's face, because they started typing: the rest of a PIN must not end
+    /// up in whatever window is behind the lock screen.
+    FaceCancel {
         user: String,
     },
 }
@@ -95,6 +112,8 @@ pub enum Method {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
     Status(Status),
+    /// Not the answer yet.
+    Progress(Progress),
     /// The keyring secret never travels over this socket: tessd hands it to the user's
     /// gnome-keyring-daemon directly.
     Authenticated {
@@ -113,6 +132,35 @@ pub enum Response {
     },
 }
 
+/// How a face request is getting on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum Progress {
+    Looking,
+    LookingInColor,
+    /// The person was recognized and must turn their head a little.
+    TurnHead,
+    /// Enrolling: how far the head points to its owner's left and down (1 is far enough).
+    Facing {
+        left: f32,
+        down: f32,
+    },
+    /// Enrolling: a view in this pose was kept.
+    Kept {
+        pose: String,
+    },
+    /// Followed by `width * height * channels` bytes.
+    Picture {
+        width: usize,
+        height: usize,
+        channels: usize,
+        /// Why this picture was not usable.
+        problem: Option<String>,
+        /// Eyes, nose and mouth corners.
+        points: Option<[(f32, f32); 5]>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DenyReason {
@@ -126,6 +174,12 @@ pub enum DenyReason {
     NotPermitted,
     FaceNotEstablished,
     FaceNoMatch,
+    /// Recognized, but the head turn was missing or too small.
+    FaceNotTurned,
+    /// Nobody was in view.
+    FaceNotSeen,
+    /// The stored face cannot be used any more, for example with another camera.
+    FaceOutdated,
     FaceUnavailable,
     BadRequest,
 }
@@ -143,6 +197,17 @@ pub struct Status {
     /// Face can be used now by the asking service: enrolled, and the user signed in with PIN or
     /// password recently enough this boot.
     pub face_ready: bool,
+    /// Why not, in words for the user.
+    #[serde(default)]
+    pub face_note: Option<String>,
+    /// This computer is set up for face at all.
+    #[serde(default)]
+    pub face_available: bool,
+    #[serde(default)]
+    pub face_always_turn: bool,
+    /// The enrolled face can be checked in color, so that the head turn can often be skipped.
+    #[serde(default)]
+    pub face_in_color: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -155,9 +220,16 @@ pub enum Error {
 
 /// Read one bounded, newline-terminated JSON message into a zeroizing buffer.
 pub fn read_message<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -> Result<T, Error> {
+    next_message(&mut BufReader::new(stream))
+}
+
+/// The same for several messages in a row.
+pub fn next_message<T: for<'de> Deserialize<'de>>(reader: &mut impl BufRead) -> Result<T, Error> {
     let mut buf = Zeroizing::new(Vec::with_capacity(1024));
-    let mut reader = BufReader::new(stream.take(MAX_MESSAGE as u64 + 1));
-    reader.read_until(b'\n', &mut buf)?;
+    reader
+        .by_ref()
+        .take(MAX_MESSAGE as u64 + 1)
+        .read_until(b'\n', &mut buf)?;
     if buf.len() > MAX_MESSAGE {
         return Err(Error::Protocol("message too large".into()));
     }
@@ -182,11 +254,32 @@ pub fn call(request: &Request, timeout: Duration) -> Result<Response, Error> {
 }
 
 pub fn call_at(path: &str, request: &Request, timeout: Duration) -> Result<Response, Error> {
+    call_with(path, request, timeout, &mut |_| {})
+}
+
+/// The same, reporting progress on the way. The timeout is for all of it.
+pub fn call_with(
+    path: &str,
+    request: &Request,
+    timeout: Duration,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Response, Error> {
+    let deadline = Instant::now() + timeout;
     let mut stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write_message(&mut stream, request)?;
-    read_message(&mut stream)
+    let mut reader = BufReader::new(stream);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        }
+        reader.get_ref().set_read_timeout(Some(left))?;
+        match next_message(&mut reader)? {
+            Response::Progress(p) => on_progress(&p),
+            answer => return Ok(answer),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -205,6 +298,17 @@ mod tests {
         assert!(
             matches!(back, Request::Authenticate { user, token } if user == "alice" && *token == "1234")
         );
+    }
+
+    #[test]
+    fn progress_messages_come_before_the_answer() {
+        let mut buf = Vec::new();
+        write_message(&mut buf, &Response::Progress(Progress::TurnHead)).unwrap();
+        write_message(&mut buf, &Response::Ok).unwrap();
+        let mut reader = buf.as_slice();
+        let first: Response = next_message(&mut reader).unwrap();
+        assert!(matches!(first, Response::Progress(Progress::TurnHead)));
+        assert!(matches!(next_message(&mut reader).unwrap(), Response::Ok));
     }
 
     #[test]

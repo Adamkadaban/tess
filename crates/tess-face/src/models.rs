@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tract_onnx::prelude::*;
 
 use crate::align::{ALIGNED, align};
-use crate::image::Gray;
+use crate::image::{Gray, Rgb};
 use crate::{Error, Result};
 
 type Plan = Arc<TypedRunnableModel>;
@@ -202,13 +202,25 @@ impl Recognizer {
     }
 
     pub fn embed_aligned(&self, crop: &Gray) -> Result<Vec<f32>> {
-        let n = ALIGNED * ALIGNED;
-        let norm = self.norm;
-        let vals = crop.data.iter().map(move |&p| match norm {
+        let vals = crop.data.iter().map(|&p| self.scale(p));
+        self.embed_planes(planes3(vals, ALIGNED * ALIGNED))
+    }
+
+    /// The same for a color picture, for recognizers that were trained on those.
+    pub fn embed_rgb(&self, crop: &Rgb) -> Result<Vec<f32>> {
+        let plane = |c: usize| crop.data[c..].iter().step_by(3).map(|&p| self.scale(p));
+        self.embed_planes((0..3).flat_map(plane).collect())
+    }
+
+    fn scale(&self, p: u8) -> f32 {
+        match self.norm {
             PixelNorm::Raw => f32::from(p),
             PixelNorm::Symmetric => (f32::from(p) - 127.5) / 127.5,
-        });
-        let out = run(&self.plan, [1, 3, ALIGNED, ALIGNED], planes3(vals, n))?;
+        }
+    }
+
+    fn embed_planes(&self, planes: Vec<f32>) -> Result<Vec<f32>> {
+        let out = run(&self.plan, [1, 3, ALIGNED, ALIGNED], planes)?;
         let mut v = out
             .into_iter()
             .next()

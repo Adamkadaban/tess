@@ -15,7 +15,9 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 pub use tess_face::Template as FaceTemplate;
-use tess_face::{Camera, Pipeline, Verdict};
+use tess_face::pipeline::{Event, Trace};
+use tess_face::{Ask, Camera, Halt, Pipeline, Verdict};
+use tess_proto::Progress;
 
 pub const CONFIG_PATH: &str = "/etc/tess/face.toml";
 
@@ -26,9 +28,22 @@ pub enum FaceError {
     /// A failed attempt: someone else, or something that looked like a picture.
     #[error("not recognized: {0}")]
     NoMatch(String),
+    /// Recognized, but without the head turn that was asked for. Also a failed attempt.
+    #[error("{0}")]
+    NotTurned(String),
+    /// Enrolled with another camera or other models.
+    #[error("{0}")]
+    Outdated(String),
     /// Nobody could be compared, for example an empty chair. Not an attempt.
     #[error("{0}")]
     NotSeen(String),
+}
+
+/// How a running face request talks to whoever asked for it.
+pub struct Client<'a> {
+    pub halt: &'a dyn Fn() -> Halt,
+    /// The bytes belong to a [`Progress::Picture`].
+    pub report: &'a mut dyn FnMut(Progress, &[u8]),
 }
 
 /// When face may be used, from the configuration file.
@@ -40,8 +55,55 @@ pub struct FacePolicy {
 
 pub trait FaceEngine: Send {
     fn policy(&self) -> FacePolicy;
-    fn enroll(&mut self, samples: u32) -> Result<FaceTemplate, FaceError>;
-    fn verify(&mut self, template: &FaceTemplate) -> Result<(), FaceError>;
+    fn enroll(
+        &mut self,
+        samples: u32,
+        pictures: bool,
+        client: Client,
+    ) -> Result<FaceTemplate, FaceError>;
+    fn verify(
+        &mut self,
+        template: &FaceTemplate,
+        always_turn: bool,
+        client: Client,
+    ) -> Result<(), FaceError>;
+}
+
+/// Pass on what an outside program may know. Pictures only while enrolling, which needed the PIN.
+fn report(event: Event, pictures: bool, send: &mut dyn FnMut(Progress, &[u8])) {
+    match event {
+        Event::Frame { image, note } if pictures => send(
+            Progress::Picture {
+                width: image.width,
+                height: image.height,
+                channels: 1,
+                problem: note.skipped.clone(),
+                points: note.face.as_ref().map(|f| f.landmarks),
+            },
+            &image.data,
+        ),
+        Event::Color { image, face } if pictures => send(
+            Progress::Picture {
+                width: image.width,
+                height: image.height,
+                channels: 3,
+                problem: None,
+                points: face.map(|f| f.landmarks),
+            },
+            &image.data,
+        ),
+        Event::Frame { .. } | Event::Color { .. } => {}
+        Event::Facing(left, down) if pictures => send(Progress::Facing { left, down }, &[]),
+        Event::Facing(..) => {}
+        Event::Kept(pose) => send(
+            Progress::Kept {
+                pose: format!("{pose:?}").to_lowercase(),
+            },
+            &[],
+        ),
+        Event::TurnHead => send(Progress::TurnHead, &[]),
+        Event::LookingInColor => send(Progress::LookingInColor, &[]),
+    }
 }
 
 pub struct TessFace {
@@ -72,18 +134,49 @@ impl FaceEngine for TessFace {
         }
     }
 
-    fn enroll(&mut self, samples: u32) -> Result<FaceTemplate, FaceError> {
+    fn enroll(
+        &mut self,
+        samples: u32,
+        pictures: bool,
+        client: Client,
+    ) -> Result<FaceTemplate, FaceError> {
         self.pipeline
-            .enroll(self.camera.as_mut(), samples as usize)
+            .enroll(
+                self.camera.as_mut(),
+                samples as usize,
+                client.halt,
+                &mut |e| report(e, pictures, client.report),
+            )
             .map_err(|e| FaceError::NotSeen(e.to_string()))
     }
 
-    fn verify(&mut self, template: &FaceTemplate) -> Result<(), FaceError> {
-        match self.pipeline.verify(self.camera.as_mut(), template) {
+    fn verify(
+        &mut self,
+        template: &FaceTemplate,
+        always_turn: bool,
+        client: Client,
+    ) -> Result<(), FaceError> {
+        let ask = Ask {
+            always_turn,
+            halt: client.halt,
+        };
+        (client.report)(Progress::Looking, &[]);
+        match self.pipeline.check(
+            self.camera.as_mut(),
+            template,
+            &ask,
+            &mut Trace::default(),
+            &mut |e| report(e, false, client.report),
+        ) {
             Ok(Verdict::Match) => Ok(()),
             Ok(Verdict::NoMatch) => Err(FaceError::NoMatch("face did not match".into())),
+            Ok(Verdict::Suspicious { reason }) if reason == tess_face::pipeline::NOT_TURNED => {
+                Err(FaceError::NotTurned(reason))
+            }
             Ok(Verdict::Suspicious { reason }) => Err(FaceError::NoMatch(reason)),
             Ok(Verdict::Inconclusive { reason }) => Err(FaceError::NotSeen(reason)),
+            Err(tess_face::Error::Stopped) => Err(FaceError::NotSeen("stopped".into())),
+            Err(tess_face::Error::Template(m)) => Err(FaceError::Outdated(m)),
             Err(e) => Err(FaceError::Unavailable(e.to_string())),
         }
     }
@@ -152,6 +245,7 @@ mod tests {
                 model_id: "m".into(),
                 embeddings: vec![vec![0.5, -0.5]],
             }],
+            color: None,
         };
         let k = template_key(b"secret", 1000);
         let sealed = seal_template(&k, 1000, &t).unwrap();

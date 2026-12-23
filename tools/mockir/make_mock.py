@@ -126,9 +126,9 @@ def with_room(scene, room, face_level):
     return scene + room * dark
 
 
-def head_view(img, eyes, yaw):
-    """The photographed head turned by yaw degrees, by moving each pixel according to a rough face
-    relief: an ellipsoid plus a nose. Good enough to exercise the turn check, not to measure it."""
+def head_view(img, eyes, yaw, down=0.0):
+    """The photographed head turned by yaw and tilted down, in degrees, by moving each pixel according
+    to a rough face relief: an ellipsoid plus a nose. Good enough to exercise the turn check, not to measure it."""
     iod, cx, cy = face_box(eyes)
     h, w = img.shape
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -136,12 +136,14 @@ def head_view(img, eyes, yaw):
     head = 1.35 * np.sqrt(np.clip(1 - (x / 1.25) ** 2 - ((y - 0.45) / 1.75) ** 2, 0, None))
     nose = 0.42 * np.exp(-((x / 0.17) ** 2) - ((y - 0.55) / 0.26) ** 2)
     depth = head - float(1.35 * np.sqrt(1 - (0.5 / 1.25) ** 2 - (0.45 / 1.75) ** 2)) + nose
-    t = np.radians(yaw)
-    src = x.copy()
+    t, p = np.radians(yaw), np.radians(down)
+    sx, sy = x.copy(), y.copy()
     for _ in range(12):  # invert x -> x cos + depth sin, which has no closed form
-        d = cv2.remap(depth, (cx + src * iod).astype(np.float32), ys, cv2.INTER_LINEAR, borderValue=0)
-        src = 0.5 * src + 0.5 * (x - d * np.sin(t)) / np.cos(t)
-    return cv2.remap(img, (cx + src * iod).astype(np.float32), ys, cv2.INTER_LINEAR,
+        d = cv2.remap(depth, (cx + sx * iod).astype(np.float32), (cy + sy * iod).astype(np.float32), cv2.INTER_LINEAR,
+                      borderValue=0)
+        sx = 0.5 * sx + 0.5 * (x - d * np.sin(t)) / np.cos(t)
+        sy = 0.5 * sy + 0.5 * ((y - 0.45 - d * np.sin(p)) / np.cos(p) + 0.45)
+    return cv2.remap(img, (cx + sx * iod).astype(np.float32), (cy + sy * iod).astype(np.float32), cv2.INTER_LINEAR,
                      borderValue=float(np.percentile(img, 5)))
 
 
@@ -175,6 +177,16 @@ def render_motion(out, look, rng, view, gain, meta, still=20, moving=60):
     render_session(out, look, rng, base, gain, meta)
 
 
+def render_poses(out, look, rng, img, eyes, gain, meta):
+    """Someone setting up their face: straight ahead, then left, right, up and down, and back each time."""
+    ease = np.concatenate([np.linspace(0, 1, 10), np.ones(16), np.linspace(1, 0, 10)])
+    turns = [(22, 0), (-22, 0), (0, -22), (0, 22)]
+    plan = [(0, 0)] * 24 + [(yaw * t, down * t) for yaw, down in turns for t in ease] + [(0, 0)] * 24
+    look.frames = look.warm_frame + len(plan)
+    k = iter([(0, 0)] * look.warm_frame + plan)
+    render_session(out, look, rng, lambda m: warp(head_view(img, eyes, *next(k)), m, 4.0), gain, meta)
+
+
 def render_session(out, look, rng, base, gain, meta):
     os.makedirs(out, exist_ok=True)
     room = room_field(rng, look.room_level)
@@ -204,7 +216,8 @@ def render_enroll(out, segments, rng, meta):
     for j, (look, img) in enumerate(looks):
         look.face_level, look.ambient, look.blur = first.face_level, first.ambient, first.blur
         gain = face_gain(look, img)
-        n = first.warm_frame + 6 if j == 0 else 6
+        # Long enough for tess to notice where the head points and to average a few frames.
+        n = first.warm_frame + 14 if j == 0 else 14
         for i in range(n):
             scene = with_room(face_base(img)(look.matrix(rng)) * gain, room, first.face_level)
             if j == 0 and i < first.warm_frame:
@@ -278,7 +291,7 @@ def main():
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--max-pid", type=int, default=10**6)
     ap.add_argument("--motion", type=int, nargs="*", default=[150, 151],
-                    help="people to also render turning their head, and as a tilted print")
+                    help="people to also render setting up their face, turning their head, and as a tilted print")
     ap.add_argument("--motion-only", action="store_true", help="render nothing else")
     args = ap.parse_args()
     rng = np.random.default_rng(args.seed)
@@ -321,6 +334,10 @@ def main():
     for pid in args.motion:
         fn = sorted(by_pid[pid]["probe"])[0]
         img, eyes = read_img(args.cbsr, fn), truth[fn]["eyes"]
+        look = Look(rng, eyes)
+        look.roll, look.blur = 0.0, min(look.blur, 0.6)
+        render_poses(os.path.join(sess, "poses", f"{pid:04d}"), look, rng, img, eyes, face_gain(look, img),
+                     dict(kind="poses", pid=pid, source=fn))
         side = rng.choice([-1, 1])
         for kind in ("turn", "print_tilt"):
             look = Look(rng, eyes)

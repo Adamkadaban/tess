@@ -60,20 +60,28 @@ chain does not change PCR 7; it can talk to the TPM but still faces the PIN and 
 
 **A passive or active TPM bus attacker.** Parameter encryption and primary Name pinning, above.
 
-**A local unprivileged user or malware running as the user.** Cannot obtain `K` from `tessd`: only
-root peers (PAM running inside gdm, sudo, polkit, su) receive it, decided by `SO_PEERCRED`, not by
-anything in the message. Cannot drive the TPM directly: `/dev/tpmrm0` is not granted to users.
+**Another local user.** Cannot obtain `K` from `tessd`, which hands it only to the keyring daemon of the
+user who signed in, and decides who is asking by `SO_PEERCRED`, not by anything in the message. Cannot
+use `tessd` to look through the camera either: setting up a face needs the session in front of the
+screen, as logind also demands for the camera itself. Cannot drive the TPM directly: `/dev/tpmrm0` is not granted to users.
 Can burn PIN attempts only by going through PAM, which is rate-limited by the TPM.
 
 **A root process on a running machine, with the hardened profile.** See the next section.
+
+**Malware that already runs as the user** is not kept from `K`. It can read every saved password through
+the unlocked keyring anyway, and it can also wait for the next sign-in and pose as the keyring daemon,
+for example by starting the real one with a connection it shares. tess refuses the simple versions of
+this, but Linux has no way to rule it out for processes of the same user. What such malware cannot do is
+get past the PIN after a restart, or make `tessd` accept a weaker face setting or a new face.
 
 ## Where the keyring secret goes
 
 `K` leaves the TPM only into `tessd`, and leaves `tessd` only towards the user's genuine
 `gnome-keyring-daemon`. tessd re-executes itself as the user (the daemon only accepts its own uid),
-the helper makes itself non-dumpable, checks that the control socket is owned by the user and that
-the process on the other end is the installed `/usr/bin/gnome-keyring-daemon`, and only then sends
-the unlock or re-key command. PAM, `tessctl`, and the tessd socket never carry `K`, not even to
+the helper makes itself non-dumpable, checks that the control socket is owned by the user, asks the
+kernel which process accepted this very connection, and sends the unlock or re-key command only if that
+is the installed `/usr/bin/gnome-keyring-daemon` and no other process it can see holds the connection
+too. PAM, `tessctl`, and the tessd socket never carry `K`, not even to
 root: a sign-in answers only "authenticated", and after a PIN sign-in `pam_tess` clears the typed
 PIN from the PAM stack so it is not passed on as a password.
 
@@ -105,6 +113,8 @@ after to prove it cannot (`tests/guard.sh`, `tests/reboot.sh`).
 
 What root **can still do**:
 
+- Prepare before a sign-in: as the user, pose as the keyring daemon (see above) and receive `K` when the
+  user next signs in. The guard protects a `K` that is already in place, not the choice of who gets it.
 - Use the keyring as the user: impersonate them on D-Bus and ask `gnome-keyring-daemon` for
   stored items. Those items are not tess secrets, and `K` itself is never exposed by that API.
 - Capture the PIN as it is typed (keylogging input devices, or changing the PAM configuration in
@@ -131,8 +141,13 @@ Face is a **re-authentication convenience**, not a credential:
 - It never releases `K`. It can only answer "this is the enrolled person", after a PIN or password
   sign-in this boot and within the last 72 hours. After a reboot (or `tessd` restart) the
   first sign-in must be the PIN or password, because that is the moment `K` is needed.
-- After 5 consecutive face failures, face is disabled until the next PIN or password sign-in.
-- It is only offered at the lock screen. Any program running as the user can call `sudo` or trigger
+- After 5 consecutive face failures, face is disabled until the next PIN or password sign-in. Everything
+  after someone was compared counts, including attempts that are cancelled, and so do attempts that are
+  still running.
+- Typing at the lock screen stops face at the first character. Otherwise it could unlock halfway through
+  a PIN, and the rest would go to whatever window is behind the lock screen.
+- It is only offered at the lock screen, through its own PAM service, which GNOME runs next to the one
+  asking for the PIN. That service cannot open a session. Any program running as the user can call `sudo` or trigger
   polkit, and the user's face would approve that while they simply sit there. Windows asks for a
   click after recognizing you; a terminal has no equivalent a program could not fake.
 - Adding a face needs the PIN or password, so a moment at an unlocked session is not enough.
@@ -154,8 +169,13 @@ Face is a **re-authentication convenience**, not a credential:
   On Linux the camera frames and the matcher run in ordinary root userspace.
 - Presentation attacks: a phone screen, a visible-light photo print, and an empty scene were
   rejected in 100% of evaluated sessions. A near-infrared print passes the single-view checks about
-  1 time in 10; the head turn then rejects it unless it is held at a lucky angle or bent like a head.
-  There is no depth sensor, so a determined attacker with a good NIR print or a mask may succeed.
+  1 time in 10. It then has to look like the user in color too, where such prints are gray, or pass the
+  head turn, which it does only at a lucky angle or bent like a head. Someone who overprints one picture
+  for both infrared and color, or swaps two prints at the right moment, gets past the look in color.
+  "Always ask for a head turn" demands both. There is no depth sensor, so a determined attacker with a
+  good print or a mask may succeed.
+- Windows Hello has had the same gap: in 2017 an infrared print unlocked it (SYSS-2017-027), and since
+  April 2025 it requires the color camera to see a face as well.
   This is why face is limited to re-authentication after a knowledge-factor sign-in.
 
 ## Recovery and failure modes

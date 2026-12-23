@@ -11,7 +11,7 @@ P="${2:-0150}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 
 face_login() { sudo env XDG_RUNTIME_DIR="$RUN" timeout 30 pamtester "$SERVICE" "$U" authenticate </dev/null >/dev/null 2>&1; }
-face_enroll() { echo "$1" | sudo -u "$U" timeout 60 tessctl --stdin face enroll --samples 5; }
+face_enroll() { echo "$1" | sudo timeout 60 tessctl --stdin --user "$U" face enroll --samples 5; }
 log_has() { sudo journalctl -u tessd -n "$1" --no-pager | grep -q "$2"; }
 unplug() { sudo systemctl stop tess-usbcam 2>/dev/null; sleep 1; }
 plug() { # serial frames
@@ -35,7 +35,7 @@ setup
 wait_face
 t_enroll
 check "PIN sign-in" pam_login "$PIN"
-plug SERIAL-A "enroll/$P"
+plug SERIAL-A "poses/$P"
 grep -H . /sys/class/video4linux/video*/name
 check "enroll from the USB camera" face_enroll "$PIN"
 

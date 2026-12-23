@@ -12,6 +12,78 @@ pub struct Gray {
     pub data: Vec<u8>,
 }
 
+/// 8-bit color image, three bytes per pixel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rgb {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<u8>,
+}
+
+impl Rgb {
+    pub fn new(width: usize, height: usize, data: Vec<u8>) -> Result<Self> {
+        if width == 0 || height == 0 || data.len() != 3 * width * height {
+            return Err(Error::Frame(format!(
+                "bad color frame {width}x{height} with {} bytes",
+                data.len()
+            )));
+        }
+        Ok(Self {
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// From a webcam's YUYV: two pixels share one pair of color values. BT.601, limited range.
+    pub fn from_yuyv(width: usize, height: usize, yuyv: &[u8]) -> Result<Self> {
+        if width % 2 != 0 || yuyv.len() != 2 * width * height {
+            return Err(Error::Frame(format!(
+                "bad YUYV frame {width}x{height} with {} bytes",
+                yuyv.len()
+            )));
+        }
+        let mut data = Vec::with_capacity(3 * width * height);
+        for p in yuyv.chunks_exact(4) {
+            let (u, v) = (f32::from(p[1]) - 128.0, f32::from(p[3]) - 128.0);
+            for y in [p[0], p[2]] {
+                let y = 1.164 * (f32::from(y) - 16.0);
+                for c in [y + 1.596 * v, y - 0.392 * u - 0.813 * v, y + 2.017 * u] {
+                    data.push(c.round().clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+        Self::new(width, height, data)
+    }
+
+    #[inline]
+    pub fn at(&self, x: usize, y: usize) -> [u8; 3] {
+        let i = 3 * (y * self.width + x);
+        [self.data[i], self.data[i + 1], self.data[i + 2]]
+    }
+
+    pub fn gray(&self) -> Gray {
+        Gray {
+            width: self.width,
+            height: self.height,
+            data: self
+                .data
+                .chunks_exact(3)
+                .map(|p| {
+                    let [r, g, b] = [p[0], p[1], p[2]].map(f32::from);
+                    (0.299 * r + 0.587 * g + 0.114 * b).round() as u8
+                })
+                .collect(),
+        }
+    }
+
+    /// Binary PPM (P6), for recorded sessions.
+    pub fn read_ppm(path: &Path) -> Result<Self> {
+        let (w, h, data) = read_netpbm(path, "P6", 3)?;
+        Self::new(w, h, data)
+    }
+}
+
 impl Gray {
     pub fn new(width: usize, height: usize, data: Vec<u8>) -> Result<Self> {
         if width == 0 || height == 0 || data.len() != width * height {
@@ -118,38 +190,7 @@ impl Gray {
     }
 
     pub fn read_pgm(path: &Path) -> Result<Gray> {
-        let f = std::fs::File::open(path)
-            .map_err(|e| Error::Frame(format!("{}: {e}", path.display())))?;
-        let mut r = BufReader::new(f);
-        let mut header = Vec::new();
-        while header.len() < 4 {
-            let mut line = String::new();
-            if r.read_line(&mut line)
-                .map_err(|e| Error::Frame(e.to_string()))?
-                == 0
-            {
-                return Err(Error::Frame("truncated PGM header".into()));
-            }
-            let line = line.split('#').next().unwrap_or("");
-            header.extend(line.split_whitespace().map(str::to_string));
-        }
-        if header[0] != "P5" || header[3] != "255" {
-            return Err(Error::Frame(
-                "only 8-bit binary PGM (P5, maxval 255) is supported".into(),
-            ));
-        }
-        let w: usize = header[1]
-            .parse()
-            .map_err(|_| Error::Frame("bad PGM width".into()))?;
-        let h: usize = header[2]
-            .parse()
-            .map_err(|_| Error::Frame("bad PGM height".into()))?;
-        if w > 8192 || h > 8192 {
-            return Err(Error::Frame("PGM too large".into()));
-        }
-        let mut data = vec![0u8; w * h];
-        r.read_exact(&mut data)
-            .map_err(|e| Error::Frame(e.to_string()))?;
+        let (w, h, data) = read_netpbm(path, "P5", 1)?;
         Gray::new(w, h, data)
     }
 
@@ -158,6 +199,42 @@ impl Gray {
         out.extend_from_slice(&self.data);
         std::fs::write(path, out).map_err(|e| Error::Frame(e.to_string()))
     }
+}
+
+fn read_netpbm(path: &Path, kind: &str, channels: usize) -> Result<(usize, usize, Vec<u8>)> {
+    let f =
+        std::fs::File::open(path).map_err(|e| Error::Frame(format!("{}: {e}", path.display())))?;
+    let mut r = BufReader::new(f);
+    let mut header = Vec::new();
+    while header.len() < 4 {
+        let mut line = String::new();
+        if r.read_line(&mut line)
+            .map_err(|e| Error::Frame(e.to_string()))?
+            == 0
+        {
+            return Err(Error::Frame("truncated PGM header".into()));
+        }
+        let line = line.split('#').next().unwrap_or("");
+        header.extend(line.split_whitespace().map(str::to_string));
+    }
+    if header[0] != kind || header[3] != "255" {
+        return Err(Error::Frame(format!(
+            "only 8-bit binary {kind} files are supported"
+        )));
+    }
+    let w: usize = header[1]
+        .parse()
+        .map_err(|_| Error::Frame("bad PGM width".into()))?;
+    let h: usize = header[2]
+        .parse()
+        .map_err(|_| Error::Frame("bad PGM height".into()))?;
+    if w > 8192 || h > 8192 {
+        return Err(Error::Frame("picture too large".into()));
+    }
+    let mut data = vec![0u8; w * h * channels];
+    r.read_exact(&mut data)
+        .map_err(|e| Error::Frame(e.to_string()))?;
+    Ok((w, h, data))
 }
 
 #[cfg(test)]
@@ -171,6 +248,17 @@ mod tests {
         img.write_pgm(&p).unwrap();
         assert_eq!(Gray::read_pgm(&p).unwrap(), img);
         std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn yuyv_becomes_the_right_colors() {
+        // White, black, then two pixels of the BT.601 red.
+        let img = Rgb::from_yuyv(4, 1, &[235, 128, 16, 128, 81, 90, 81, 240]).unwrap();
+        assert_eq!(img.at(0, 0), [255, 255, 255]);
+        assert_eq!(img.at(1, 0), [0, 0, 0]);
+        let [r, g, b] = img.at(2, 0);
+        assert!(r > 250 && g < 5 && b < 5, "{r} {g} {b}");
+        assert!(Rgb::from_yuyv(4, 1, &[0; 7]).is_err());
     }
 
     #[test]

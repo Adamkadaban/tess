@@ -14,6 +14,8 @@ pub struct PamHandle {
 
 pub const PAM_SUCCESS: c_int = 0;
 pub const PAM_AUTH_ERR: c_int = 7;
+/// "Cannot decide right now": GNOME then leaves the service alone instead of retrying it.
+pub const PAM_AUTHINFO_UNAVAIL: c_int = 9;
 pub const PAM_IGNORE: c_int = 25;
 
 const PAM_SERVICE: c_int = 1;

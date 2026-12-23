@@ -137,6 +137,26 @@ What this does **not** settle:
 The FLIR anti-spoofing model stays enabled but scores synthetic prints and real faces alike, so
 nothing here shows that it helps.
 
+**Look in color** (the default, `liveness = "color"`). After recognizing you in infrared, tess switches
+to the color sensor for up to a second and a half and averages three pictures. To skip the head turn, the
+face must be where infrared saw it, look like you in color, and have the small color differences that
+skin, lips and eyes have. If anything is missing, the head turn is asked for instead, so a mistake here
+costs a second, not access.
+
+- *Color differences.* In small blocks of the face, tess measures how much the color varies beyond what
+  brightness and smooth room light explain. Limit: 2% of 8,993 real faces (FairFace validation set) fall
+  below it, between 1.1% and 2.8% in each of its seven groups, so skin tone hardly matters. Simulated
+  from the same photos: gray prints, also in warm or uneven light, and evenly tinted ones passed 0% of the
+  time; prints with a different tint for dark and bright parts 2.7%.
+- *Same person in color.* Two of the recognizers also know color. On LFW (13,233 photos, 5,749 people)
+  the limit accepts 1 in 9,500 strangers and 99.0% of photos of the same person taken years apart.
+- *What it does not stop.* Color toner is nearly invisible in infrared and black toner is not, so one
+  sheet can carry an infrared picture and a color picture of you at once. We have not tried it, but expect
+  it to pass. So may two prints swapped at the right moment. This check is about as strong as asking for a
+  color picture as well; the head turn is about depth.
+- No real print has been tested. The Logitech Brio cannot run both sensors at once; it takes 0.2 to 1
+  second to switch.
+
 ## The camera
 
 tess enrolls a camera together with the face and refuses any other, so a USB device that plays back
@@ -150,11 +170,12 @@ accepted. The Logitech Brio has a serial number.
 
 ## Before trusting it on real hardware
 
-No real camera has been used with this version. `tools/camera-test.sh` tries it with yours, without
-installing tess, and writes scores and timings to `camera-tests/`. After that: enroll with and without
-glasses, use it for several days, and try real infrared prints against it. Checking that the face
-also looks like skin to the ordinary color camera would catch grey infrared prints and is worth
-adding then; Microsoft added a color camera requirement for the same reason.
+One person has used it with a Logitech Brio, before the look in color existed: recognized in all 6 tries,
+scoring 4.5 to 6.9 against a limit of 3.6, and unlocked in all 4 with the head turn working, in 2.0 to
+4.6 seconds. The Brio lights only every other frame, which the simulated camera now does too; prints
+gain nothing from that (1 of 197 accepted, against 2 with a steady light). `tools/camera-test.sh` tries
+it with your camera, without installing tess. After that: enroll with and without
+glasses, use it for several days, and try real infrared prints, and overprinted ones, against it.
 
 ## Reproducing
 

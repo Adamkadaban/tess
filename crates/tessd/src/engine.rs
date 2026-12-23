@@ -2,6 +2,7 @@
 //! the kernel reported for the socket, never off message contents.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,8 @@ use tess_tpm::{Error as TpmError, Tpm};
 use zeroize::Zeroizing;
 
 use crate::face::{
-    FaceEngine, FaceError, FacePolicy, FaceTemplate, open_template, seal_template, template_key,
+    Client, FaceEngine, FaceError, FacePolicy, FaceTemplate, open_template, seal_template,
+    template_key,
 };
 use crate::keyring::{self, Outcome};
 use crate::store::{STATE_VERSION, Store, UserState};
@@ -55,13 +57,22 @@ pub type SharedFace = Arc<Mutex<Box<dyn FaceEngine>>>;
 /// password sign-in.
 pub struct FaceJob {
     pub face: SharedFace,
+    /// Set by [`Request::FaceCancel`].
+    pub cancelled: Arc<AtomicBool>,
     pub uid: u32,
+    pub started: Duration,
     pub kind: FaceJobKind,
 }
 
 pub enum FaceJobKind {
-    Verify(FaceTemplate),
-    Enroll(u32),
+    Verify {
+        template: FaceTemplate,
+        always_turn: bool,
+    },
+    Enroll {
+        samples: u32,
+        pictures: bool,
+    },
 }
 
 pub enum Step {
@@ -70,13 +81,31 @@ pub enum Step {
 }
 
 impl FaceJob {
-    pub fn run(self) -> Result<Option<FaceTemplate>, Response> {
-        let Ok(mut face) = self.face.try_lock() else {
-            return Err(deny(DenyReason::FaceUnavailable, "camera busy"));
+    pub fn run(self, client: Client) -> Result<Option<FaceTemplate>, Response> {
+        // An attempt that was just cancelled may need a moment to let go of the camera.
+        let give_up = Instant::now() + Duration::from_secs(2);
+        let mut face = loop {
+            match self.face.try_lock() {
+                Ok(face) => break face,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(_) if Instant::now() >= give_up => {
+                    return Err(deny(DenyReason::FaceUnavailable, "camera busy"));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
         };
         match self.kind {
-            FaceJobKind::Verify(t) => face.verify(&t).map(|()| None).map_err(face_response),
-            FaceJobKind::Enroll(n) => face.enroll(n).map(Some).map_err(face_response),
+            FaceJobKind::Verify {
+                template,
+                always_turn,
+            } => face
+                .verify(&template, always_turn, client)
+                .map(|()| None)
+                .map_err(face_response),
+            FaceJobKind::Enroll { samples, pictures } => face
+                .enroll(samples, pictures, client)
+                .map(Some)
+                .map_err(face_response),
         }
     }
 }
@@ -93,6 +122,8 @@ pub struct Engine {
     unlocking: Arc<Mutex<HashSet<u32>>>,
     /// Consecutive failed face attempts since the last PIN/password sign-in.
     face_failures: HashMap<u32, u32>,
+    /// Attempts that are still running. Each may yet fail, so they count towards the limit.
+    face_running: HashMap<u32, Vec<Arc<AtomicBool>>>,
 }
 
 fn deny(reason: DenyReason, message: impl Into<String>) -> Response {
@@ -132,6 +163,29 @@ pub fn valid_pin(pin: &str) -> bool {
     (PIN_MIN..=PIN_MAX).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// The first PINs anyone would try: 0000, 1234, 9876, 2468.
+fn obvious_pin(pin: &str) -> bool {
+    let step = |w: &[u8]| (10 + w[1] - w[0]) % 10;
+    let digits: Vec<u8> = pin.bytes().map(|b| b.wrapping_sub(b'0')).collect();
+    digits.windows(2).all(|w| step(w) == step(&digits[..2]))
+}
+
+fn check_new_pin(pin: &str) -> Result<(), Response> {
+    if !valid_pin(pin) {
+        return Err(deny(
+            DenyReason::BadRequest,
+            format!("PIN must be {PIN_MIN}-{PIN_MAX} digits"),
+        ));
+    }
+    if obvious_pin(pin) {
+        return Err(deny(
+            DenyReason::BadRequest,
+            "that PIN is too easy to guess; avoid repeated or counting digits",
+        ));
+    }
+    Ok(())
+}
+
 fn map_tpm(e: TpmError) -> Response {
     match e {
         TpmError::WrongAuth => deny(DenyReason::WrongCredential, "incorrect PIN"),
@@ -161,6 +215,7 @@ impl Engine {
             established: HashMap::new(),
             unlocking: Arc::new(Mutex::new(HashSet::new())),
             face_failures: HashMap::new(),
+            face_running: HashMap::new(),
         }
     }
 
@@ -197,9 +252,19 @@ impl Engine {
                 user,
                 token,
                 samples,
+                pictures,
             } => self
                 .authorize(peer, &user, Access::SelfOrRoot)
-                .and_then(|uid| self.face_enroll_job(uid, &user, &token, samples)),
+                .and_then(|uid| {
+                    // Someone signed in from elsewhere must not see whoever sits here.
+                    if peer != 0 && !crate::seat::is_active(uid) {
+                        return Err(deny(
+                            DenyReason::NotPermitted,
+                            "sit at the computer to set up your face",
+                        ));
+                    }
+                    self.face_enroll_job(uid, &user, &token, samples, pictures)
+                }),
             other => {
                 return Step::Done(match self.dispatch(peer, other) {
                     Ok(r) | Err(r) => r,
@@ -215,16 +280,25 @@ impl Engine {
     pub fn finish_face(
         &mut self,
         job_uid: u32,
+        started: Duration,
+        cancelled: &Arc<AtomicBool>,
         result: Result<Option<FaceTemplate>, Response>,
     ) -> Response {
+        if let Some(running) = self.face_running.get_mut(&job_uid) {
+            running.retain(|c| !Arc::ptr_eq(c, cancelled));
+        }
+        let signed_in_since = self
+            .established
+            .get(&job_uid)
+            .is_some_and(|s| s.signed_in > started);
         match &result {
             Ok(None) => {
                 self.face_failures.remove(&job_uid);
             }
             Err(Response::Denied {
-                reason: DenyReason::FaceNoMatch,
+                reason: DenyReason::FaceNoMatch | DenyReason::FaceNotTurned,
                 ..
-            }) => {
+            }) if !signed_in_since => {
                 *self.face_failures.entry(job_uid).or_default() += 1;
             }
             _ => {}
@@ -241,6 +315,7 @@ impl Engine {
                         .ok_or_else(|| deny(DenyReason::FaceNotEstablished, "sign-in expired"))?
                         .face_key;
                     state.face = Some(seal_template(key, job_uid, &template).map_err(error)?);
+                    state.face_in_color = template.color.is_some();
                     self.save(&state)
                 });
                 match saved {
@@ -321,6 +396,32 @@ impl Engine {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
                 let mut state = self.require_state(uid)?;
                 state.face = None;
+                state.face_in_color = false;
+                self.save(&state)?;
+                Ok(Response::Ok)
+            }
+            Request::FaceCancel { user } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                for cancelled in self.face_running.get(&uid).into_iter().flatten() {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                Ok(Response::Ok)
+            }
+            Request::FaceSettings {
+                user,
+                always_turn,
+                token,
+            } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                let mut state = self.require_state(uid)?;
+                // An unlocked session alone must not be enough to make face easier to fool.
+                if state.face_always_turn && !always_turn {
+                    let token = token.ok_or_else(|| {
+                        deny(DenyReason::WrongCredential, "PIN or password needed")
+                    })?;
+                    self.authenticate(uid, &user, &token)?;
+                }
+                state.face_always_turn = always_turn;
                 self.save(&state)?;
                 Ok(Response::Ok)
             }
@@ -369,6 +470,14 @@ impl Engine {
             None => (true, Vec::new()),
         };
         let face_enrolled = state.as_ref().is_some_and(|s| s.face.is_some());
+        let face_note = if face_enrolled {
+            match self.face_allowed(uid, service) {
+                Err(Response::Denied { message, .. }) => Some(message),
+                _ => None,
+            }
+        } else {
+            Some("face is not set up".into())
+        };
         Ok(Status {
             enrolled: state.is_some(),
             committed: state.as_ref().is_some_and(|s| s.committed),
@@ -378,7 +487,11 @@ impl Engine {
             tpm_max_failures: lockout.max_auth_fail,
             pin_available: pin_attempt_allowed(&lockout),
             face_enrolled,
-            face_ready: face_enrolled && self.face_allowed(uid, service).is_ok(),
+            face_ready: face_note.is_none(),
+            face_note,
+            face_available: self.face.is_some(),
+            face_always_turn: state.as_ref().is_some_and(|s| s.face_always_turn),
+            face_in_color: state.as_ref().is_some_and(|s| s.face_in_color),
         })
     }
 
@@ -444,12 +557,12 @@ impl Engine {
                         );
                         break;
                     }
-                    other if Instant::now() >= deadline => {
-                        eprintln!("tessd: uid={uid} keyring unlock gave up: {other:?}");
+                    Outcome::Impostor(m) => {
+                        eprintln!("tessd: uid={uid} refusing keyring unlock: {m}");
                         break;
                     }
-                    Outcome::Failed(m) if m.contains("not the installed gnome-keyring-daemon") => {
-                        eprintln!("tessd: uid={uid} refusing keyring unlock: {m}");
+                    other if Instant::now() >= deadline => {
+                        eprintln!("tessd: uid={uid} keyring unlock gave up: {other:?}");
                         break;
                     }
                     _ => std::thread::sleep(Duration::from_millis(500)),
@@ -543,12 +656,7 @@ impl Engine {
                 "login password is incorrect",
             ));
         }
-        if !valid_pin(pin) {
-            return Err(deny(
-                DenyReason::BadRequest,
-                format!("PIN must be {PIN_MIN}-{PIN_MAX} digits"),
-            ));
-        }
+        check_new_pin(pin)?;
         let pcrs = pcrs.unwrap_or_else(|| DEFAULT_PCRS.to_vec());
         if pcrs.iter().any(|&p| p > 23) {
             return Err(deny(DenyReason::BadRequest, "PCR index out of range"));
@@ -577,6 +685,8 @@ impl Engine {
             password_hash: current_hash(user)?,
             recovery,
             face: None,
+            face_in_color: false,
+            face_always_turn: false,
         };
         // Saved before the keyring is rekeyed: if tessd dies in between, the secret is still
         // recoverable with the PIN, password, or recovery code.
@@ -592,12 +702,12 @@ impl Engine {
                         DenyReason::WrongCredential,
                         "the login keyring did not accept that password; nothing was changed",
                     ),
-                    Outcome::NoDaemon => deny(
+                    Outcome::NoDaemon | Outcome::NotReady => deny(
                         DenyReason::BadRequest,
                         "gnome-keyring is not running for this user; sign in to the desktop first \
                          (or use --no-keyring); nothing was changed",
                     ),
-                    Outcome::Failed(m) => {
+                    Outcome::Failed(m) | Outcome::Impostor(m) => {
                         error(format!("keyring rekey failed, nothing was changed: {m}"))
                     }
                     Outcome::Ok => unreachable!("handled above"),
@@ -614,12 +724,7 @@ impl Engine {
 
     fn change_pin(&mut self, uid: u32, old_pin: &str, new_pin: &str) -> Result<Response, Response> {
         let mut state = self.require_state(uid)?;
-        if !valid_pin(new_pin) {
-            return Err(deny(
-                DenyReason::BadRequest,
-                format!("PIN must be {PIN_MIN}-{PIN_MAX} digits"),
-            ));
-        }
+        check_new_pin(new_pin)?;
         if !valid_pin(old_pin) {
             return Err(deny(DenyReason::WrongCredential, "incorrect PIN"));
         }
@@ -657,12 +762,7 @@ impl Engine {
                 "login password is incorrect",
             ));
         }
-        if !valid_pin(new_pin) {
-            return Err(deny(
-                DenyReason::BadRequest,
-                format!("PIN must be {PIN_MIN}-{PIN_MAX} digits"),
-            ));
-        }
+        check_new_pin(new_pin)?;
         let key = recovery::open(&state.recovery, code, uid)
             .map_err(error)?
             .ok_or_else(|| deny(DenyReason::WrongCredential, "recovery code is incorrect"))?;
@@ -704,14 +804,14 @@ impl Engine {
                     "the login keyring did not accept the tess secret; tess left enrolled",
                 ));
             }
-            Outcome::NoDaemon => {
+            Outcome::NoDaemon | Outcome::NotReady => {
                 return Err(deny(
                     DenyReason::BadRequest,
                     "gnome-keyring is not running for this user; sign in to the desktop first \
                      (or use --no-keyring); tess left enrolled",
                 ));
             }
-            Outcome::Failed(m) => {
+            Outcome::Failed(m) | Outcome::Impostor(m) => {
                 return Err(error(format!(
                     "keyring rekey failed; tess left enrolled: {m}"
                 )));
@@ -734,13 +834,19 @@ impl Engine {
         user: &str,
         token: &str,
         samples: u32,
+        pictures: bool,
     ) -> Result<FaceJob, Response> {
         let face = self.face_engine()?;
         self.authenticate(uid, user, token)?;
         Ok(FaceJob {
             face,
             uid,
-            kind: FaceJobKind::Enroll(samples.clamp(3, 20)),
+            cancelled: Arc::default(),
+            started: since_boot(),
+            kind: FaceJobKind::Enroll {
+                samples: samples.clamp(3, 20),
+                pictures,
+            },
         })
     }
 
@@ -768,7 +874,8 @@ impl Engine {
                 "it has been a while; use your PIN or password",
             ));
         }
-        if self.face_failures.get(&uid).copied().unwrap_or(0) >= MAX_FACE_FAILURES {
+        let running = self.face_running.get(&uid).map_or(0, Vec::len) as u32;
+        if self.face_failures.get(&uid).copied().unwrap_or(0) + running >= MAX_FACE_FAILURES {
             return Err(deny(
                 DenyReason::FaceNotEstablished,
                 "too many face attempts; use your PIN",
@@ -778,21 +885,32 @@ impl Engine {
     }
 
     fn face_verify_job(&mut self, uid: u32, service: &str) -> Result<FaceJob, Response> {
-        let sealed = self
-            .require_state(uid)?
+        let state = self.require_state(uid)?;
+        let sealed = state
             .face
             .ok_or_else(|| deny(DenyReason::FaceUnavailable, "face not enrolled"))?;
         let session = self.face_allowed(uid, Some(service))?;
         let template = open_template(&session.face_key, uid, &sealed).map_err(|e| {
             deny(
-                DenyReason::FaceUnavailable,
-                format!("enroll your face again: {e}"),
+                DenyReason::FaceOutdated,
+                format!("set up your face again: {e}"),
             )
         })?;
+        let face = self.face_engine()?;
+        let cancelled = Arc::<AtomicBool>::default();
+        self.face_running
+            .entry(uid)
+            .or_default()
+            .push(Arc::clone(&cancelled));
         Ok(FaceJob {
-            face: self.face_engine()?,
+            face,
             uid,
-            kind: FaceJobKind::Verify(template),
+            cancelled,
+            started: since_boot(),
+            kind: FaceJobKind::Verify {
+                template,
+                always_turn: state.face_always_turn,
+            },
         })
     }
 }
@@ -813,7 +931,10 @@ fn current_hash(user: &str) -> Result<String, Response> {
 fn face_response(e: FaceError) -> Response {
     match e {
         FaceError::NoMatch(m) => deny(DenyReason::FaceNoMatch, m),
-        FaceError::NotSeen(m) | FaceError::Unavailable(m) => deny(DenyReason::FaceUnavailable, m),
+        FaceError::NotTurned(m) => deny(DenyReason::FaceNotTurned, m),
+        FaceError::NotSeen(m) => deny(DenyReason::FaceNotSeen, m),
+        FaceError::Outdated(m) => deny(DenyReason::FaceOutdated, m),
+        FaceError::Unavailable(m) => deny(DenyReason::FaceUnavailable, m),
     }
 }
 
@@ -841,6 +962,11 @@ mod tests {
         assert!(!valid_pin("12345678901234567"));
         assert!(!valid_pin("hunter22"));
         assert!(!valid_pin("12 34"));
+        for pin in ["0000", "1234", "8901", "4321", "2468", "123"] {
+            assert!(check_new_pin(pin).is_err(), "{pin}");
+        }
+        assert!(check_new_pin("1235").is_ok());
+        assert!(check_new_pin("4829").is_ok());
     }
 
     #[test]

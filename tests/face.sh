@@ -13,7 +13,8 @@ CAM=/var/lib/tess-mock
 
 cam() { sudo ln -sfn "$CAM/$1" "$CAM/current"; }
 face_login() { sudo env XDG_RUNTIME_DIR="$RUN" timeout 30 pamtester "$SERVICE" "$U" authenticate </dev/null >/dev/null 2>&1; }
-face_enroll() { echo "$1" | sudo -u "$U" timeout 60 tessctl --stdin face enroll --samples 5 >/dev/null 2>&1; }
+# As root, because the test user has no session at the screen.
+face_enroll() { echo "$1" | sudo timeout 60 tessctl --stdin --user "$U" face enroll --samples 5 >/dev/null 2>&1; }
 sudo_service_login() { SERVICE=tess-e2e-sudo face_login; }
 configure() { # liveness reauth_after_secs
   sed -e "s|^camera = .*|camera = \"mock:$CAM/current\"|" -e "s|^liveness = .*|liveness = \"$1\"|" \
@@ -49,6 +50,7 @@ cam enroll
 check "face enroll refused with a wrong password" not face_enroll "not-the-password"
 check "status shows no face" status_has '"face_enrolled": false'
 da_clear
+check "face enroll refused to a user who is not at the screen" not bash -c "echo $PIN | sudo -u $U tessctl --stdin face enroll >/dev/null 2>&1"
 check "face enroll with the PIN" face_enroll "$PIN"
 check "face enroll again with the password" face_enroll "$PW"
 check "status shows face ready" status_has '"face_ready": true'
@@ -104,6 +106,28 @@ cam flash_turn
 check "turning the head signs in when the light flashes on every other frame" face_login
 cam flash_print_tilt
 check "a tilted infrared print still does not" not face_login
+
+say "cancelling just before an attempt fails is no way around the limit"
+check "PIN sign-in" pam_login "$PIN"
+cam genuine
+for _ in 1 2 3 4 5; do sudo env XDG_RUNTIME_DIR="$RUN" timeout 2.5 pamtester "$SERVICE" "$U" authenticate </dev/null >/dev/null 2>&1; sleep 0.5; done
+cam turn
+check "face is off after five attempts stopped halfway" not face_login
+check "PIN turns it back on" pam_login "$PIN"
+check "turning the head signs in" face_login
+
+say "the lock screen's own face service says no whenever tessd does not say yes"
+sudo sed -i 's|^services = .*|services = ["'$SERVICE'", "gdm-tess-face"]|' /etc/tess/face.toml
+sudo systemctl restart tessd; wait_face
+face_service() { sudo timeout 30 pamtester gdm-tess-face "$1" authenticate </dev/null >/dev/null 2>&1; }
+check "not before the PIN" not face_service "$U"
+check "PIN sign-in" pam_login "$PIN"
+check "yes after it" face_service "$U"
+check "not for an unknown user" not face_service nobody-here
+check "not for someone without tess" not face_service daemon
+sudo systemctl stop tessd
+check "not without tessd" not face_service "$U"
+sudo systemctl start tessd; wait_face; pam_login "$PIN"
 
 say "face expires some time after the last PIN or password"
 configure passive 12

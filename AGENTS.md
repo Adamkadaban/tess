@@ -31,6 +31,12 @@ Crates: `tess-tpm` (sealing), `tess-proto` (socket protocol), `tessd` (root daem
 - Never persist `K`, a PIN, or anything derived from them outside the TPM, except the
   recovery-code ciphertext.
 - Face never releases `K` and is only offered after a PIN/password sign-in this boot.
+- `gdm-tess-face` has no password module behind it: `pam_tess` must never return `PAM_IGNORE` there, and
+  its PAM line must treat everything but success as failure.
+- Once a face was compared, the attempt counts, whatever ends it. Typing must stop face at once.
+- Lowering a security setting needs the PIN or password; an unlocked session is not enough.
+- The GNOME extension and the settings window decide nothing. Test the extension in a real session with
+  `tests/lockscreen.sh`; it patches private GNOME Shell functions and is tied to `shell-version`.
 - Face is lock screen only by default, enrolling it needs the PIN or password, and only the enrolled
   camera is accepted. Do not weaken these for convenience.
 - Assume attackers have the code and the models. Never rely on something in the repository staying

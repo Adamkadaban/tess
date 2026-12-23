@@ -6,13 +6,17 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::camera::{Camera, FrameStream};
+use crate::camera::{Camera, ColorStream, FrameStream};
 use crate::camera_id::{CameraId, identify};
-use crate::image::Gray;
-use crate::v4l2_sys::{MmapStream, V4L2_PIX_FMT_GREY, enum_capture_pixelformats, set_grey_format};
+use crate::image::{Gray, Rgb};
+use crate::v4l2_sys::{
+    MmapStream, V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_YUYV, enum_capture_pixelformats, set_format,
+};
 use crate::{Error, Result};
 
 const BUFFERS: u32 = 4;
+/// Enough for a face at arm's length, and offered uncompressed even over USB 2.
+const COLOR_SIZE: (u32, u32) = (640, 480);
 
 pub struct V4l2Camera {
     device: Option<PathBuf>,
@@ -39,46 +43,63 @@ impl V4l2Camera {
 }
 
 pub fn find_grey_node() -> Option<PathBuf> {
-    let mut nodes: Vec<PathBuf> = std::fs::read_dir("/dev")
-        .ok()?
+    nodes_offering(V4L2_PIX_FMT_GREY).into_iter().next()
+}
+
+fn nodes_offering(format: u32) -> Vec<PathBuf> {
+    let Ok(dir) = std::fs::read_dir("/dev") else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<PathBuf> = dir
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("video"))
         })
+        .filter(|p| {
+            open(p)
+                .ok()
+                .and_then(|f| enum_capture_pixelformats(f.as_raw_fd()).ok())
+                .is_some_and(|fmts| fmts.contains(&format))
+        })
         .collect();
     nodes.sort();
-    nodes.into_iter().find(|p| offers_grey(p))
+    nodes
 }
 
-fn offers_grey(path: &Path) -> bool {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .ok()
-        .and_then(|f| enum_capture_pixelformats(f.as_raw_fd()).ok())
-        .is_some_and(|fmts| fmts.contains(&V4L2_PIX_FMT_GREY))
+fn open(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(path)
+}
+
+/// Identified through the open file, so the node cannot be swapped afterwards.
+fn identify_open(file: &File) -> Result<CameraId> {
+    let node = file
+        .metadata()
+        .map_err(|e| Error::Camera(e.to_string()))?
+        .rdev();
+    identify(
+        Path::new("/sys"),
+        nix::sys::stat::major(node),
+        nix::sys::stat::minor(node),
+    )
+}
+
+fn wait_ms(deadline: Instant) -> i32 {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .min(i32::MAX as u128) as i32
 }
 
 impl Camera for V4l2Camera {
     fn stream(&mut self) -> Result<Box<dyn FrameStream>> {
         let path = self.resolve()?;
         let cam = |e: std::io::Error| Error::Camera(format!("{}: {e}", path.display()));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
+        let file = open(&path).map_err(cam)?;
+        let camera = identify_open(&file)?;
+        let (w, h) = set_format(file.as_raw_fd(), V4L2_PIX_FMT_GREY, self.width, self.height)
             .map_err(cam)?;
-        // Identified through the open file, so the node cannot be swapped afterwards.
-        let node = file.metadata().map_err(cam)?.rdev();
-        let camera = identify(
-            Path::new("/sys"),
-            nix::sys::stat::major(node),
-            nix::sys::stat::minor(node),
-        )?;
-        let (w, h) = set_grey_format(file.as_raw_fd(), self.width, self.height).map_err(cam)?;
         let stream = MmapStream::start(file.as_raw_fd(), BUFFERS).map_err(cam)?;
         Ok(Box::new(V4l2Stream {
             stream,
@@ -89,6 +110,53 @@ impl Camera for V4l2Camera {
             width: w as usize,
             height: h as usize,
         }))
+    }
+
+    fn color(&mut self, like: &CameraId) -> Result<Option<Box<dyn ColorStream>>> {
+        for path in nodes_offering(V4L2_PIX_FMT_YUYV) {
+            let Ok(file) = open(&path) else { continue };
+            // Another camera's color sensor could be shown a different picture.
+            if identify_open(&file).ok().as_ref() != Some(like) {
+                continue;
+            }
+            let cam = |e: std::io::Error| Error::Camera(format!("{}: {e}", path.display()));
+            let (w, h) = set_format(
+                file.as_raw_fd(),
+                V4L2_PIX_FMT_YUYV,
+                COLOR_SIZE.0,
+                COLOR_SIZE.1,
+            )
+            .map_err(cam)?;
+            let stream = MmapStream::start(file.as_raw_fd(), BUFFERS).map_err(cam)?;
+            return Ok(Some(Box::new(V4l2Color {
+                stream,
+                _file: file,
+                width: w as usize,
+                height: h as usize,
+            })));
+        }
+        Ok(None)
+    }
+}
+
+struct V4l2Color {
+    stream: MmapStream,
+    _file: File,
+    width: usize,
+    height: usize,
+}
+
+impl ColorStream for V4l2Color {
+    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Rgb>> {
+        let left = wait_ms(deadline);
+        if left == 0 {
+            return Ok(None);
+        }
+        match self.stream.dequeue(left, 2 * self.width * self.height) {
+            Ok(Some(bytes)) => Rgb::from_yuyv(self.width, self.height, &bytes).map(Some),
+            Ok(None) => Ok(None),
+            Err(e) => Err(Error::Camera(e.to_string())),
+        }
     }
 }
 
@@ -113,10 +181,7 @@ impl FrameStream for V4l2Stream {
     }
 
     fn next_frame(&mut self, deadline: Instant) -> Result<Option<Gray>> {
-        let left = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(i32::MAX as u128) as i32;
+        let left = wait_ms(deadline);
         if left == 0 {
             return Ok(None);
         }

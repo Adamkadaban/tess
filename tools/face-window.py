@@ -7,7 +7,7 @@ face-live does the work and owns the camera; this only shows it. Pictures arrive
 drawn once, and are never written anywhere. Needs GTK 4.14 and libadwaita 1.6 (python3-gi).
 """
 import json
-import math
+import os
 import subprocess
 import sys
 import threading
@@ -16,12 +16,10 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GLib, Graphene, Gsk, Gtk  # noqa: E402
+from gi.repository import Adw, GLib, Gsk, Gtk  # noqa: E402
 
-TURNS = ("left", "right", "up", "down")
-# Where each direction sits on the ring, in degrees clockwise from the top. The picture is mirrored, so
-# your left is on the left.
-ANGLES = {"up": 0, "right": 90, "down": 180, "left": 270}
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../ui"))
+from tess_widgets import HINTS, Guide, Mirror, accent, add_css, enroll_error, faded, good, label, rect, warn  # noqa: E402
 
 # What can be shown to the camera: text in the list, label in the results, whether it should unlock.
 SUBJECTS = (
@@ -33,21 +31,12 @@ SUBJECTS = (
     ("Someone else", "other person", False),
 )
 METERS = (("Whole face", 8.0), ("Forehead hidden", 8.0), ("Eyes hidden", 8.0), ("Mouth hidden", 8.0),
-          ("Head turn", 0.36), ("Shape during turn", 1.0))
+          ("In color", 8.0), ("Color variation", 0.15), ("Head turn", 0.36), ("Shape during turn", 1.0))
 
-# What to do about a frame that could not be used.
-HINTS = {
-    "overexposed": "Too bright. Move back a little.",
-    "face too small": "Come a little closer.",
-    "no face": "Your face is not in view.",
-    "too blurry": "Hold still for a moment.",
-    "look at the camera": "Look towards the camera.",
-    "low detector confidence": "Your face is hard to make out.",
-    "bright surround, like paper": "This looks like a sheet of paper.",
-    "looks like a picture": "This looks like a picture.",
-    "not lit by the infrared emitter": "The infrared light does not reach your face.",
-}
 REASONS = {
+    "the face has no natural color": "The colors look like a print, not like skin.",
+    "no face there in color": "Infrared saw a face, but the color camera did not.",
+    "not recognized in color": "The face did not match in color.",
     "not recognized": "The face did not match.",
     "turn your head a little": "Recognized, but the head turn was too small or too short.",
     "lost sight of your face": "Recognized, but the face left the picture during the turn.",
@@ -58,165 +47,6 @@ REASONS = {
     "no usable face frames": "No face was found.",
     "camera produced no emitter-off frame": "The infrared light was already on. Close other apps that use the camera.",
 }
-ENROLL_ERRORS = {
-    "a different face appeared": "Another face appeared. Only you should be in view.",
-    "usable samples captured": "There were not enough clear views. Sit a little further back and try again.",
-}
-
-CSS = """
-.stage-title { font-size: 1.9em; font-weight: 700; }
-.stage-text { font-size: 1.1em; }
-.good { color: var(--success-color); }
-.bad { color: var(--error-color); }
-"""
-
-
-def color(spec, alpha=1.0):
-    c = Gdk.RGBA()
-    c.parse(spec)
-    c.alpha = alpha
-    return c
-
-
-def faded(c, alpha):
-    c = c.copy()
-    c.alpha = alpha
-    return c
-
-
-def rect(x, y, w, h):
-    return Graphene.Rect().init(x, y, w, h)
-
-
-def style():
-    return Adw.StyleManager.get_default()
-
-
-def accent():
-    return style().get_accent_color_rgba()
-
-
-def good():
-    return color("#78e9ab" if style().get_dark() else "#007c3d")
-
-
-def warn():
-    return color("#ffc252" if style().get_dark() else "#905400")
-
-
-class Mirror(Gtk.Widget):
-    """The live picture in a circle, with a ring that shows which way to turn and how far."""
-
-    def __init__(self):
-        super().__init__(hexpand=True, vexpand=True, width_request=280, height_request=280)
-        self.texture = None
-        self.points = None
-        self.show_points = False
-        self.progress = dict.fromkeys(TURNS, 0.0)
-        self.kept = set()
-        self.wanted = ()
-        self.next = None
-        self.done = False
-        self.icon = Gtk.Image(pixel_size=96)
-        self.icon.set_parent(self)
-        self.symbol("avatar-default-symbolic")
-
-    def do_measure(self, _orientation, _for_size):
-        return 280, 460, -1, -1
-
-    def do_size_allocate(self, w, h, baseline):
-        self.icon.allocate(w, h, baseline, None)
-
-    def do_dispose(self):
-        if self.icon:
-            self.icon.unparent()
-            self.icon = None
-        Gtk.Widget.do_dispose(self)
-
-    def symbol(self, name, mood="dim-label"):
-        """What the circle holds when there is no picture."""
-        self.icon.set_from_icon_name(name)
-        self.icon.set_css_classes([mood] if mood else [])
-
-    def show(self, texture, points):
-        self.texture, self.points = texture, points
-        self.icon.set_visible(texture is None)
-        self.queue_draw()
-
-    def arc(self, middle, sweep, cx, cy, r):
-        a, b = (math.radians(middle - 90 + s * sweep / 2) for s in (-1, 1))
-        path = Gsk.PathBuilder()
-        path.move_to(cx + r * math.cos(a), cy + r * math.sin(a))
-        path.svg_arc_to(r, r, 0, sweep > 180, True, cx + r * math.cos(b), cy + r * math.sin(b))
-        return path.to_path()
-
-    def do_snapshot(self, snapshot):
-        w, h = self.get_width(), self.get_height()
-        outer = min(w, h) / 2 - 6
-        r = outer - 18
-        cx, cy = w / 2, h / 2
-        fg = self.get_color()
-        box = rect(cx - r, cy - r, 2 * r, 2 * r)
-        round_box = Gsk.RoundedRect()
-        round_box.init_from_rect(box, r)
-        snapshot.push_rounded_clip(round_box)
-        snapshot.append_color(faded(fg, 0.07), box)
-        if self.texture:
-            snapshot.save()
-            snapshot.translate(Graphene.Point().init(cx, 0))
-            snapshot.scale(-1, 1)
-            snapshot.translate(Graphene.Point().init(-cx, 0))
-            snapshot.append_scaled_texture(self.texture, Gsk.ScalingFilter.TRILINEAR, box)
-            if self.show_points and self.points:
-                k = 2 * r / self.texture.get_width()
-                for x, y in self.points:
-                    dot = Gsk.PathBuilder()
-                    dot.add_circle(Graphene.Point().init(cx - r + x * k, cy - r + y * k), 3.5)
-                    snapshot.append_fill(dot.to_path(), Gsk.FillRule.WINDING, accent())
-            snapshot.restore()
-        snapshot.pop()
-
-        self.snapshot_child(self.icon, snapshot)
-
-        stroke = Gsk.Stroke.new(7)
-        stroke.set_line_cap(Gsk.LineCap.ROUND)
-        if self.done:
-            snapshot.append_stroke(self.arc(0, 359.9, cx, cy, outer), stroke, good())
-            return
-        for turn in TURNS:
-            if turn not in self.wanted and turn not in self.kept:
-                continue
-            full = 74
-            snapshot.append_stroke(self.arc(ANGLES[turn], full, cx, cy, outer), stroke, faded(fg, 0.15))
-            # Only a view that was kept closes the segment.
-            part = 1.0 if turn in self.kept else min(self.progress[turn], 1.0) * 0.9
-            if part > 0.08:
-                snapshot.append_stroke(self.arc(ANGLES[turn], full * part, cx, cy, outer), stroke,
-                                       good() if turn in self.kept else accent())
-        arrows = [self.next] if self.next else [t for t in self.wanted if t not in self.kept] if len(self.wanted) == 2 else []
-        for turn in arrows:
-            self.arrow(snapshot, turn, cx, cy, r - 30)
-
-    def arrow(self, snapshot, turn, cx, cy, r):
-        """A chevron just inside the picture, readable from the corner of the eye."""
-        a = math.radians(ANGLES[turn] - 90)
-        (dx, dy), size = (math.cos(a), math.sin(a)), 13
-        x, y = cx + r * dx, cy + r * dy
-        middle = Graphene.Point().init(x, y)
-        disc = Gsk.PathBuilder()
-        disc.add_circle(middle, 24)
-        snapshot.append_fill(disc.to_path(), Gsk.FillRule.WINDING, accent())
-        path = Gsk.PathBuilder()
-        tip = (x + dx * size * 0.5, y + dy * size * 0.5)
-        path.move_to(tip[0] - dx * size - dy * size, tip[1] - dy * size + dx * size)
-        path.line_to(*tip)
-        path.line_to(tip[0] - dx * size + dy * size, tip[1] - dy * size - dx * size)
-        stroke = Gsk.Stroke.new(4)
-        stroke.set_line_cap(Gsk.LineCap.ROUND)
-        stroke.set_line_join(Gsk.LineJoin.ROUND)
-        snapshot.append_stroke(path.to_path(), stroke, color("white"))
-
-
 class Meter(Gtk.Widget):
     """A bar with a mark at the value that is needed."""
 
@@ -290,10 +120,6 @@ class Plot(Gtk.Widget):
         snapshot.append_stroke(line.to_path(), dashes, faded(accent(), 0.7))
 
 
-def label(text="", *classes, **props):
-    return Gtk.Label(label=text, css_classes=list(classes), **{"xalign": 0, "wrap": True, **props})
-
-
 class Window(Adw.ApplicationWindow):
     def __init__(self, app, command, results):
         super().__init__(application=app, title="Face Unlock Test", default_width=900, default_height=720,
@@ -302,10 +128,8 @@ class Window(Adw.ApplicationWindow):
         self.starts = 0
         self.step = None
         self.instruction = ""
-        self.hint = None
-        self.kept = []
+        self.guide = None
         self.enrolled = False
-        self.recognized = False
         self.tries = []
         self.latest = None
         self.build()
@@ -370,11 +194,14 @@ class Window(Adw.ApplicationWindow):
             grid.attach(meter, 1, i, 1, 1)
             grid.attach(value, 2, i, 1, 1)
             self.meters.append((meter, value))
+        self.strict = Adw.SwitchRow(title="Always Turn", subtitle="Ask for a head turn even if the look in color is convincing")
+        self.strict.add_css_class("card")
+        self.strict.connect("notify::active", lambda *_: self.send(f"strict {'on' if self.strict.get_active() else 'off'}"))
         self.plot = Plot()
         self.legend = label("", "caption", use_markup=True)
         self.last = label("Last try", "heading")
         self.timing = label("No tries yet.", "caption", "dim-label")
-        self.meaning = label("The top four compare you with the enrolled face: 0 is a typical stranger, higher is more alike. "
+        self.meaning = label("The first five compare you with the enrolled face: 0 is a typical stranger, higher is more alike. "
                              "The mark on each bar is the minimum.", "caption", "dim-label")
         self.live = Gtk.Grid(column_spacing=12, row_spacing=6)
         self.facts = {}
@@ -388,6 +215,7 @@ class Window(Adw.ApplicationWindow):
 
         column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=12, margin_bottom=24, margin_start=18, margin_end=18)
         for widget, gap in ((self.last, 0), (self.timing, 2), (grid, 12), (self.meaning, 10), (self.plot, 18), (self.legend, 6),
+                            (self.strict, 24),
                             (label("Camera", "heading"), 28), (self.live, 8), (label("Tries", "heading"), 28), (self.totals, 8),
                             (saved, 28)):
             widget.set_margin_top(gap)
@@ -402,13 +230,22 @@ class Window(Adw.ApplicationWindow):
     # What the stage says
 
     def say(self, title, text="", mood=None):
-        self.instruction, self.hint = text, None
+        self.instruction = text
         if title != self.title.get_label() or mood:
-            self.announce(f"{title}. {text}", Gtk.AccessibleAnnouncementPriority.MEDIUM)
+            self.speak(f"{title}. {text}")
         self.title.set_label(title)
         self.text.set_label(text)
         for name in ("good", "bad"):
             (self.title.add_css_class if name == mood else self.title.remove_css_class)(name)
+
+    def speak(self, text):
+        self.announce(text, Gtk.AccessibleAnnouncementPriority.MEDIUM)
+
+    def hint(self, text):
+        text = text or self.instruction
+        if text != self.text.get_label():
+            self.text.set_label(text)
+            self.speak(text)
 
     def offer(self, text, action, prominent=True):
         self.button.set_label(text)
@@ -445,7 +282,7 @@ class Window(Adw.ApplicationWindow):
             except ValueError:
                 break
             if size := message.get("image"):
-                pixels = process.stdout.read(size[0] * size[1])
+                pixels = process.stdout.read(size[0] * size[1] * size[2])
                 # Only the newest picture is worth drawing if the window falls behind.
                 waiting, self.latest = self.latest, (message, pixels)
                 if waiting is None:
@@ -464,12 +301,8 @@ class Window(Adw.ApplicationWindow):
 
     def begin(self, step, command):
         self.step = step
-        self.mirror.done = False
-        self.mirror.next = None
+        self.mirror.clear()
         self.mirror.symbol("content-loading-symbolic")
-        self.mirror.kept = set()
-        self.mirror.wanted = ()
-        self.mirror.progress = dict.fromkeys(TURNS, 0.0)
         self.subject_row.set_sensitive(False)
         # Keeps its place during a try, so that nothing moves.
         self.redo.set_opacity(0)
@@ -498,7 +331,7 @@ class Window(Adw.ApplicationWindow):
         self.step = None
         self.camera("Camera off")
         self.mirror.symbol("dialog-error-symbolic")
-        self.mirror.wanted, self.mirror.next, self.mirror.kept, self.mirror.done = (), None, set(), False
+        self.mirror.clear()
         self.subject_row.set_visible(False)
         self.redo.set_visible(False)
         self.say("The face test stopped", "The terminal it was started from shows why.", "bad")
@@ -509,39 +342,17 @@ class Window(Adw.ApplicationWindow):
         if latest is None or self.step is None:
             return
         message, pixels = latest
-        w, h = message["image"]
-        texture = Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.G8, GLib.Bytes.new(pixels), w)
-        note, face = message["note"], message["face"]
-        self.heading.set_subtitle("Camera on")
-        self.mirror.show(texture, face and face["points"])
+        face = message["face"]
+        self.camera("Camera on")
+        self.mirror.show_pixels(*message["image"], pixels, face and face["points"])
+        note = message.get("note")
+        if note is None:  # from the color sensor
+            return
         self.facts["Face width"].set_label(f"{note['face_width']:.0f} pixels" if note["face_width"] else "")
         self.facts["Overexposed"].set_label("" if note["saturated"] is None else f"{100 * note['saturated']:.0f}%")
         self.facts["Brightness, up to 255"].set_label(f"{note['brightness']:.0f}")
-        self.on_hint(note)
-
-    def on_hint(self, note):
-        """Say what is wrong once it has been wrong for a moment; single bad frames are normal."""
-        hint = None if self.step == "check" else HINTS.get(note["skipped"])
-        if self.step == "enroll" and self.kept and note["skipped"] == "look at the camera":
-            hint = "A little too far. Turn back slightly."
-        if hint is None:
-            self.hint = None
-            text = self.holding() or self.instruction
-        else:
-            if self.hint is None or self.hint[0] != hint:
-                self.hint = (hint, note["seconds"])
-            if note["seconds"] - self.hint[1] < 0.4:
-                return
-            text = hint
-        if text != self.text.get_label():
-            self.text.set_label(text)
-            if hint:
-                self.announce(hint, Gtk.AccessibleAnnouncementPriority.MEDIUM)
-
-    def holding(self):
-        """Far enough, but the view is not kept yet."""
-        there = any(self.mirror.progress[t] >= 1 for t in self.mirror.wanted if t not in self.mirror.kept)
-        return "Hold it there." if there else None
+        if self.guide and self.step != "check":
+            self.guide.on_problem(note["skipped"], note["seconds"])
 
     def on_message(self, message):
         event = message["event"]
@@ -549,21 +360,15 @@ class Window(Adw.ApplicationWindow):
             self.say("Try face unlock", "This turns on the infrared camera. You will see the picture here. It is never saved.")
             self.offer("Set Up Face", self.check)
         elif event == "facing" and self.step:
-            x, y = message["left"], message["down"]
-            # A diagonal head counts for its stronger direction only, as in face-live.
-            x, y = (x, 0) if abs(x) >= abs(y) else (0, y)
-            self.mirror.progress.update(left=x, right=-x, up=-y, down=y)
+            self.mirror.turned(message["left"], message["down"])
         elif event == "kept" and self.step == "enroll":
-            self.kept.append(message["pose"])
-            self.mirror.kept = set(self.kept) & set(TURNS)
-            if message["pose"] in TURNS:
-                done = len(self.mirror.kept)
-                self.announce(f"{message['pose']} done, {done} of {len(TURNS)}.", Gtk.AccessibleAnnouncementPriority.MEDIUM)
-            if {"left", "right"} <= self.mirror.kept:
+            self.guide.on_kept(message["pose"])
+            if self.guide.can_finish() and self.guide.missing():
                 self.offer("Finish Now", self.finish, prominent=False)
-            self.guide()
-        elif event == "recognized":
-            self.recognized = True
+        elif event == "color" and self.step == "try":
+            self.mirror.wanted = ()
+            self.say("Checking in color", "Keep looking at the camera.")
+        elif event == "turn" and self.step == "try":
             self.mirror.wanted = ("left", "right")
             shown = SUBJECTS[self.subject.get_selected()][1]
             what = {"phone": "Now turn the phone a little", "photo": "Now turn the photo a little"}
@@ -576,8 +381,7 @@ class Window(Adw.ApplicationWindow):
             self.subject_row.set_sensitive(True)
             error = message.get("error")
             if error == "stopped":
-                self.mirror.wanted = ()
-                self.mirror.kept = set()
+                self.mirror.clear()
                 self.rest("Stopped", "The camera is off.")
             else:
                 {"check": self.checked, "enroll": self.enrolled_now, "try": self.tried}[step](message.get("result"), error)
@@ -609,36 +413,15 @@ class Window(Adw.ApplicationWindow):
             self.enroll()
 
     def enroll(self):
-        self.kept = []
         self.begin("enroll", "enroll")
-        self.mirror.wanted = TURNS
         self.subject_row.set_visible(False)
         self.redo.set_visible(False)
-        self.guide()
-
-    def missing(self):
-        return [t for t in TURNS if t not in self.kept]
-
-    def guide(self):
-        missing = self.missing()
-        if not self.kept:
-            title = "Look straight at the camera"
-        elif missing:
-            title = {"left": "Turn a little to your left", "right": "Turn a little to your right",
-                     "up": "Tilt your head up a little", "down": "Tilt your head down a little"}[missing[0]]
-        else:
-            title = "Look straight ahead again"
-        self.mirror.next = missing[0] if self.kept and missing else None
-        if not self.kept:
-            self.say(title, "Hold still for a moment.")
-        else:
-            self.say(title, f"{len(TURNS) - len(missing)} of {len(TURNS)} directions done." if missing else "Almost done.")
+        self.guide = Guide(self.mirror, self.say, self.hint, self.speak)
 
     def enrolled_now(self, result, error):
         if error:
-            self.mirror.kept = set()
-            self.mirror.wanted = ()
-            why = next((text for part, text in ENROLL_ERRORS.items() if part in error), f"{error[:1].upper()}{error[1:]}.")
+            self.mirror.clear()
+            why = enroll_error(error)
             if self.enrolled:
                 self.rest("Setting up again failed", f"{why} Your earlier setup is still in use.", "bad")
             else:
@@ -649,14 +432,14 @@ class Window(Adw.ApplicationWindow):
         self.subject.set_selected(0)
         self.tries = []
         self.show_totals()
-        missing = self.missing()
+        missing = self.guide.missing()
         self.mirror.done = not missing
-        self.mirror.wanted = TURNS if missing else ()
+        dark = " It was too dark to see you in color, so it will always ask for a head turn." if not result["color_views"] else ""
         self.mirror.symbol("object-select-symbolic", "good" if not missing else None)
         if missing:
-            self.rest("Set up, but not completely", f"Missing: {', '.join(missing)}. You can try it anyway.")
+            self.rest("Set up, but not completely", f"Missing: {', '.join(missing)}. You can try it anyway.{dark}")
         else:
-            self.rest("Your face is set up", "Now see whether it unlocks.", "good")
+            self.rest("Your face is set up", dark.strip() or "Now see whether it unlocks.", "good")
 
     def rest(self, title, text, mood=None):
         self.say(title, text, mood)
@@ -670,21 +453,19 @@ class Window(Adw.ApplicationWindow):
             self.offer("Set Up Face", self.check)
 
     def on_subject(self):
-        self.mirror.done = False
-        self.mirror.wanted = ()
+        self.mirror.clear()
         self.mirror.symbol("avatar-default-symbolic")
-        self.mirror.queue_draw()
         if self.enrolled and not self.step:
             _, _, welcome = SUBJECTS[self.subject.get_selected()]
             self.say("Ready", "This should unlock." if welcome else "This should be refused.")
 
     def unlock(self):
-        self.recognized = False
         self.begin("try", f"try {SUBJECTS[self.subject.get_selected()][1]}")
         self.say("Look at the camera", "Do not turn yet.")
+        self.guide = Guide.watching(self.mirror, self.say, self.hint, self.speak)
 
     def tried(self, result, error):
-        self.mirror.wanted = ()
+        self.mirror.clear()
         if error:
             self.rest("The try failed", error, "bad")
             return
@@ -715,11 +496,13 @@ class Window(Adw.ApplicationWindow):
     def show_try(self, who, result):
         self.last.set_label(f"Last try: {who[:1].lower()}{who[1:]}")
         scores = result["scores"] or [None] * 4
-        rows = list(zip(scores, result["needed"])) + [(result["nose_shift"], result["nose_shift_needed"]),
+        color, needed = result["color"] or {}, result["color_needed"]
+        rows = list(zip(scores, result["needed"])) + [(color.get("score"), needed["score"]), (color.get("variation"), needed["variation"]),
+                                                       (result["nose_shift"], result["nose_shift_needed"]),
                                                        (result["roundness"], result["roundness_needed"])]
         for i, ((name, _), (meter, text), (value, needed)) in enumerate(zip(METERS, self.meters, rows)):
             meter.set(value, needed)
-            digits = 1 if i < 4 else 2
+            digits = 1 if i < 5 else 3 if i == 5 else 2
             text.set_label("" if value is None else f"{value:.{digits}f}")
             state = "not measured" if value is None else f"{value:.{digits}f}, {'enough' if value >= needed else 'too low'}"
             meter.set_tooltip_text(f"At least {needed:.{digits}f} is needed")
@@ -729,6 +512,7 @@ class Window(Adw.ApplicationWindow):
         self.timing.set_label(" ".join(filter(None, (
             f"Compared after {compared:.1f} s, ended after {result['ended_after']:.1f} s." if compared
             else f"Ended after {result['ended_after']:.1f} s without a comparison.",
+            f"In color after {color['seconds']:.1f} s more{': ' + color['problem'] if color['problem'] else ''}." if color else "",
             f"Skipped frames: {skipped}." if skipped else ""))))
         self.plot.set(result["turning"], result["nose_shift_needed"])
         self.legend.set_markup(f'After being recognized: <span color="{self.hex(accent())}">head turn</span>, the turn needed '
@@ -756,9 +540,7 @@ class App(Adw.Application):
         self.command, self.results = command, results
 
     def do_activate(self):
-        css = Gtk.CssProvider()
-        css.load_from_string(CSS)
-        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        add_css()
         window = self.props.active_window or Window(self, self.command, self.results)
         window.present()
 

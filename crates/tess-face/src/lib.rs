@@ -6,6 +6,7 @@
 pub mod align;
 pub mod camera;
 pub mod camera_id;
+pub mod color;
 pub mod image;
 pub mod liveness;
 pub mod models;
@@ -16,7 +17,7 @@ mod v4l2_sys;
 
 pub use camera::{Camera, MockCamera};
 pub use camera_id::CameraId;
-pub use pipeline::{FaceConfig, Gallery, Pipeline, Template, Verdict};
+pub use pipeline::{Ask, FaceConfig, Gallery, Halt, Pipeline, Template, Verdict};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -30,6 +31,8 @@ pub enum Error {
     Template(String),
     #[error("config: {0}")]
     Config(String),
+    #[error("stopped")]
+    Stopped,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

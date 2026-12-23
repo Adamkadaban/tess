@@ -1,0 +1,10 @@
+#%PAM-1.0
+# Face at the lock screen. The tess GNOME extension starts it next to gdm-password, which keeps asking
+# for the PIN. It can only unlock a running session, never open a new one.
+auth      requisite  pam_nologin.so
+auth      requisite  pam_succeed_if.so user != root quiet_success
+# Anything but a clear yes is a no.
+auth      [success=done default=die]  pam_tess.so face_only
+@include common-account
+session   required   pam_deny.so
+password  required   pam_deny.so

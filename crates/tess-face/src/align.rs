@@ -1,6 +1,6 @@
 //! Five-point similarity alignment onto the standard 112x112 ArcFace landmark template.
 
-use crate::image::Gray;
+use crate::image::{Gray, Rgb};
 
 pub const ALIGNED: usize = 112;
 
@@ -43,23 +43,56 @@ pub fn similarity(src: &[(f32, f32); 5], dst: &[(f32, f32); 5]) -> (f32, f32, f3
 
 /// Warp `img` so `landmarks` land on [`TEMPLATE`], producing a 112x112 crop.
 pub fn align(img: &Gray, landmarks: &[(f32, f32); 5]) -> Gray {
-    let (a, b, tx, ty) = similarity(landmarks, &TEMPLATE);
-    // Invert the similarity to sample source pixels for each destination pixel.
-    let det = a * a + b * b;
-    let (ia, ib) = (a / det, -b / det);
     let mut data = Vec::with_capacity(ALIGNED * ALIGNED);
-    for y in 0..ALIGNED {
-        for x in 0..ALIGNED {
-            let (u, v) = (x as f32 - tx, y as f32 - ty);
-            let sx = ia * u - ib * v;
-            let sy = ib * u + ia * v;
-            data.push(img.sample(sx, sy).round().clamp(0.0, 255.0) as u8);
-        }
-    }
+    warp(landmarks, |x, y| {
+        data.push(img.sample(x, y).round().clamp(0.0, 255.0) as u8);
+    });
     Gray {
         width: ALIGNED,
         height: ALIGNED,
         data,
+    }
+}
+
+/// The same for a color picture.
+pub fn align_rgb(img: &Rgb, landmarks: &[(f32, f32); 5]) -> Rgb {
+    let mut data = Vec::with_capacity(3 * ALIGNED * ALIGNED);
+    warp(landmarks, |x, y| {
+        let x = x.clamp(0.0, (img.width - 1) as f32);
+        let y = y.clamp(0.0, (img.height - 1) as f32);
+        let (x0, y0) = (x as usize, y as usize);
+        let (x1, y1) = ((x0 + 1).min(img.width - 1), (y0 + 1).min(img.height - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let corners = [
+            img.at(x0, y0),
+            img.at(x1, y0),
+            img.at(x0, y1),
+            img.at(x1, y1),
+        ];
+        for c in 0..3 {
+            let [a, b, d, e] = corners.map(|p| f32::from(p[c]));
+            let v = (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (d * (1.0 - fx) + e * fx) * fy;
+            data.push(v.round() as u8);
+        }
+    });
+    Rgb {
+        width: ALIGNED,
+        height: ALIGNED,
+        data,
+    }
+}
+
+/// Call `pixel` with the source position of every pixel of the aligned face, row by row.
+fn warp(landmarks: &[(f32, f32); 5], mut pixel: impl FnMut(f32, f32)) {
+    let (a, b, tx, ty) = similarity(landmarks, &TEMPLATE);
+    // Invert the similarity to sample source pixels for each destination pixel.
+    let det = a * a + b * b;
+    let (ia, ib) = (a / det, -b / det);
+    for y in 0..ALIGNED {
+        for x in 0..ALIGNED {
+            let (u, v) = (x as f32 - tx, y as f32 - ty);
+            pixel(ia * u - ib * v, ib * u + ia * v);
+        }
     }
 }
 

@@ -14,12 +14,17 @@ use std::ffi::{c_char, c_int};
 use std::panic::catch_unwind;
 use std::time::Duration;
 
-use ffi::{PAM_AUTH_ERR, PAM_IGNORE, PAM_SILENT, PAM_SUCCESS, PAM_UPDATE_AUTHTOK, Pam, PamHandle};
-use tess_proto::{DenyReason, Method, Request, Response, call_at};
+use ffi::{
+    PAM_AUTH_ERR, PAM_AUTHINFO_UNAVAIL, PAM_IGNORE, PAM_SILENT, PAM_SUCCESS, PAM_UPDATE_AUTHTOK,
+    Pam, PamHandle,
+};
+use tess_proto::{DenyReason, Method, Progress, Request, Response, Status, call_at, call_with};
 
 #[derive(Debug, Clone)]
 pub struct Options {
     pub face: bool,
+    /// Only face, for a service that runs next to the one asking for the PIN.
+    pub face_only: bool,
     pub socket: String,
     pub status_timeout: Duration,
     pub auth_timeout: Duration,
@@ -30,14 +35,16 @@ impl Options {
     pub fn parse(args: &[String]) -> Self {
         let mut o = Self {
             face: false,
+            face_only: false,
             socket: tess_proto::SOCKET_PATH.to_string(),
             status_timeout: Duration::from_secs(3),
             auth_timeout: Duration::from_secs(10),
-            face_timeout: Duration::from_secs(9),
+            face_timeout: Duration::from_secs(20),
         };
         for a in args {
             match a.split_once('=') {
                 None if a == "face" => o.face = true,
+                None if a == "face_only" => o.face_only = true,
                 Some(("socket", v)) => o.socket = v.to_string(),
                 Some(("timeout", v)) => {
                     if let Ok(s) = v.parse::<u64>() {
@@ -56,16 +63,75 @@ impl Options {
     }
 }
 
+/// Try face. `Err` holds the PAM result for a service that offers nothing else.
+fn face(pam: &Pam, opts: &Options, user: &str, status: &Status, silent: bool) -> Result<(), c_int> {
+    let tell = |text: &str| {
+        if !silent {
+            pam.info(text);
+        }
+    };
+    let Some(service) = pam.service().filter(|_| status.face_ready) else {
+        if opts.face_only && status.face_enrolled {
+            tell(
+                status
+                    .face_note
+                    .as_deref()
+                    .unwrap_or("face is not available"),
+            );
+        }
+        return Err(PAM_AUTHINFO_UNAVAIL);
+    };
+    let request = Request::Face {
+        user: user.into(),
+        service,
+    };
+    let answer = call_with(
+        &opts.socket,
+        &request,
+        opts.face_timeout,
+        &mut |p| match p {
+            Progress::Looking => tell("Looking for you"),
+            Progress::TurnHead => tell("Recognized. Turn your head to one side and hold"),
+            _ => {}
+        },
+    );
+    match answer {
+        Ok(Response::Authenticated { .. }) => Ok(()),
+        Ok(Response::Denied { reason, .. }) => {
+            tell(match reason {
+                DenyReason::FaceNoMatch => "Face not recognized",
+                DenyReason::FaceNotTurned => "Head turn not seen",
+                DenyReason::FaceNotSeen => "No face found",
+                DenyReason::FaceOutdated => "Your face needs to be set up again",
+                _ => "The camera is not available",
+            });
+            Err(match reason {
+                DenyReason::FaceNoMatch | DenyReason::FaceNotTurned | DenyReason::FaceNotSeen => {
+                    PAM_AUTH_ERR
+                }
+                _ => PAM_AUTHINFO_UNAVAIL,
+            })
+        }
+        _ => Err(PAM_AUTHINFO_UNAVAIL),
+    }
+}
+
 fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
+    // No other module follows in the face-only service, so there "ignore" could end up as success.
+    let skip = if opts.face_only {
+        PAM_AUTHINFO_UNAVAIL
+    } else {
+        PAM_IGNORE
+    };
     let Some(user) = pam.user() else {
-        return PAM_IGNORE;
+        return skip;
     };
     // A TPM PIN proves presence at this machine; it is not offered to remote logins.
     if pam
         .rhost()
         .is_some_and(|h| h != "localhost" && h != "::1" && h != "127.0.0.1")
     {
-        return PAM_IGNORE;
+        return skip;
     }
     let status = match call_at(
         &opts.socket,
@@ -76,23 +142,14 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
         opts.status_timeout,
     ) {
         Ok(Response::Status(s)) if s.enrolled => s,
-        _ => return PAM_IGNORE,
+        _ => return skip,
     };
 
-    if let Some(service) = pam.service().filter(|_| opts.face && status.face_ready) {
-        if !silent {
-            pam.info("Look at the camera, then turn your head a little");
-        }
-        let request = Request::Face {
-            user: user.clone(),
-            service,
-        };
-        match call_at(&opts.socket, &request, opts.face_timeout) {
-            Ok(Response::Authenticated { .. }) => return PAM_SUCCESS,
-            Ok(Response::Denied { message, .. }) if !silent => {
-                pam.info(&format!("Face: {message}"))
-            }
-            _ => {}
+    if opts.face || opts.face_only {
+        match face(pam, opts, &user, &status, silent) {
+            Ok(()) => return PAM_SUCCESS,
+            Err(result) if opts.face_only => return result,
+            Err(_) => {}
         }
     }
 
@@ -253,6 +310,6 @@ mod tests {
         assert!(o.face);
         assert_eq!(o.auth_timeout, Duration::from_secs(30));
         assert_eq!(o.socket, "/tmp/x");
-        assert!(!Options::parse(&[]).face);
+        assert!(!Options::parse(&[]).face && !o.face_only);
     }
 }

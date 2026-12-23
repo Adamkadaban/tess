@@ -14,6 +14,8 @@ pub const V4L2_MEMORY_MMAP: u32 = 1;
 
 /// `V4L2_PIX_FMT_GREY` — 8-bit greyscale, the Brio IR node's only discrete format.
 pub const V4L2_PIX_FMT_GREY: u32 = fourcc(b'G', b'R', b'E', b'Y');
+/// 8-bit YUV 4:2:2, the uncompressed color format nearly every webcam offers.
+pub const V4L2_PIX_FMT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
 
 /// Build a V4L2 fourcc the same way the `v4l2_fourcc` macro does.
 pub const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
@@ -182,13 +184,14 @@ pub fn enum_capture_pixelformats(fd: RawFd) -> io::Result<Vec<u32>> {
     Ok(formats)
 }
 
-/// Force the node to `width`x`height` `GREY` and return the dimensions the driver actually granted.
-pub fn set_grey_format(fd: RawFd, width: u32, height: u32) -> io::Result<(u32, u32)> {
+/// Force the node to `pixelformat` at about `width`x`height` and return the dimensions the driver
+/// actually granted.
+pub fn set_format(fd: RawFd, pixelformat: u32, width: u32, height: u32) -> io::Result<(u32, u32)> {
     let mut fmt = v4l2_format::zeroed(V4L2_BUF_TYPE_VIDEO_CAPTURE);
     let pix = v4l2_pix_format {
         width,
         height,
-        pixelformat: V4L2_PIX_FMT_GREY,
+        pixelformat,
         field: 1, // V4L2_FIELD_NONE
         ..Default::default()
     };
@@ -206,14 +209,14 @@ pub fn set_grey_format(fd: RawFd, width: u32, height: u32) -> io::Result<(u32, u
         let src = fmt.fmt.as_ptr() as *const v4l2_pix_format;
         src.read_unaligned()
     };
-    // V4L2 S_FMT may silently substitute a different pixelformat. This is the "force GREY" boundary,
-    // so reject anything else rather than let callers read non-GREY bytes as GREY.
-    if granted.pixelformat != V4L2_PIX_FMT_GREY {
+    // V4L2 S_FMT may silently substitute a different pixelformat, and callers would then read the bytes
+    // as something they are not.
+    if granted.pixelformat != pixelformat {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "driver granted pixelformat {:#010x}, not GREY ({:#010x})",
-                granted.pixelformat, V4L2_PIX_FMT_GREY
+                "driver granted pixelformat {:#010x}, not {pixelformat:#010x}",
+                granted.pixelformat
             ),
         ));
     }
