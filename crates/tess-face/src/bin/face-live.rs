@@ -112,7 +112,10 @@ fn attempt(
     if *stream.camera() != template.camera {
         bail!("this is not the camera you enrolled with");
     }
-    let mut trace = Trace::default();
+    let mut trace = Trace {
+        on_recognized: Some(|| println!("  Recognized. Turn your head a little to one side now.")),
+        ..Trace::default()
+    };
     let verdict = pipeline.verify_traced(stream.as_mut(), template, deadline, &mut trace)?;
     Ok((verdict, trace))
 }
@@ -155,6 +158,14 @@ fn describe(pipeline: &Pipeline, verdict: &Verdict, trace: &Trace) {
             .collect();
         println!("  frames skipped: {}", list.join(", "));
     }
+    if trace
+        .scan
+        .rejects
+        .get("overexposed")
+        .is_some_and(|n| *n > 5)
+    {
+        println!("  Your face is too bright for the camera. Moving back a little helps.");
+    }
 }
 
 fn record(shown: &str, verdict: &Verdict, trace: &Trace) -> Value {
@@ -171,6 +182,8 @@ fn record(shown: &str, verdict: &Verdict, trace: &Trace) -> Value {
         "turn_frames": trace.turn_frames,
         "nose_shift": trace.best_turn.map(|t| t.nose_shift),
         "roundness": trace.best_turn.map(|t| t.roundness),
+        "recognizing": trace.scan.notes,
+        "turning": trace.turn_notes,
     })
 }
 
@@ -200,7 +213,8 @@ fn main() -> anyhow::Result<()> {
         println!(
             "2. Enroll. Look at the camera and slowly move your head a little: closer, further,"
         );
-        println!("   slightly left, right, up and down. This takes up to 30 seconds.");
+        println!("   slightly left, right, up and down. It stops by itself once it has {SAMPLES}");
+        println!("   different views, often within seconds, and after 30 seconds at most.");
         if ask("   Press Enter to start. ")?.is_none() {
             return Ok(());
         }
@@ -214,11 +228,9 @@ fn main() -> anyhow::Result<()> {
 
     println!();
     println!(
-        "3. Unlock. Press Enter, look at the camera, then turn your head a little to one side"
+        "3. Unlock. Press Enter and look at the camera. When it says so, turn your head a little"
     );
-    println!(
-        "   and hold it for a moment. Aim for ten normal tries. To test something else, first"
-    );
+    println!("   to one side and hold it. Aim for ten normal tries. To test something else, first");
     println!("   type what it is (phone, photo, other person, glasses, dark room). q finishes.");
     let mut attempts: Vec<(String, bool, Value)> = Vec::new();
     while let Some(shown) = ask("\n> ")? {

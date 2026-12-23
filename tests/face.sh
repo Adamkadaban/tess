@@ -31,6 +31,7 @@ sudo cp -r "$SESS/genuine/$P-01" "$CAM/genuine"
 sudo cp -r "$SESS/genuine/$Q-01" "$CAM/impostor"
 for k in turn print_tilt; do sudo cp -r "$SESS/$k/$P" "$CAM/$k"; done
 sudo cp -r "$SESS/turn/$Q" "$CAM/impostor_turn"
+for k in turn print_tilt; do sudo python3 "$(dirname "$0")/../tools/mockir/flash.py" "$CAM/$k" "$CAM/flash_$k"; done
 for k in print_nir print_dye screen; do sudo cp -r "$SESS/$k/$P" "$CAM/$k"; done
 sudo cp -r "$SESS/empty/0003" "$CAM/empty"
 sudo mkdir -p "$CAM/wedged" && sudo mkfifo "$CAM/wedged/0000.pgm"
@@ -99,6 +100,10 @@ cam print_tilt
 check "a tilted infrared print does not" not face_login
 cam impostor_turn
 check "someone else turning their head does not" not face_login
+cam flash_turn
+check "turning the head signs in when the light flashes on every other frame" face_login
+cam flash_print_tilt
+check "a tilted infrared print still does not" not face_login
 
 say "face expires some time after the last PIN or password"
 configure passive 12

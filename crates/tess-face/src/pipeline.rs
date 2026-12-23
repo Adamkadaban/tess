@@ -17,8 +17,8 @@ use crate::{Error, Result};
 /// Similarity below which two frames are taken to show different people. Looser than the match
 /// threshold because glasses, or a turned head, lower similarity between frames of one person.
 const SAME_PERSON: f32 = 0.45;
-/// While waiting for a head turn, how many frames in a row may lack a usable face before the check
-/// starts over. Swapping a print for a real face takes longer than this.
+/// While waiting for a head turn, how many frames in a row may lack a usable face before the attempt
+/// fails. Swapping a print for a real face takes longer than this. See [`Tracking::missed`].
 const MAX_TRACK_GAP: usize = 2;
 /// Similarity above which an enrollment view adds nothing new.
 const SAME_VIEW: f32 = 0.98;
@@ -225,15 +225,34 @@ pub struct FrameResult {
     /// Brightness of a ring just outside the face relative to the face itself. A held-up print has
     /// bright paper there (paper reflects near-IR strongly); a real head has a dimmer background.
     pub surround_ratio: Option<f32>,
+    /// Share of the aligned face that is blown out to white.
+    pub saturated: Option<f32>,
     pub pad_live: Option<f32>,
     /// The aligned face, if every check passed.
     pub aligned: Option<Gray>,
     pub reject: Option<Reject>,
 }
 
+/// One frame of a verification, in numbers.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Note {
+    pub seconds: f32,
+    pub brightness: f32,
+    pub face_width: Option<f32>,
+    pub saturated: Option<f32>,
+    pub skipped: Option<String>,
+    /// While waiting for the head turn: likeness to the enrolled person, and how far it has turned.
+    pub similarity: Option<f32>,
+    pub nose_shift: Option<f32>,
+    pub roundness: Option<f32>,
+}
+
 /// What happened during one verification, in numbers. For tuning on real cameras.
 #[derive(Clone, Debug, Default)]
 pub struct Trace {
+    /// Called when the person has been recognized and should turn their head.
+    pub on_recognized: Option<fn()>,
+    pub turn_notes: Vec<Note>,
     pub scan: ScanOutcome,
     /// Scores per [`View`], once a picture was compared, and when.
     pub scores: Option<[f32; VIEWS.len()]>,
@@ -249,6 +268,7 @@ pub struct ScanOutcome {
     pub frames: usize,
     pub first_lit_at: Option<Duration>,
     pub rejects: BTreeMap<String, usize>,
+    pub notes: Vec<Note>,
     pub saw_warm: bool,
     pub saw_cold: bool,
     pub last_reject: Option<Reject>,
@@ -344,6 +364,27 @@ struct Tracking {
     front: [(f32, f32); 5],
     last: Detection,
     gap: usize,
+    /// The latest frame was taken without the infrared light.
+    dark: bool,
+}
+
+impl Tracking {
+    /// Note a frame without a usable face and return whether the face is lost. Some cameras, such as
+    /// the Logitech Brio, light only every other frame, so one dark frame after a lit one is normal.
+    fn missed(&mut self, lit: bool) -> bool {
+        let flash = !lit && !self.dark;
+        self.dark = !lit;
+        if !flash {
+            self.gap += 1;
+        }
+        self.gap > MAX_TRACK_GAP
+    }
+
+    fn seen(&mut self, face: Detection) {
+        self.last = face;
+        self.gap = 0;
+        self.dark = false;
+    }
 }
 
 pub struct Pipeline {
@@ -425,6 +466,7 @@ impl Pipeline {
             detection: None,
             emitter_delta: None,
             surround_ratio: None,
+            saturated: None,
             pad_live: None,
             aligned: None,
             reject: None,
@@ -450,6 +492,8 @@ impl Pipeline {
 
         let (roll, yaw) = pose(&det.landmarks);
         let aligned = align(frame, &det.landmarks);
+        let saturated = aligned.saturated_fraction();
+        r.saturated = Some(saturated);
         let reject = if det.width() < q.min_face_px {
             Some(Reject::Quality("face too small"))
         } else if det.score < q.min_score {
@@ -458,7 +502,7 @@ impl Pipeline {
             Some(Reject::Quality("look at the camera"))
         } else if aligned.laplacian_var() < q.min_sharpness {
             Some(Reject::Quality("too blurry"))
-        } else if aligned.saturated_fraction() > q.max_saturated {
+        } else if saturated > q.max_saturated {
             Some(Reject::Quality("overexposed"))
         } else if r.emitter_delta.is_some_and(|d| d < q.min_emitter_delta)
             || r.emitter_delta.is_none()
@@ -550,7 +594,11 @@ impl Pipeline {
             front: liveness::average(&average.fronts),
             last,
             gap: 0,
+            dark: false,
         };
+        if let Some(tell) = trace.on_recognized {
+            tell();
+        }
         // From here on every outcome but a match is a failed attempt, including a camera that is
         // unplugged halfway.
         self.await_turn(stream, template, tracking, deadline, trace)
@@ -620,14 +668,25 @@ impl Pipeline {
             if Instant::now() > deadline {
                 break;
             }
-            let face = self
-                .primary_face(&frame)?
-                .filter(|_| frame.mean() >= self.config.quality.warm_min_mean);
+            let mut note = Note {
+                seconds: stream.time().as_secs_f32(),
+                brightness: frame.mean(),
+                ..Note::default()
+            };
+            let lit = note.brightness >= self.config.quality.warm_min_mean;
+            let face = if lit {
+                self.primary_face(&frame)?
+            } else {
+                None
+            };
             let Some(face) = face else {
-                turned = None;
-                tracking.gap += 1;
-                if tracking.gap > MAX_TRACK_GAP {
+                note.skipped = Some(if lit { "no face" } else { "dark" }.into());
+                trace.turn_notes.push(note);
+                if tracking.missed(lit) {
                     return suspicious("lost sight of your face");
+                }
+                if tracking.gap > 0 {
+                    turned = None;
                 }
                 continue;
             };
@@ -635,11 +694,19 @@ impl Pipeline {
                 return suspicious("the face jumped");
             }
             // One recognizer is enough to notice another person, and keeps the view rate up.
-            let seen = self.recognizers[0].embed_aligned(&align(&frame, &face.landmarks))?;
-            if best_similarity(&seen, &template.galleries[0].embeddings) < SAME_PERSON {
+            let aligned = align(&frame, &face.landmarks);
+            let seen = self.recognizers[0].embed_aligned(&aligned)?;
+            let similarity = best_similarity(&seen, &template.galleries[0].embeddings);
+            let turn = liveness::turn(&tracking.front, &face.landmarks);
+            note.face_width = Some(face.width());
+            note.saturated = Some(aligned.saturated_fraction());
+            note.similarity = Some(similarity);
+            note.nose_shift = turn.map(|t| t.nose_shift);
+            note.roundness = turn.map(|t| t.roundness);
+            trace.turn_notes.push(note);
+            if similarity < SAME_PERSON {
                 return suspicious("the face changed");
             }
-            let turn = liveness::turn(&tracking.front, &face.landmarks);
             trace.turn_frames += 1;
             if let Some(t) = turn {
                 if trace.best_turn.is_none_or(|b| t.nose_shift > b.nose_shift) {
@@ -655,8 +722,7 @@ impl Pipeline {
             }) {
                 return Ok(Verdict::Match);
             }
-            tracking.last = face;
-            tracking.gap = 0;
+            tracking.seen(face);
         }
         // Counted as a failed attempt, or a print could be tried at any number of angles.
         suspicious("turn your head a little")
@@ -691,6 +757,14 @@ impl Pipeline {
             out.first_lit_at.get_or_insert_with(|| stream.time());
             out.saw_cold |= cold.is_some();
             let r = self.analyze(&frame, cold.as_ref())?;
+            out.notes.push(Note {
+                seconds: stream.time().as_secs_f32(),
+                brightness: frame.mean(),
+                face_width: r.detection.as_ref().map(Detection::width),
+                saturated: r.saturated,
+                skipped: r.reject.as_ref().map(ToString::to_string),
+                ..Note::default()
+            });
             match (r.detection, r.aligned) {
                 (Some(face), Some(aligned)) => {
                     if on_frame(index, &face, &aligned) {
@@ -894,6 +968,27 @@ model_id = "m"
 stranger_mean = [0.1, 0.1, 0.1, 0.1]
 stranger_spread = [0.2, 0.2, 0.2, 0.2]
 "#;
+
+    #[test]
+    fn a_light_that_flashes_every_other_frame_does_not_lose_the_face() {
+        let tracking = || Tracking {
+            front: [(0.0, 0.0); 5],
+            last: face(100.0, 80.0),
+            gap: 0,
+            dark: false,
+        };
+        let mut t = tracking();
+        for _ in 0..20 {
+            assert!(!t.missed(false));
+            assert_eq!(t.gap, 0);
+            t.seen(face(100.0, 80.0));
+        }
+        // Covering the lens, or a face that is gone from the lit frames, still ends the attempt.
+        let mut covered = tracking();
+        assert_eq!((0..9).position(|_| covered.missed(false)), Some(3));
+        let mut gone = tracking();
+        assert_eq!((0..9).position(|i| gone.missed(i % 2 == 0)), Some(4));
+    }
 
     #[test]
     fn face_is_lock_screen_only_and_asks_for_a_turn_by_default() {

@@ -109,3 +109,9 @@ third of the time. `crates/tess-face/src/pipeline.rs` (`View`), `docs/face-evalu
 ## 2026-12-22: "items survive rekey" failed once
 **Resolution:** gnome-keyring-daemon crashed on its own assertion when a D-Bus client left mid-request.
 The items were safe on disk under the new secret; `tests/e2e.sh` now crashes it on purpose to prove it.
+
+## 2026-12-23: a real Logitech Brio was recognized but never accepted
+**Resolution:** it lights only every other frame. The head-turn check counted each dark frame as a
+missing face, which also restarted the hold, so no turn could pass; with frames dropped on top it gave
+up after a second. One dark frame after a lit one is now ignored (`Tracking::missed` in `pipeline.rs`).
+The simulated camera stayed lit; `tools/mockir/flash.py` makes sessions flash.

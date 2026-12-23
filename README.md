@@ -130,7 +130,7 @@ On it:
 
     ./deploy/install.sh
     tests/e2e.sh        # 53 checks: enrollment, PIN and password sign-in, lockout handling, recovery
-    tests/face.sh SESSIONS MODELS   # 44 checks through PAM with a mock IR camera
+    tests/face.sh SESSIONS MODELS   # 46 checks through PAM with a mock IR camera
     tests/camera.sh SESSIONS        # 13 checks with a software USB IR camera (needs linux-image-amd64)
     tests/guard.sh      # 42 checks: arms the guard, root denied (each with a control), sign-in works
     tests/reboot.sh     # after a reboot with the guard enabled
