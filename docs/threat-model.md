@@ -140,9 +140,15 @@ Face is a **re-authentication convenience**, not a credential:
   This stops a plugged-in device that plays back an infrared recording (CVE-2021-34466 on Windows).
   Someone who has learned the camera's USB serial number can build a device that copies it. A camera
   without a serial number is only tied to its model and USB port.
-- In the mock evaluation no other person was accepted in two million attempts, from 197 people. See
-  `docs/face-evaluation.md` for what that does and does not show. Close relatives are more likely
+- In the mock evaluation about 1 in 345,000 attempts by another person was accepted, from 197 people.
+  See `docs/face-evaluation.md` for what that does and does not show. Close relatives are more likely
   to pass.
+- The models and all of this code are public, so an attacker can compute a disguise against them. Ones
+  that cover a single part of the face rarely work. Glasses together with a mouth mask succeeded in
+  about a third of simulated cases, and a picture covering the whole face nearly always matches, which
+  leaves only the head turn in the way. **Do not enable face if someone with a photo of you, time, and
+  access to your locked computer is a threat you worry about.** The PIN, checked by the TPM, does not
+  depend on any of this.
 - Windows Hello's face path runs inside VBS with a protected camera link (Enhanced Sign-in
   Security). External cameras such as the Logitech Brio are excluded from that even on Windows.
   On Linux the camera frames and the matcher run in ordinary root userspace.

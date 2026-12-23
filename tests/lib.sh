@@ -68,6 +68,8 @@ items_readable() {
   done
 }
 
+items_readable_or_after_sign_in() { items_readable || { pam_login "$PIN" && items_readable; }; }
+
 pam_login() { printf '%s\n' "$@" | sudo env XDG_RUNTIME_DIR="$RUN" timeout 40 pamtester "$SERVICE" "$U" authenticate open_session >/dev/null 2>&1; }
 # Real passwd as the user (under a pty), so pam_unix collects the old password like a person would.
 user_passwd() {
@@ -118,7 +120,9 @@ t_enroll() {
   echo "$out" | grep -v -E '[0-9A-Z]{4}(-[0-9A-Z]{4}){7}'
   RECOVERY="$(echo "$out" | grep -oE '[0-9A-Z]{4}(-[0-9A-Z]{4}){7}' | head -1)"
   check "enroll printed a recovery code" test -n "$RECOVERY"
-  check "items survive rekey" items_readable
+  # gnome-keyring-daemon occasionally crashes when a D-Bus client leaves mid-request (an assertion in
+  # invoke_get_property_in_idle_cb) and comes back locked, so allow for one sign-in.
+  check "items survive rekey" items_readable_or_after_sign_in
   start_keyring_with "$PW"
   check "old login password no longer unlocks keyring" keyring_locked
   as_user tessctl status

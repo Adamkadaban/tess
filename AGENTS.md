@@ -31,6 +31,8 @@ Crates: `tess-tpm` (sealing), `tess-proto` (socket protocol), `tessd` (root daem
 - Face never releases `K` and is only offered after a PIN/password sign-in this boot.
 - Face is lock screen only by default, enrolling it needs the PIN or password, and only the enrolled
   camera is accepted. Do not weaken these for convenience.
+- Assume attackers have the code and the models. Never rely on something in the repository staying
+  secret, and never describe face as proof against a prepared attacker.
 - `face-eval` on mock data touches no TPM, PAM, or camera and may run anywhere. The test VM is
   burstable and becomes very slow once its CPU credits run out.
 - Do not copy code from GPL projects (for example GunduLabs/gaze); learning interface facts is fine.

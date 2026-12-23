@@ -34,6 +34,9 @@ pub struct FaceConfig {
     /// strangers score. Different models are fooled by different people, so together they separate
     /// people far better than any one of them.
     pub threshold: f32,
+    /// The same, for the face with its forehead, eyes, or mouth hidden (see [`View`]). All three must
+    /// pass.
+    pub part_threshold: f32,
     #[serde(rename = "recognizer")]
     pub recognizers: Vec<RecognizerConfig>,
     #[serde(default)]
@@ -67,9 +70,44 @@ pub struct RecognizerConfig {
     pub norm: PixelNorm,
     /// Identifies the embedding space; templates from another model are refused.
     pub model_id: String,
-    /// Mean and standard deviation of the cosine similarity between different people.
-    pub stranger_mean: f32,
-    pub stranger_spread: f32,
+    /// Mean and standard deviation of the cosine similarity between different people, for each
+    /// [`View`] in order.
+    pub stranger_mean: [f32; VIEWS.len()],
+    pub stranger_spread: [f32; VIEWS.len()],
+}
+
+/// What the recognizers get to see of an aligned face.
+///
+/// The recognizers are public, so patterned glasses or a sticker can be computed that make a stranger
+/// score as the enrolled person. Whatever such a pattern does within one band of the face, it cannot
+/// change the view that hides that band, where the wearer is just a stranger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Whole,
+    NoForehead,
+    NoEyes,
+    NoMouth,
+}
+
+pub const VIEWS: [View; 4] = [View::Whole, View::NoForehead, View::NoEyes, View::NoMouth];
+
+impl View {
+    /// Rows of the aligned face that are blanked. Together the bands cover all of it.
+    fn hidden(self) -> std::ops::Range<usize> {
+        match self {
+            Self::Whole => 0..0,
+            Self::NoForehead => 0..38,
+            Self::NoEyes => 38..68,
+            Self::NoMouth => 68..ALIGNED,
+        }
+    }
+
+    fn of(self, aligned: &Gray) -> Gray {
+        let rows = self.hidden();
+        let mut seen = aligned.clone();
+        seen.data[rows.start * ALIGNED..rows.end * ALIGNED].fill(127);
+        seen
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,14 +185,14 @@ pub struct Template {
     pub galleries: Vec<Gallery>,
 }
 
-/// One recognizer's view of the enrolled person.
+/// The enrolled person as one recognizer sees them in one [`View`].
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Gallery {
     pub model_id: String,
     pub embeddings: Vec<Vec<f32>>,
 }
 
-/// One embedding per configured recognizer.
+/// One embedding per view and recognizer: every recognizer for the first view, then the next view.
 pub type Embeddings = Vec<Vec<f32>>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -293,7 +331,11 @@ impl Pipeline {
                 "at least one [[recognizer]] is needed".into(),
             ));
         }
-        if config.recognizers.iter().any(|m| m.stranger_spread <= 0.0) {
+        if config
+            .recognizers
+            .iter()
+            .any(|m| m.stranger_spread.iter().any(|s| *s <= 0.0))
+        {
             return Err(Error::Config("stranger_spread must be positive".into()));
         }
         let mut detector = Detector::load(&config.detector, config.detector_size)?;
@@ -317,10 +359,21 @@ impl Pipeline {
     }
 
     fn embed(&self, aligned: &Gray) -> Result<Embeddings> {
-        self.recognizers
+        let views = VIEWS.map(|v| v.of(aligned));
+        views
             .iter()
-            .map(|r| r.embed_aligned(aligned))
+            .flat_map(|seen| self.recognizers.iter().map(|r| r.embed_aligned(seen)))
             .collect()
+    }
+
+    /// Identifies what each embedding is, so templates made any other way are refused.
+    fn gallery_ids(&self) -> impl Iterator<Item = String> {
+        VIEWS.iter().flat_map(|v| {
+            self.config
+                .recognizers
+                .iter()
+                .map(move |r| format!("{}/{v:?}", r.model_id))
+        })
     }
 
     pub fn detector(&self) -> &Detector {
@@ -414,8 +467,10 @@ impl Pipeline {
         template: &Template,
         deadline: Instant,
     ) -> Result<Verdict> {
-        let configured = self.config.recognizers.iter().map(|r| &r.model_id);
-        if !configured.eq(template.galleries.iter().map(|g| &g.model_id)) {
+        if !self
+            .gallery_ids()
+            .eq(template.galleries.iter().map(|g| g.model_id.clone()))
+        {
             return Err(Error::Template(
                 "enrolled with different recognition models; enroll again".into(),
             ));
@@ -430,8 +485,7 @@ impl Pipeline {
         ) else {
             return Ok(outcome.verdict());
         };
-        let score = self.score(&similarities(&self.embed(&average.picture())?, template));
-        if score.is_nan() || score < self.config.threshold {
+        if !self.accepts(&similarities(&self.embed(&average.picture())?, template)) {
             return Ok(Verdict::NoMatch);
         }
         if self.config.liveness == Liveness::Passive {
@@ -452,15 +506,23 @@ impl Pipeline {
             })
     }
 
-    /// How far the similarities are above a stranger's, averaged over the recognizers.
-    pub fn score(&self, similarities: &[f32]) -> f32 {
+    /// For each [`View`], how far the similarities are above a stranger's, averaged over the
+    /// recognizers.
+    pub fn scores(&self, similarities: &[f32]) -> [f32; VIEWS.len()] {
         let models = &self.config.recognizers;
-        similarities
-            .iter()
-            .zip(models)
-            .map(|(s, m)| (s - m.stranger_mean) / m.stranger_spread)
-            .sum::<f32>()
-            / models.len() as f32
+        std::array::from_fn(|v| {
+            similarities[v * models.len()..][..models.len()]
+                .iter()
+                .zip(models)
+                .map(|(s, m)| (s - m.stranger_mean[v]) / m.stranger_spread[v])
+                .sum::<f32>()
+                / models.len() as f32
+        })
+    }
+
+    pub fn accepts(&self, similarities: &[f32]) -> bool {
+        let [whole, parts @ ..] = self.scores(similarities);
+        whole >= self.config.threshold && parts.iter().all(|p| *p >= self.config.part_threshold)
     }
 
     /// The first complete average picture in a stream and the frame that completed it, exactly as
@@ -632,12 +694,10 @@ impl Pipeline {
             )));
         }
         let galleries = self
-            .config
-            .recognizers
-            .iter()
+            .gallery_ids()
             .enumerate()
-            .map(|(i, r)| Gallery {
-                model_id: r.model_id.clone(),
+            .map(|(i, model_id)| Gallery {
+                model_id,
                 embeddings: views.iter().map(|v| v[i].clone()).collect(),
             })
             .collect();
@@ -704,6 +764,17 @@ mod tests {
     }
 
     #[test]
+    fn every_part_of_the_face_is_hidden_in_exactly_one_view() {
+        let face = Gray::filled(ALIGNED, ALIGNED, 200);
+        assert_eq!(View::Whole.of(&face), face);
+        let views = VIEWS.map(|v| v.of(&face));
+        for row in 0..ALIGNED {
+            let hidden = views.iter().filter(|v| v.at(5, row) == 127).count();
+            assert_eq!(hidden, 1, "row {row}");
+        }
+    }
+
+    #[test]
     fn averaging_starts_over_when_the_face_jumps() {
         let shade = |v| Gray::filled(ALIGNED, ALIGNED, v);
         let mut a = Average::new();
@@ -745,12 +816,13 @@ mod tests {
     const CONFIG: &str = r#"camera = "mock:/x"
 detector = "/d"
 threshold = 3.5
+part_threshold = 2.0
 [[recognizer]]
 path = "/r"
 norm = "raw"
 model_id = "m"
-stranger_mean = 0.1
-stranger_spread = 0.2
+stranger_mean = [0.1, 0.1, 0.1, 0.1]
+stranger_spread = [0.2, 0.2, 0.2, 0.2]
 "#;
 
     #[test]

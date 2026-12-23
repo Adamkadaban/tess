@@ -94,6 +94,10 @@ then turn your head a little to show you are not a photo. It works once you have
 PIN or password since the last restart and within the last 72 hours, only with the camera you enrolled
 with, and it never releases the keyring secret on its own.
 
+Face is a convenience, weaker than the PIN. Someone with a photo of you and enough preparation may be
+able to fool it, as `docs/face-evaluation.md` measures. It is off until you set it up; leave it off if
+that worries you.
+
 `/etc/tess/face.toml` has switches for the head turn, the time limit, and which services may use face.
 Leave `sudo` out: any program running as you could then get root whenever you are at your desk.
 
@@ -122,7 +126,7 @@ own computer. `deploy/azure/provision.sh` creates a Debian 13 Trusted Launch VM 
 On it:
 
     ./deploy/install.sh
-    tests/e2e.sh        # 51 checks: enrollment, PIN and password sign-in, lockout handling, recovery
+    tests/e2e.sh        # 53 checks: enrollment, PIN and password sign-in, lockout handling, recovery
     tests/face.sh SESSIONS MODELS   # 44 checks through PAM with a mock IR camera
     tests/camera.sh SESSIONS        # 13 checks with a software USB IR camera (needs linux-image-amd64)
     tests/guard.sh      # 42 checks: arms the guard, root denied (each with a control), sign-in works

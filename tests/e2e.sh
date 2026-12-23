@@ -136,6 +136,15 @@ t_daemon_hung() {
   sudo kill -CONT "$pid"
 }
 
+t_keyring_crash() {
+  say "saved passwords survive the keyring daemon crashing"
+  sudo pkill -ABRT -u "$U" -f gnome-keyring-daemon
+  sleep 0.5
+  start_keyring_locked
+  check "PIN sign-in after the crash" pam_login "$PIN"
+  check "every item is still there" items_readable
+}
+
 t_starts_at_once() {
   say "PIN sign-in does not wait for the face models"
   sudo systemctl restart tessd
@@ -171,6 +180,7 @@ t_unenroll() {
 
 setup
 t_enroll
+t_keyring_crash
 t_pin_login
 t_password_login
 t_wrong_pin

@@ -100,3 +100,12 @@ it. A USB/IP device in Python with a bulk endpoint works with `uvcvideo`. `tools
 ## 2026-12-22: tessd answered late after starting
 **Resolution:** it loaded the face models before binding its socket, which grew noticeable with three
 recognizers. It now listens first and loads them in a thread. `crates/tessd/src/main.rs`.
+
+## 2026-12-22: disguises computed against the public models
+**Resolution:** a patterned eye band matched in 14% of cases within five tries. Three more comparisons,
+each with one band of the face blanked out, bring that to 0.5%. Covering two bands still works about a
+third of the time. `crates/tess-face/src/pipeline.rs` (`View`), `docs/face-evaluation.md`.
+
+## 2026-12-22: "items survive rekey" failed once
+**Resolution:** gnome-keyring-daemon crashed on its own assertion when a D-Bus client left mid-request.
+The items were safe on disk under the new secret; `tests/e2e.sh` now crashes it on purpose to prove it.

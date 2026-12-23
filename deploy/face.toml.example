@@ -20,27 +20,31 @@ pad_model = "/usr/share/tess/models/flir.onnx"
 pad_threshold = 0.5
 
 # How far above a stranger's typical similarity the face must score, averaged over the recognizers
-# and measured in standard deviations. See docs/face-evaluation.md before lowering it.
-threshold = 3.7
+# and measured in standard deviations. part_threshold applies when the forehead, the eyes, or the
+# mouth is hidden, which defeats patterned glasses and stickers made to fool the recognizers. See
+# docs/face-evaluation.md before lowering either.
+threshold = 3.6
+part_threshold = 1.5
 
-# stranger_mean and stranger_spread describe the cosine similarity between different people.
+# The cosine similarity between different people: whole face, then with the forehead, eyes, and mouth
+# hidden.
 [[recognizer]]
 path = "/usr/share/tess/models/edgeface_s.onnx"
 norm = "symmetric"
 model_id = "edgeface_s_gamma_05"
-stranger_mean = 0.2427
-stranger_spread = 0.1170
+stranger_mean = [0.2427, 0.2703, 0.3044, 0.3618]
+stranger_spread = [0.1170, 0.1244, 0.1248, 0.1379]
 
 [[recognizer]]
 path = "/usr/share/tess/models/sface.onnx"
 norm = "raw"
 model_id = "sface_2021dec"
-stranger_mean = 0.2724
-stranger_spread = 0.1108
+stranger_mean = [0.2724, 0.3530, 0.4054, 0.3335]
+stranger_spread = [0.1108, 0.1171, 0.1209, 0.1188]
 
 [[recognizer]]
 path = "/usr/share/tess/models/frir.onnx"
 norm = "symmetric"
 model_id = "frir"
-stranger_mean = 0.2521
-stranger_spread = 0.0888
+stranger_mean = [0.2521, 0.3909, 0.4450, 0.4503]
+stranger_spread = [0.0888, 0.0905, 0.0925, 0.0903]

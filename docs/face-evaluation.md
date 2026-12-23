@@ -48,33 +48,60 @@ cannot tell them apart (98 of 108 attempts accepted), as Windows Hello also warn
 3. Each similarity is expressed as standard deviations above what strangers score, and the three are
    averaged. The models are fooled by different people, so this separates people better than any
    single model or than requiring each model to agree.
-4. The score must reach **3.7**. There is one comparison per attempt. The first version compared
+4. The score must reach **3.6**. There is one comparison per attempt. The first version compared
    after 3, 4 and 5 frames, which gave an impostor several chances.
+5. The same is done three more times with the forehead, the eyes, or the mouth and jaw blanked out.
+   Each of these must reach **1.5**. See "Attackers who have the models" below.
 
 ## Strangers and the right person
 
-The model constants and the threshold were fixed on one rendering of the data (230,484 stranger
-attempts, highest stranger score 3.46). Then nine new renderings, with different photos, distances,
-noise and head motion, were scored once:
+The model constants come from one rendering of the data. The two limits were then chosen on three new
+renderings, and measured once on three more, with different photos, distances, noise and head motion:
 
-- strangers accepted: **0 of 2,071,236** (highest score 3.66)
+- strangers accepted: **2 of 690,477**, about 1 in 345,000 (95% confidence: below 1 in 109,000)
 - the right person accepted on the first try: **95.5%**, about 1.2 seconds after the camera starts
 - enrollments that failed: 1 of 197 people
 
-The previous version (EdgeFace-S alone at 0.66) accepted 2.0e-4, so it would have let in about 400.
+On nine older renderings the whole-face score alone reached 3.6 for 2 of 2,071,236 stranger attempts.
+The extra checks can only lower that.
+
+The first version (EdgeFace-S alone at 0.66) accepted about 1 in 5,000.
 
 Microsoft requires a false accept rate below 1 in 100,000 and a true accept rate above 95% for
 Windows Hello face, and suggests 2.5 million comparisons to claim the former with 96% confidence.
 These results are consistent with that bar, with three limits that matter:
 
-- The two million attempts come from 197 people, so they are not independent. What is really tested
-  is about 19,300 pairs of people, none of whom could pass as each other.
+- The attempts come from 197 people, so they are not independent. What is really tested is about
+  19,300 pairs of people.
 - The people are mostly from one region and one age group. False accepts are more common between
   people who look alike, including close relatives.
 - Nearly every person was photographed in one sitting. Day-to-day change will lower the 95.5%.
 
-A different threshold trades one for the other (same nine renderings): 3.5 gives 5 strangers and
-96.4%; 3.9 gives none and 94.4%.
+## Attackers who have the models
+
+The three recognizers were public long before tess, and so is everything else here. Anyone can compute
+a pattern that makes a stranger score as you, given a photo of you. Nothing in the code can be kept
+secret to prevent that, so the question is how much it helps.
+
+We attacked tess with complete knowledge of it: gradients through all three models, starting from the
+victim's own infrared photo, trained to survive small movement, lighting and noise, and aimed at every
+check at once. 48 pairs of people; success within the five attempts allowed:
+
+- patterned glasses frames: 0%
+- mask over mouth and jaw: 0%
+- sticker on the forehead: 2.1%
+- goggles or a band over the eyes: **0.5%**, down from 14% without the blanked-out checks
+- **glasses and a mouth mask together: 35.5%**, against 42.5% without them
+- the whole face covered with a picture of the victim: close to 100%, as expected
+
+The blanked-out checks work because a pattern within one band cannot influence the check that does not
+see that band: there the wearer is only a stranger, and 3 to 4% of strangers pass one such check by
+natural resemblance. They hardly help once two bands are covered.
+
+This was done on aligned pictures. A real attack also has to survive printing in infrared-visible ink
+and the head turn, which makes it harder, but we have not measured by how much. Treat face as something
+a prepared attacker with a photo of you and time at your lock screen may defeat. That is why it never
+releases the keyring secret, works only after a PIN, and stops after five failures.
 
 ## Pictures instead of a person
 

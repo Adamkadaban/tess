@@ -352,7 +352,7 @@ fn sessions(args: &[String]) -> anyhow::Result<()> {
                 continue;
             };
             let sims = similarities(embeddings, template);
-            if pipeline.score(&sims) >= cfg.threshold {
+            if pipeline.accepts(&sims) {
                 row.1 += 1;
                 if label == "genuine" {
                     seconds.push(*at as f32 / 30.0);
