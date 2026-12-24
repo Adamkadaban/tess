@@ -2,7 +2,7 @@
 //! enrolled user present and live right now", and tessd consults it only after a PIN or password
 //! sign-in this boot.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 pub use tess_face::Template as FaceTemplate;
 use tess_face::pipeline::{Event, Trace};
-use tess_face::{Ask, Camera, Halt, Pipeline, Verdict};
+use tess_face::{Ask, Camera, FaceConfig, Halt, Pipeline, Verdict};
 use tess_proto::Progress;
 
 pub const CONFIG_PATH: &str = "/etc/tess/face.toml";
@@ -49,12 +49,16 @@ pub struct Client<'a> {
 /// When face may be used, from the configuration file.
 #[derive(Clone, Debug)]
 pub struct FacePolicy {
+    pub camera: String,
+    pub models: Vec<PathBuf>,
     pub services: Vec<String>,
     pub reauth_after: Duration,
 }
 
 pub trait FaceEngine: Send {
     fn policy(&self) -> FacePolicy;
+    /// Load what the first use would otherwise wait for.
+    fn warm_up(&mut self) -> Result<(), FaceError>;
     fn enroll(
         &mut self,
         samples: u32,
@@ -107,8 +111,19 @@ fn report(event: Event, pictures: bool, send: &mut dyn FnMut(Progress, &[u8])) {
 }
 
 pub struct TessFace {
-    pipeline: Pipeline,
+    config: FaceConfig,
     camera: Box<dyn Camera>,
+    /// Loaded on first use: most computers have no infrared camera, and the models take 150 MB.
+    pipeline: Option<Pipeline>,
+}
+
+impl FacePolicy {
+    /// Whether this computer can use face: the models are installed and there is an infrared camera, or
+    /// a recording to stand in for one.
+    pub fn usable_here(&self) -> bool {
+        self.models.iter().all(|m| m.exists())
+            && (!self.camera.starts_with("v4l2:") || tess_face::v4l2::find_grey_node().is_some())
+    }
 }
 
 impl TessFace {
@@ -120,18 +135,37 @@ impl TessFace {
         let config = tess_face::load_config(path)?;
         let camera = tess_face::open_camera(&config)?;
         Ok(Some(Self {
-            pipeline: Pipeline::load(config)?,
+            config,
             camera,
+            pipeline: None,
         }))
+    }
+
+    fn parts(&mut self) -> Result<(&Pipeline, &mut dyn Camera), FaceError> {
+        if self.pipeline.is_none() {
+            let loaded = Pipeline::load(self.config.clone())
+                .map_err(|e| FaceError::Unavailable(e.to_string()))?;
+            self.pipeline = Some(loaded);
+        }
+        Ok((
+            self.pipeline.as_ref().expect("just loaded"),
+            self.camera.as_mut(),
+        ))
     }
 }
 
 impl FaceEngine for TessFace {
     fn policy(&self) -> FacePolicy {
         FacePolicy {
-            services: self.pipeline.config.services.clone(),
-            reauth_after: Duration::from_secs(self.pipeline.config.reauth_after_secs),
+            camera: self.config.camera.clone(),
+            models: self.config.model_files(),
+            services: self.config.services.clone(),
+            reauth_after: Duration::from_secs(self.config.reauth_after_secs),
         }
+    }
+
+    fn warm_up(&mut self) -> Result<(), FaceError> {
+        self.parts().map(|_| ())
     }
 
     fn enroll(
@@ -140,13 +174,11 @@ impl FaceEngine for TessFace {
         pictures: bool,
         client: Client,
     ) -> Result<FaceTemplate, FaceError> {
-        self.pipeline
-            .enroll(
-                self.camera.as_mut(),
-                samples as usize,
-                client.halt,
-                &mut |e| report(e, pictures, client.report),
-            )
+        let (pipeline, camera) = self.parts()?;
+        pipeline
+            .enroll(camera, samples as usize, client.halt, &mut |e| {
+                report(e, pictures, client.report)
+            })
             .map_err(|e| FaceError::NotSeen(e.to_string()))
     }
 
@@ -161,13 +193,10 @@ impl FaceEngine for TessFace {
             halt: client.halt,
         };
         (client.report)(Progress::Looking, &[]);
-        match self.pipeline.check(
-            self.camera.as_mut(),
-            template,
-            &ask,
-            &mut Trace::default(),
-            &mut |e| report(e, false, client.report),
-        ) {
+        let (pipeline, camera) = self.parts()?;
+        match pipeline.check(camera, template, &ask, &mut Trace::default(), &mut |e| {
+            report(e, false, client.report)
+        }) {
             Ok(Verdict::Match) => Ok(()),
             Ok(Verdict::NoMatch) => Err(FaceError::NoMatch("face did not match".into())),
             Ok(Verdict::Suspicious { reason }) if reason == tess_face::pipeline::NOT_TURNED => {

@@ -58,6 +58,13 @@ impl Store {
         self.dir.join(format!("{uid}.json"))
     }
 
+    pub fn anyone_uses_face(&self) -> bool {
+        let users = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        users
+            .filter_map(|f| f.file_name().to_str()?.strip_suffix(".json")?.parse().ok())
+            .any(|uid| matches!(self.load(uid), Ok(Some(s)) if s.face.is_some()))
+    }
+
     pub fn load(&self, uid: u32) -> anyhow::Result<Option<UserState>> {
         match fs::read(self.path(uid)) {
             Ok(bytes) => {

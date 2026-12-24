@@ -52,6 +52,16 @@ enum Cmd {
         /// Unenroll even if no gnome-keyring is running (the keyring is not re-keyed).
         #[arg(long)]
         no_keyring: bool,
+        /// Ask for the PIN as well, for when an administrator changed the login password.
+        #[arg(long)]
+        with_pin: bool,
+    },
+    /// The recovery code is lost and nothing else opens the login keyring: remove tess, put the
+    /// unreadable keyring aside, and begin with an empty one. Saved passwords are lost.
+    StartOver {
+        /// Do it even though the right PIN could still open the keyring, or the TPM does not answer.
+        #[arg(long)]
+        give_up_passwords: bool,
     },
     /// Biometric re-authentication.
     Face {
@@ -169,19 +179,25 @@ fn main() -> anyhow::Result<()> {
             println!("Recovered: PIN and password re-bound to the current boot state.");
             Ok(())
         }
-        Cmd::Unenroll { no_keyring } => {
+        Cmd::Unenroll {
+            no_keyring,
+            with_pin,
+        } => {
             let password = input.secret("Login password: ")?;
+            let pin = with_pin.then(|| input.secret("PIN: ")).transpose()?;
             expect_ok(call(
                 &Request::Unenroll {
                     user,
                     password,
                     no_keyring,
+                    pin,
                 },
                 TIMEOUT,
             )?)?;
             println!("Unenrolled. The login keyring uses your login password again.");
             Ok(())
         }
+        Cmd::StartOver { give_up_passwords } => start_over(user, &input, give_up_passwords),
         Cmd::Face {
             cmd: FaceCmd::Enroll { samples },
         } => {
@@ -275,7 +291,7 @@ fn status(user: &str, json: bool) -> anyhow::Result<()> {
             if s.boot_state_ok {
                 "matches enrollment"
             } else {
-                "CHANGED (run `tessctl recover`)"
+                "CHANGED (run `tessctl recover`, or `tessctl start-over` without the code)"
             }
         );
         println!("PIN usable now:  {}", s.pin_available);
@@ -291,6 +307,35 @@ fn status(user: &str, json: bool) -> anyhow::Result<()> {
         );
     }
     println!("TPM failures:    {}/{}", s.tpm_failures, s.tpm_max_failures);
+    Ok(())
+}
+
+fn start_over(user: String, input: &Input, give_up_passwords: bool) -> anyhow::Result<()> {
+    let home = nix::unistd::User::from_name(&user)?
+        .context("no such user")?
+        .dir;
+    println!("This gives up the passwords saved in {user}'s login keyring.");
+    let password = input.secret("Login password: ")?;
+    expect_ok(call(
+        &Request::StartOver {
+            user,
+            password,
+            give_up_passwords,
+        },
+        TIMEOUT,
+    )?)?;
+    let keyring = home.join(".local/share/keyrings/login.keyring");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let aside = keyring.with_extension(format!("unreadable-{}", now.as_secs()));
+    match std::fs::rename(&keyring, &aside) {
+        Ok(()) => println!("The old keyring is now {}.", aside.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("tess is off, but move {} away", keyring.display()));
+        }
+    }
+    println!("Sign out and back in with your password to get a new, empty keyring.");
     Ok(())
 }
 

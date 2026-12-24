@@ -5,8 +5,9 @@ After=tpm2.target
 Wants=tpm2.target
 
 [Service]
-Type=simple
+Type=notify
 ExecStart=/usr/libexec/tess/tessd
+TimeoutStartSec=15
 Restart=on-failure
 RestartSec=1
 

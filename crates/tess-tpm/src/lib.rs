@@ -46,6 +46,11 @@ pub enum Error {
     BootStateChanged,
     #[error("storage primary Name differs from enrollment (different TPM or bus interposer)")]
     PrimaryMismatch,
+    #[error(
+        "the TPM has an owner password, set by another operating system or an administrator; tess needs \
+         it to be empty"
+    )]
+    OwnerPassword,
     #[error("invalid sealed blob: {0}")]
     Blob(String),
     #[error("TPM error during {op}: {detail}")]
@@ -443,7 +448,12 @@ fn create_primary(ctx: &mut Context) -> Result<KeyHandle> {
         ctx.create_primary(Hierarchy::Owner, public, None, None, None, None)
     })
     .map(|r| r.key_handle)
-    .map_err(tpm_err("CreatePrimary"))
+    .map_err(|e| match rc_kind(&e) {
+        Some(Tss2ResponseCodeKind::BadAuth | Tss2ResponseCodeKind::AuthFail) => {
+            Error::OwnerPassword
+        }
+        _ => tpm_err("CreatePrimary")(e),
+    })
 }
 
 /// No `noDA`: wrong authValues count toward the TPM's dictionary-attack lockout.

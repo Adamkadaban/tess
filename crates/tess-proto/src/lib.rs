@@ -71,6 +71,18 @@ pub enum Request {
         password: Secret,
         #[serde(default)]
         no_keyring: bool,
+        /// Release the keyring secret with the PIN, for when the password was changed outside tess.
+        #[serde(default)]
+        pin: Option<Secret>,
+    },
+    /// Forget everything when neither PIN nor password can release the keyring secret and the recovery
+    /// code is lost. The login keyring stays encrypted for good.
+    StartOver {
+        user: String,
+        password: Secret,
+        /// Also do it if the right PIN would still open the keyring, or the TPM cannot be asked.
+        #[serde(default)]
+        give_up_passwords: bool,
     },
     /// `token` is the PIN or login password: an unlocked session alone must not be enough to add
     /// another person's face.
@@ -189,6 +201,7 @@ pub struct Status {
     pub enrolled: bool,
     pub committed: bool,
     pub pcrs: Vec<u8>,
+    /// Same boot state and same TPM as at enrollment.
     pub boot_state_ok: bool,
     pub tpm_failures: u32,
     pub tpm_max_failures: u32,
@@ -200,7 +213,7 @@ pub struct Status {
     /// Why not, in words for the user.
     #[serde(default)]
     pub face_note: Option<String>,
-    /// This computer is set up for face at all.
+    /// This computer has what face needs. Looked up only without a `service`, because it opens cameras.
     #[serde(default)]
     pub face_available: bool,
     #[serde(default)]

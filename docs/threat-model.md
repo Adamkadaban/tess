@@ -155,8 +155,9 @@ Face is a **re-authentication convenience**, not a credential:
   This stops a plugged-in device that plays back an infrared recording (CVE-2021-34466 on Windows).
   Someone who has learned the camera's USB serial number can build a device that copies it. A camera
   without a serial number is only tied to its model and USB port.
-- In the mock evaluation about 1 in 115,000 attempts by another person was accepted, from 197 people.
-  Most of those come from a single pair of lookalikes, for whom nearly every attempt works.
+- In the mock evaluation about 1 in 375,000 attempts by another person was accepted, from 197 people.
+  When the color sensor sees the face well enough, it must not contradict that. Someone who darkens the room
+  or covers the color lens avoids this check and faces the head turn instead.
   See `docs/face-evaluation.md` for what that does and does not show. Close relatives are more likely
   to pass.
 - The models and all of this code are public, so an attacker can compute a disguise against them. Ones
@@ -185,6 +186,13 @@ Face is a **re-authentication convenience**, not a credential:
   recovery code and the login password re-seals both bindings to the current boot state.
 - Lost recovery code and forgotten PIN: sign in with the password. If the password binding is
   intact, `tessctl unenroll` hands the keyring back to the password.
+- Password reset by root and lost recovery code: the PIN still opens the keyring, and
+  `tessctl unenroll --with-pin` hands it to the new password.
+- Lost recovery code after the Secure Boot state changed or the TPM was cleared: the saved passwords are gone, because nothing
+  else can decrypt the login keyring. A firmware, `fwupd` or Windows update of the Secure Boot keys can
+  change that state. `tessctl start-over`, or **Start Over** in Tess, turns tess off and puts the
+  unreadable keyring aside. It needs the login password and is refused while the right PIN could still open
+  the keyring. `tessctl start-over --give-up-passwords` skips that check, for a lost PIN or a dead TPM.
 - `tessd` down or hung: PAM gives up after 3 seconds and `pam_unix` handles the password. The
   keyring stays locked for that session (GNOME will prompt for it).
 - While the guard is armed `/usr` is read-only for everyone, so package updates fail by design.

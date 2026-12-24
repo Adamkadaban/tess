@@ -16,7 +16,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -47,22 +47,31 @@ fn main() -> anyhow::Result<()> {
     let engine = Arc::new(Mutex::new(Engine::new(store)));
     let listener = bind(&socket)?;
     eprintln!("tessd: listening on {}", socket.display());
+    tell_systemd_ready();
     // Loading the models takes a while, and neither that nor a broken face setup may hold up PIN and
     // password sign-in.
-    let face_engine = Arc::clone(&engine);
-    std::thread::spawn(
-        move || match face::TessFace::from_config(Path::new(face::CONFIG_PATH)) {
-            Ok(Some(f)) => {
-                face_engine
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .enable_face(Box::new(f));
-                eprintln!("tessd: face re-authentication enabled");
+    match face::TessFace::from_config(Path::new(face::CONFIG_PATH)) {
+        Ok(Some(f)) => {
+            let used = engine
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .enable_face(Box::new(f));
+            match used {
+                Some(face) => {
+                    std::thread::spawn(move || {
+                        let loaded = face.lock().unwrap_or_else(|p| p.into_inner()).warm_up();
+                        match loaded {
+                            Ok(()) => eprintln!("tessd: face is ready"),
+                            Err(e) => eprintln!("tessd: {e}"),
+                        }
+                    });
+                }
+                None => eprintln!("tessd: face is ready, and nobody uses it yet"),
             }
-            Ok(None) => {}
-            Err(e) => eprintln!("tessd: face disabled: {e:#}"),
-        },
-    );
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("tessd: face disabled: {e:#}"),
+    }
 
     for conn in listener.incoming() {
         match conn {
@@ -78,6 +87,17 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Without this, a sign-in right after a restart could find no socket yet.
+fn tell_systemd_ready() {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let sent = UnixDatagram::unbound().and_then(|s| s.send_to(b"READY=1", &path));
+    if let Err(e) = sent {
+        eprintln!("tessd: cannot tell systemd that it is ready: {e}");
+    }
 }
 
 fn bind(path: &Path) -> anyhow::Result<UnixListener> {
@@ -112,11 +132,17 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
         }
     };
     let op = op_name(&request);
-    let step = engine
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .begin(peer.uid(), request);
+    let asks_for_camera = matches!(&request, Request::Status { service: None, .. });
+    let (step, face_policy) = {
+        let mut engine = engine.lock().unwrap_or_else(|p| p.into_inner());
+        (engine.begin(peer.uid(), request), engine.face_policy())
+    };
     let response = match step {
+        // Outside the engine lock: a wedged camera must not hold up anyone's sign-in.
+        Step::Done(Response::Status(mut status)) if asks_for_camera => {
+            status.face_available = face_policy.is_some_and(|p| p.usable_here());
+            Response::Status(status)
+        }
         Step::Done(r) => r,
         Step::Face(job) => {
             let (uid, started, cancelled) = (job.uid, job.started, Arc::clone(&job.cancelled));
@@ -180,6 +206,7 @@ fn op_name(r: &Request) -> &'static str {
         Request::Enroll { .. } => "enroll",
         Request::ChangePin { .. } => "change_pin",
         Request::Recover { .. } => "recover",
+        Request::StartOver { .. } => "start_over",
         Request::Unenroll { .. } => "unenroll",
         Request::FaceEnroll { .. } => "face_enroll",
         Request::FaceRemove { .. } => "face_remove",

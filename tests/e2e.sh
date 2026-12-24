@@ -84,6 +84,7 @@ t_root_reset() {
   after="$(da_counter)"
   check "no DA attempt spent on stale binding ($before -> $after)" test "$after" -eq "$before"
   check "keyring stays locked (binding stale)" keyring_locked
+  check "starting over is refused, because the PIN still works" not bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over"
   check "recover rebinds password" recover "$RECOVERY"
   start_keyring_locked
   check "password unlocks keyring after recover" pam_login "$PW"
@@ -107,6 +108,61 @@ t_boot_state() {
   check "items readable after recovery" items_readable
   sudo tpm2_pcrreset 16
   recover "$RECOVERY"
+}
+
+t_start_over() {
+  say "a lost recovery code after a boot-state change does not trap anyone"
+  local lost="/home/$U/.local/share/keyrings"
+  check "refused while the keyring can still be opened" not bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over"
+  sudo tpm2_pcrextend 16:sha256=0000000000000000000000000000000000000000000000000000000000000001
+  check "unenroll cannot work any more" not bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin unenroll"
+  check "a wrong password does not start over" not bash -c "printf 'nope\n' | sudo -u $U tessctl --stdin start-over"
+  check "starting over works" bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over"
+  sudo tpm2_pcrreset 16
+  check "nobody is enrolled" status_has '"enrolled": false'
+  check "the old keyring is kept aside" sudo bash -c "ls $lost/login.unreadable-*"
+  start_keyring_with "$PW"
+  check "the password opens a new keyring" keyring_unlocked
+}
+
+t_lost_code_and_password_reset() {
+  say "the PIN alone can hand the keyring to a new password"
+  echo "$U:$PW2" | sudo chpasswd
+  start_keyring_locked
+  check "unenroll with the new password alone fails" not bash -c "printf '%s\n' '$PW2' | sudo -u $U tessctl --stdin unenroll"
+  check "and works with the PIN" bash -c "printf '%s\n%s\n' '$PW2' '$PIN' | sudo -u $U tessctl --stdin unenroll --with-pin"
+  start_keyring_with "$PW2"
+  check "the new password opens the keyring" items_readable
+  echo "$U:$PW" | sudo chpasswd
+  start_keyring_with "$PW2"
+  sudo rm -rf "/home/$U/.local/share/keyrings"
+  start_keyring_with "$PW"
+  for i in 1 2 3; do printf 'secret-%s' "$i" | as_user secret-tool store --label="e2e $i" app tess-e2e item "$i"; done
+}
+
+t_tpm_cleared() {
+  say "a cleared TPM"
+  sudo tpm2_clear -c platform 2>/dev/null || sudo tpm2_clear -c lockout
+  sudo systemctl restart tessd
+  check "status says the PIN cannot work" status_has '"boot_state_ok": false'
+  check "the recovery code works with the new TPM identity" recover "$RECOVERY"
+  start_keyring_locked
+  check "and so does the PIN again" pam_login "$PIN"
+  sudo tpm2_clear -c platform 2>/dev/null || sudo tpm2_clear -c lockout
+  sudo systemctl restart tessd
+  check "without the code, starting over works" bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over"
+}
+
+t_give_up() {
+  say "PIN, recovery code and TPM all gone"
+  check "starting over is refused while the PIN could still work" not bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over"
+  sudo chmod 000 /dev/tpmrm0
+  sudo systemctl restart tessd
+  check "unenroll cannot work without the TPM" not bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin unenroll"
+  check "giving up the passwords works even then" bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over --give-up-passwords"
+  check "and leaves nobody enrolled" not sudo bash -c "ls /var/lib/tess/users/*.json"
+  sudo chmod 660 /dev/tpmrm0
+  sudo systemctl restart tessd
 }
 
 t_wrong_recovery() {
@@ -195,6 +251,18 @@ t_daemon_hung
 t_starts_at_once
 t_unprivileged
 t_unenroll
+t_enroll
+t_lost_code_and_password_reset
+t_enroll
+t_start_over
+start_keyring_with "$PW"
+for i in 1 2 3; do printf 'secret-%s' "$i" | as_user secret-tool store --label="e2e $i" app tess-e2e item "$i"; done
+t_enroll
+t_tpm_cleared
+start_keyring_with "$PW"
+for i in 1 2 3; do printf 'secret-%s' "$i" | as_user secret-tool store --label="e2e $i" app tess-e2e item "$i"; done
+t_enroll
+t_give_up
 
 stop_keyring
 da_clear

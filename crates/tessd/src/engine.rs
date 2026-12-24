@@ -82,8 +82,9 @@ pub enum Step {
 
 impl FaceJob {
     pub fn run(self, client: Client) -> Result<Option<FaceTemplate>, Response> {
-        // An attempt that was just cancelled may need a moment to let go of the camera.
-        let give_up = Instant::now() + Duration::from_secs(2);
+        // An attempt that was just cancelled may need a moment to let go of the camera, and right after
+        // starting the models are still loading.
+        let give_up = Instant::now() + Duration::from_secs(3);
         let mut face = loop {
             match self.face.try_lock() {
                 Ok(face) => break face,
@@ -219,9 +220,12 @@ impl Engine {
         }
     }
 
-    pub fn enable_face(&mut self, face: Box<dyn FaceEngine>) {
+    /// Returns the engine to warm up, if someone here uses face.
+    pub fn enable_face(&mut self, face: Box<dyn FaceEngine>) -> Option<SharedFace> {
         self.face_policy = Some(face.policy());
-        self.face = Some(Arc::new(Mutex::new(face)));
+        let face: SharedFace = Arc::new(Mutex::new(face));
+        self.face = Some(Arc::clone(&face));
+        self.store.anyone_uses_face().then_some(face)
     }
 
     fn tpm(&mut self) -> Result<&mut Tpm, Response> {
@@ -241,6 +245,16 @@ impl Engine {
             self.tpm = None;
         }
         result.map_err(map_tpm)
+    }
+
+    /// Whether the right PIN or password would still open `blob`. Costs no attempt.
+    fn can_unseal(&mut self, blob: &tess_tpm::SealedBlob) -> Result<bool, Response> {
+        Ok(self.tpm_call(|t| t.primary_name())? == blob.primary_name
+            && self.tpm_call(|t| t.pcr_digest(&blob.pcrs))? == blob.pcr_digest)
+    }
+
+    pub fn face_policy(&self) -> Option<FacePolicy> {
+        self.face_policy.clone()
     }
 
     pub fn begin(&mut self, peer: u32, request: Request) -> Step {
@@ -388,9 +402,24 @@ impl Engine {
                 user,
                 password,
                 no_keyring,
+                pin,
             } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.unenroll(uid, &user, &password, no_keyring)
+                self.unenroll(
+                    uid,
+                    &user,
+                    &password,
+                    no_keyring,
+                    pin.as_deref().map(String::as_str),
+                )
+            }
+            Request::StartOver {
+                user,
+                password,
+                give_up_passwords,
+            } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                self.start_over(uid, &user, &password, give_up_passwords)
             }
             Request::FaceRemove { user } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
@@ -463,10 +492,7 @@ impl Engine {
         let state = self.store.load(uid).map_err(error)?;
         let lockout = self.tpm_call(|t| t.lockout_state())?;
         let (boot_state_ok, pcrs) = match &state {
-            Some(s) => {
-                let digest = self.tpm_call(|t| t.pcr_digest(&s.pcrs))?;
-                (digest == s.pin.pcr_digest, s.pcrs.clone())
-            }
+            Some(s) => (self.can_unseal(&s.pin)?, s.pcrs.clone()),
             None => (true, Vec::new()),
         };
         let face_enrolled = state.as_ref().is_some_and(|s| s.face.is_some());
@@ -489,7 +515,7 @@ impl Engine {
             face_enrolled,
             face_ready: face_note.is_none(),
             face_note,
-            face_available: self.face.is_some(),
+            face_available: self.face_policy.is_some(),
             face_always_turn: state.as_ref().is_some_and(|s| s.face_always_turn),
             face_in_color: state.as_ref().is_some_and(|s| s.face_in_color),
         })
@@ -625,7 +651,8 @@ impl Engine {
         if current_hash(user)? != state.password_hash {
             return Err(deny(
                 DenyReason::NotEnrolled,
-                "password changed outside tess; run `tessctl recover` to rebind it",
+                "password changed outside tess; run `tessctl recover` to rebind it, or \
+                 `tessctl unenroll --with-pin`",
             ));
         }
         Ok(blob)
@@ -722,10 +749,13 @@ impl Engine {
         })
     }
 
-    fn change_pin(&mut self, uid: u32, old_pin: &str, new_pin: &str) -> Result<Response, Response> {
-        let mut state = self.require_state(uid)?;
-        check_new_pin(new_pin)?;
-        if !valid_pin(old_pin) {
+    fn unseal_with_pin(
+        &mut self,
+        uid: u32,
+        state: &UserState,
+        pin: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, Response> {
+        if !valid_pin(pin) {
             return Err(deny(DenyReason::WrongCredential, "incorrect PIN"));
         }
         let lockout = self.tpm_call(|t| t.lockout_state())?;
@@ -735,9 +765,13 @@ impl Engine {
                 "too many failed PIN attempts; try later or recover",
             ));
         }
-        let blob = state.pin.clone();
-        let key =
-            self.tpm_call(|t| t.unseal(&blob, &auth_value("pin", uid, old_pin.as_bytes())))?;
+        self.tpm_call(|t| t.unseal(&state.pin, &auth_value("pin", uid, pin.as_bytes())))
+    }
+
+    fn change_pin(&mut self, uid: u32, old_pin: &str, new_pin: &str) -> Result<Response, Response> {
+        let mut state = self.require_state(uid)?;
+        check_new_pin(new_pin)?;
+        let key = self.unseal_with_pin(uid, &state, old_pin)?;
         let pcrs = state.pcrs.clone();
         let new_auth = auth_value("pin", uid, new_pin.as_bytes());
         state.pin = self.tpm_call(|t| t.seal(&key, &new_auth, &pcrs))?;
@@ -783,6 +817,7 @@ impl Engine {
         user: &str,
         password: &str,
         no_keyring: bool,
+        pin: Option<&str>,
     ) -> Result<Response, Response> {
         let state = self.require_state(uid)?;
         if !shadow::verify(user, password.as_bytes()) {
@@ -791,9 +826,14 @@ impl Engine {
                 "login password is incorrect",
             ));
         }
-        let blob = self.password_binding(&state, user)?.clone();
-        let key =
-            self.tpm_call(|t| t.unseal(&blob, &auth_value("password", uid, password.as_bytes())))?;
+        let key = match pin {
+            Some(pin) => self.unseal_with_pin(uid, &state, pin)?,
+            None => {
+                let blob = self.password_binding(&state, user)?.clone();
+                let auth = auth_value("password", uid, password.as_bytes());
+                self.tpm_call(|t| t.unseal(&blob, &auth))?
+            }
+        };
         let gid = user_gid(uid).ok_or_else(|| error("cannot resolve the user's group"))?;
         match keyring::change(uid, gid, &keyring_secret(&key), password) {
             Outcome::Ok => {}
@@ -816,6 +856,32 @@ impl Engine {
                     "keyring rekey failed; tess left enrolled: {m}"
                 )));
             }
+        }
+        self.store.remove(uid).map_err(error)?;
+        self.established.remove(&uid);
+        Ok(Response::Ok)
+    }
+
+    fn start_over(
+        &mut self,
+        uid: u32,
+        user: &str,
+        password: &str,
+        give_up_passwords: bool,
+    ) -> Result<Response, Response> {
+        let state = self.require_state(uid)?;
+        if !shadow::verify(user, password.as_bytes()) {
+            return Err(deny(
+                DenyReason::WrongCredential,
+                "login password is incorrect",
+            ));
+        }
+        if !give_up_passwords && self.can_unseal(&state.pin)? {
+            return Err(deny(
+                DenyReason::BadRequest,
+                "your PIN can still open your saved passwords; turn PIN sign-in off instead. If you \
+                 have lost the PIN and the recovery code, `tessctl start-over --give-up-passwords`",
+            ));
         }
         self.store.remove(uid).map_err(error)?;
         self.established.remove(&uid);

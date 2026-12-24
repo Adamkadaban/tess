@@ -30,7 +30,7 @@ wait_face() {
   local pid
   pid="$(systemctl show -p MainPID --value tessd)"
   for _ in $(seq 150); do
-    sudo journalctl -u tessd "_PID=$pid" --no-pager | grep -q "face re-authentication enabled" && return 0
+    sudo journalctl -b -u tessd "_PID=$pid" --no-pager | grep -q "face is ready" && return 0
     sleep 0.2
   done
   return 1
