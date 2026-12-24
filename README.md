@@ -57,6 +57,10 @@ restart, and turns off after five failed tries.
 No outside audit has been done. See the [threat model](docs/threat-model.md) and
 [how face was tested](docs/face-evaluation.md). Please report problems [privately](SECURITY.md).
 
+## Why "tess"?
+
+Short for *tessera*, a token Romans showed to get in.
+
 ## License
 
 [MIT](LICENSE). The face models are downloaded separately, and one of them may not allow commercial use. See
