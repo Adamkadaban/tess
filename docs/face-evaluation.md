@@ -187,7 +187,9 @@ accepted. The Logitech Brio has a serial number.
 
 ## Before trusting it on real hardware
 
-One person has used it with a Logitech Brio, before the look in color existed: recognized in all 6 tries,
+One person has used it with a Logitech Brio. With the look in color, 3 of 5 tries unlocked, in 2.1 to 2.5 seconds and
+without a head turn. The other two were refused because the check that ignores the eyes scored too low. Before the look
+in color existed: recognized in all 6 tries,
 scoring 4.5 to 6.9 against a limit of 3.6, and unlocked in all 4 with the head turn working, in 2.0 to
 4.6 seconds. The Brio lights only every other frame, which the simulated camera now does too; prints
 gain nothing from that (1 of 197 accepted, against 2 with a steady light). `tools/camera-test.sh` tries
