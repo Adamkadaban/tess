@@ -9,20 +9,22 @@ mod guard {
     include!(concat!(env!("OUT_DIR"), "/guard.skel.rs"));
 }
 
+use std::fs::File;
 use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::Path;
 
 use anyhow::{Context as _, bail};
 use libbpf_rs::skel::{OpenSkel as _, SkelBuilder as _};
 use libbpf_rs::{Link, MapCore as _, MapFlags};
-use std::os::unix::fs::DirBuilderExt;
 
 use nix::sys::stat::{major, minor, stat};
 
 const PIN_DIR: &str = "/sys/fs/bpf/tess-guard";
 const TESSD: &str = "/usr/libexec/tess/tessd";
 const KEYRING_DAEMON: &str = "/usr/bin/gnome-keyring-daemon";
-const STATE_DIR: &str = "/var/lib/tess/users";
+const STATE_DIR: &str = "/var/lib/tess";
 const TPM_DEVICES: [&str; 2] = ["/dev/tpm0", "/dev/tpmrm0"];
 const LOCKDOWN: &str = "/sys/kernel/security/lockdown";
 
@@ -31,9 +33,9 @@ fn kernel_dev(dev: u64) -> u64 {
     (u64::from(major(dev) as u32) << 20) | (minor(dev) & 0xfffff)
 }
 
-/// Mirrors `struct guard_config`: twelve `u64` fields, no padding.
-fn config_bytes(fields: [u64; 12]) -> [u8; 96] {
-    let mut b = [0u8; 96];
+/// Mirrors `struct guard_config`: eleven `u64` fields, no padding.
+fn config_bytes(fields: [u64; 11]) -> [u8; 88] {
+    let mut b = [0u8; 88];
     for (i, f) in fields.iter().enumerate() {
         b[i * 8..i * 8 + 8].copy_from_slice(&f.to_ne_bytes());
     }
@@ -41,8 +43,31 @@ fn config_bytes(fields: [u64; 12]) -> [u8; 96] {
 }
 
 fn identity(path: &str) -> anyhow::Result<(u64, u64)> {
-    let st = stat(path).with_context(|| format!("stat {path}"))?;
-    Ok((kernel_dev(st.st_dev), st.st_ino))
+    let file = File::open(path).with_context(|| format!("open {path}"))?;
+    let meta = file.metadata()?;
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let mounted = mount_device(&fdinfo, &mountinfo)
+        .with_context(|| format!("cannot find the file system of {path}"))?;
+    let dev = kernel_dev(meta.dev());
+    // The policy compares device numbers inside the kernel. Btrfs shows programs different ones.
+    if mounted != dev {
+        bail!("{path} is on a file system that the guard does not support, such as Btrfs");
+    }
+    Ok((dev, meta.ino()))
+}
+
+/// The device number the kernel itself uses for the mount that an open file is on.
+fn mount_device(fdinfo: &str, mountinfo: &str) -> Option<u64> {
+    let id = fdinfo
+        .lines()
+        .find_map(|l| l.strip_prefix("mnt_id:"))?
+        .trim();
+    let line = mountinfo
+        .lines()
+        .find(|l| l.split(' ').next() == Some(id))?;
+    let (major, minor) = line.split(' ').nth(2)?.split_once(':')?;
+    Some((major.parse::<u64>().ok()? << 20) | minor.parse::<u64>().ok()?)
 }
 
 /// Without confidentiality lockdown, root could read process memory through kprobes, perf, or
@@ -74,10 +99,13 @@ fn arm(allow_integrity: bool) -> anyhow::Result<()> {
         .mode(0o700)
         .create(STATE_DIR)?;
     let (tessd_dev, tessd_ino) = identity(TESSD)?;
-    let (keyring_dev, keyring_ino) = identity(KEYRING_DAEMON).unwrap_or((0, 0));
+    let (keyring_dev, keyring_ino) = if Path::new(KEYRING_DAEMON).exists() {
+        identity(KEYRING_DAEMON)?
+    } else {
+        (0, 0)
+    };
     let (usr_dev, usr_ino) = identity("/usr")?;
     let (state_dev, state_ino) = identity(STATE_DIR)?;
-    let root_bdev = kernel_dev(stat("/")?.st_dev);
 
     let mut storage = MaybeUninit::uninit();
     let open = guard::GuardSkelBuilder::default()
@@ -90,9 +118,15 @@ fn arm(allow_integrity: bool) -> anyhow::Result<()> {
     let p = &skel.progs;
     let links: Vec<(&str, Link)> = vec![
         ("file_open", p.guard_file_open.attach_lsm()?),
+        ("ioctl", p.guard_ioctl.attach_lsm()?),
+        ("ioctl_compat", p.guard_ioctl_compat.attach_lsm()?),
+        ("uring_cmd", p.guard_uring_cmd.attach_lsm()?),
+        ("prctl", p.guard_prctl.attach_lsm()?),
+        ("setrlimit", p.guard_setrlimit.attach_lsm()?),
         ("ptrace", p.guard_ptrace.attach_lsm()?),
         ("exec", p.guard_exec.attach_lsm()?),
         ("kill", p.guard_kill.attach_lsm()?),
+        ("sigio", p.guard_sigio.attach_lsm()?),
         ("mmap", p.guard_mmap.attach_lsm()?),
         ("mprotect", p.guard_mprotect.attach_lsm()?),
         ("bpf", p.guard_bpf.attach_lsm()?),
@@ -128,7 +162,6 @@ fn arm(allow_integrity: bool) -> anyhow::Result<()> {
         usr_ino,
         state_dev,
         state_ino,
-        root_bdev,
     ]);
     skel.maps
         .guard_cfg
@@ -179,9 +212,19 @@ mod tests {
     }
 
     #[test]
-    fn config_layout_is_twelve_u64() {
-        let b = config_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    fn the_device_comes_from_the_mount_the_file_is_on() {
+        let mounts =
+            "28 1 0:25 / / rw - btrfs /dev/sda2 rw\n280 28 8:1 / /usr rw - ext4 /dev/sda1 rw\n";
+        let fdinfo = |id: &str| format!("pos:\t0\nflags:\t0100000\nmnt_id:\t{id}\nino:\t2\n");
+        assert_eq!(mount_device(&fdinfo("28"), mounts), Some(25));
+        assert_eq!(mount_device(&fdinfo("280"), mounts), Some((8 << 20) | 1));
+        assert_eq!(mount_device(&fdinfo("8"), mounts), None);
+    }
+
+    #[test]
+    fn config_layout_is_eleven_u64() {
+        let b = config_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(u64::from_ne_bytes(b[0..8].try_into().unwrap()), 1);
-        assert_eq!(u64::from_ne_bytes(b[88..96].try_into().unwrap()), 12);
+        assert_eq!(u64::from_ne_bytes(b[80..88].try_into().unwrap()), 11);
     }
 }

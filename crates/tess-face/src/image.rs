@@ -37,14 +37,14 @@ impl Rgb {
 
     /// From a webcam's YUYV: two pixels share one pair of color values. BT.601, limited range.
     pub fn from_yuyv(width: usize, height: usize, yuyv: &[u8]) -> Result<Self> {
-        if width % 2 != 0 || yuyv.len() != 2 * width * height {
+        if !width.is_multiple_of(2) || yuyv.len() != 2 * width * height {
             return Err(Error::Frame(format!(
                 "bad YUYV frame {width}x{height} with {} bytes",
                 yuyv.len()
             )));
         }
         let mut data = Vec::with_capacity(3 * width * height);
-        for p in yuyv.chunks_exact(4) {
+        for p in yuyv.as_chunks::<4>().0 {
             let (u, v) = (f32::from(p[1]) - 128.0, f32::from(p[3]) - 128.0);
             for y in [p[0], p[2]] {
                 let y = 1.164 * (f32::from(y) - 16.0);
@@ -68,7 +68,9 @@ impl Rgb {
             height: self.height,
             data: self
                 .data
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|p| {
                     let [r, g, b] = [p[0], p[1], p[2]].map(f32::from);
                     (0.299 * r + 0.587 * g + 0.114 * b).round() as u8

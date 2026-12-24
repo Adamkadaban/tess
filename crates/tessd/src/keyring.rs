@@ -17,7 +17,7 @@
 //! bytes. The reply is `u32` length (8) and `u32` result.
 
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -35,7 +35,9 @@ use zeroize::Zeroizing;
 
 pub const HELPER_FLAG: &str = "--keyring-helper";
 pub const DAEMON_EXE: &str = "/usr/bin/gnome-keyring-daemon";
-const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+const HELPER_TIMEOUT: Duration = Duration::from_secs(12);
+/// Seconds until the kernel ends the helper.
+const HELPER_LIFETIME: std::ffi::c_uint = 10;
 /// systemd may only just be starting the daemon for this connection.
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -92,16 +94,18 @@ fn run(uid: u32, gid: u32, op: u32, args: Vec<Zeroizing<String>>) -> Outcome {
         Ok(p) => Zeroizing::new(p),
         Err(e) => return Outcome::Failed(e.to_string()),
     };
-    let exe = match std::env::current_exe() {
+    // A pipe could be opened by others through /proc, a socket cannot.
+    let (mut ours, theirs) = match UnixStream::pair() {
         Ok(p) => p,
         Err(e) => return Outcome::Failed(e.to_string()),
     };
-    let child = Command::new(exe)
+    // The very program that runs now, not whatever its path leads to.
+    let child = Command::new("/proc/self/exe")
         .arg(HELPER_FLAG)
         .env_clear()
         .uid(uid)
         .gid(gid)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn();
@@ -109,23 +113,19 @@ fn run(uid: u32, gid: u32, op: u32, args: Vec<Zeroizing<String>>) -> Outcome {
         Ok(c) => c,
         Err(e) => return Outcome::Failed(format!("spawn keyring helper: {e}")),
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(&payload) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Outcome::Failed(format!("send to keyring helper: {e}"));
-        }
+    // The helper ends by itself in time, because tessd may not kill a process of another user.
+    let sent = ours.write_all(&payload);
+    drop(ours);
+    if let Err(e) = sent {
+        let _ = child.wait();
+        return Outcome::Failed(format!("send to keyring helper: {e}"));
     }
     let deadline = Instant::now() + HELPER_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Outcome::Failed("keyring helper timed out".into());
-            }
+            Ok(None) => return Outcome::Failed("keyring helper timed out".into()),
             Err(e) => return Outcome::Failed(e.to_string()),
         }
     };
@@ -149,6 +149,7 @@ pub fn helper_main() -> ! {
     // Before anything secret is read: same-uid processes cannot ptrace or read a non-dumpable
     // process, and no core dump can contain the secret.
     let _ = nix::sys::prctl::set_dumpable(false);
+    nix::unistd::alarm::set(HELPER_LIFETIME);
     let _ = nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0);
     let code = match helper() {
         Ok(code) => code,

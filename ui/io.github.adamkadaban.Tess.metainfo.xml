@@ -32,6 +32,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.1" date="2026-12-24">
+      <description>
+        <p>Fixes from security and reliability reviews.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-24">
       <description>
         <p>Your password always opens your saved passwords, so there is no recovery code to keep any more.</p>

@@ -18,7 +18,11 @@ pub const STATE_VERSION: u32 = 2;
 pub struct UserState {
     pub version: u32,
     pub uid: u32,
+    /// User IDs are given to new accounts once the old one is deleted, so the name has to match too.
     pub user: String,
+    /// Fingerprint of the shadow entry that `password` belongs to.
+    #[serde(default)]
+    pub shadow: String,
     pub pcrs: Vec<u8>,
     /// A random key, sealed in the TPM under the PIN.
     pub pin: SealedBlob,
@@ -58,10 +62,14 @@ impl Store {
         let users = fs::read_dir(&self.dir).into_iter().flatten().flatten();
         users
             .filter_map(|f| f.file_name().to_str()?.strip_suffix(".json")?.parse().ok())
-            .any(|uid| matches!(self.load(uid), Ok(Some(s)) if s.face.is_some()))
+            .any(|uid| matches!(self.read(uid), Ok(Some(s)) if s.face.is_some()))
     }
 
-    pub fn load(&self, uid: u32) -> anyhow::Result<Option<UserState>> {
+    pub fn load(&self, uid: u32, user: &str) -> anyhow::Result<Option<UserState>> {
+        Ok(self.read(uid)?.filter(|s| s.user == user))
+    }
+
+    fn read(&self, uid: u32) -> anyhow::Result<Option<UserState>> {
         match fs::read(self.path(uid)) {
             Ok(bytes) => {
                 let state: UserState = serde_json::from_slice(&bytes)?;
@@ -95,11 +103,62 @@ impl Store {
         Ok(())
     }
 
+    /// A file that cannot be read is kept aside, because it may hold the only copy of an old password.
     pub fn remove(&self, uid: u32) -> anyhow::Result<()> {
-        match fs::remove_file(self.path(uid)) {
+        let path = self.path(uid);
+        if self.read(uid).is_err() && path.exists() {
+            fs::rename(&path, path.with_extension("json.unreadable"))?;
+            return Ok(());
+        }
+        match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault;
+
+    fn state(uid: u32, user: &str) -> UserState {
+        let locked = vault::lock_password(&[1; 32], uid, "x").unwrap();
+        UserState {
+            version: STATE_VERSION,
+            uid,
+            user: user.into(),
+            shadow: String::new(),
+            pcrs: vec![7],
+            pin: SealedBlob {
+                public: vec![],
+                private: vec![],
+                primary_name: vec![],
+                pcrs: vec![7],
+                pcr_digest: vec![],
+            },
+            password: locked.clone(),
+            key: locked,
+            face: None,
+            face_in_color: false,
+            face_always_turn: false,
+        }
+    }
+
+    #[test]
+    fn a_new_account_does_not_inherit_a_user_id() {
+        let dir = std::env::temp_dir().join(format!("tess-store-{}", std::process::id()));
+        let store = Store::new(&dir).unwrap();
+        store.save(&state(1001, "alice")).unwrap();
+        assert!(store.load(1001, "alice").unwrap().is_some());
+        assert!(store.load(1001, "bob").unwrap().is_none());
+
+        fs::write(store.path(1001), b"{").unwrap();
+        assert!(store.load(1001, "alice").is_err());
+        store.remove(1001).unwrap();
+        assert!(store.load(1001, "alice").unwrap().is_none());
+        assert!(store.path(1001).with_extension("json.unreadable").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

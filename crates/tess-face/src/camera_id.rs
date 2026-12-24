@@ -17,7 +17,8 @@ pub enum CameraId {
     Usb {
         vendor: String,
         product: String,
-        /// The USB serial, or the port the camera is plugged into if it has none.
+        /// `serial ...`, or `port ...` with where the camera is plugged in if it has none. The word in front
+        /// keeps a serial number that looks like a port from passing for one.
         unit: String,
     },
     Mock,
@@ -50,6 +51,7 @@ pub fn identify(sysfs: &Path, major: u64, minor: u64) -> Result<CameraId> {
         vendor: read(&device, "idVendor").ok_or_else(|| err("no USB vendor"))?,
         product: read(&device, "idProduct").ok_or_else(|| err("no USB product"))?,
         unit: read(&device, "serial")
+            .map(|s| format!("serial {s}"))
             .or(port)
             .ok_or_else(|| err("no USB serial or port"))?,
     })
@@ -108,7 +110,11 @@ mod tests {
     fn usb_camera_is_identified_by_serial_or_else_port() {
         let s = Sysfs::new("serial");
         s.plug("uvcvideo", &[BRIO[0], BRIO[1], ("serial", "ABC123")]);
-        assert_eq!(identify(&s.0, 81, 2).unwrap(), usb("ABC123"));
+        assert_eq!(identify(&s.0, 81, 2).unwrap(), usb("serial ABC123"));
+
+        let s = Sysfs::new("lookalike");
+        s.plug("uvcvideo", &[BRIO[0], BRIO[1], ("serial", "port 4-1")]);
+        assert_ne!(identify(&s.0, 81, 2).unwrap(), usb("port 4-1"));
 
         let s = Sysfs::new("port");
         s.plug("uvcvideo", &BRIO);

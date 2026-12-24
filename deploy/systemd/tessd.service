@@ -1,8 +1,12 @@
 [Unit]
 Description=tess TPM credential daemon
 Documentation=https://github.com/Adamkadaban/tess
+# Only ordering: wanting tpm2.target would make every boot without a TPM wait 90 seconds for one.
 After=tpm2.target
-Wants=tpm2.target
+# Device classes in DeviceAllow= count only if the kernel knows them already, also for a camera that is
+# plugged in later.
+Wants=modprobe@videodev.service
+After=modprobe@videodev.service
 
 [Service]
 Type=notify

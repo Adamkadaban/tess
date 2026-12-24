@@ -95,6 +95,26 @@ function ask(op) {
     });
 }
 
+function addRow(prompt, icon) {
+    if (!prompt._tessRow) {
+        const verifier = prompt._userVerifier;
+        const entries = [prompt._passwordEntry, prompt._textEntry].map(entry => entry.clutter_text);
+        const row = new FaceRow(icon);
+        prompt.insert_child_above(row, prompt._mainBox);
+        row.connect('destroy', () => (verifier.tessRow = null));
+        for (const entry of entries) {
+            entry.connect('text-changed', () => {
+                if (entry.text !== '')
+                    verifier.tessStop?.();
+            });
+        }
+        verifier.tessTyped = () => entries.some(entry => entry.text !== '');
+        verifier.tessRow = row;
+        prompt._tessRow = row;
+    }
+    prompt._tessRow.hide();
+}
+
 export default class TessFaceExtension extends Extension {
     enable() {
         const icon = Gio.icon_new_for_string(`${this.path}/face-symbolic.svg`);
@@ -111,20 +131,12 @@ export default class TessFaceExtension extends Extension {
 
     _patchPrompt(icon) {
         this._injections.overrideMethod(AuthPrompt.AuthPrompt.prototype, 'begin', begin => function (...args) {
-            if (!this._tessRow) {
-                this._tessRow = new FaceRow(icon);
-                this.insert_child_above(this._tessRow, this._mainBox);
-                const verifier = this._userVerifier;
-                verifier.tessRow = this._tessRow;
-                this._tessRow.connect('destroy', () => (verifier.tessRow = null));
-                for (const entry of [this._passwordEntry, this._textEntry]) {
-                    entry.clutter_text.connect('text-changed', text => {
-                        if (text.text !== '')
-                            verifier.tessStop?.();
-                    });
-                }
+            // Whatever happens here, the prompt for the PIN has to open.
+            try {
+                addRow(this, icon);
+            } catch (e) {
+                logError(e);
             }
-            this._tessRow.hide();
             begin.apply(this, args);
         });
     }
@@ -137,7 +149,8 @@ export default class TessFaceExtension extends Extension {
             begin.call(this);
             this._tessRound = 0;
             // Only to unlock a running session. Signing in needs the PIN, which opens the keyring.
-            this._tessLooking = this._reauthOnly && !!this._userName;
+            // The first digit may have woken the screen, and is then already there.
+            this._tessLooking = this._reauthOnly && !!this._userName && this.tessTyped?.() === false;
             if (this._tessLooking)
                 this._startService(SERVICE).catch(logError);
             this.tessStop = () => {
@@ -145,6 +158,9 @@ export default class TessFaceExtension extends Extension {
                     return;
                 this._tessLooking = false;
                 this._tessRound = ROUNDS;
+                if (this._tessPause)
+                    GLib.source_remove(this._tessPause);
+                this._tessPause = 0;
                 this.tessRow?.hide();
                 ask('face_cancel').catch(logError);
             };
@@ -190,7 +206,7 @@ export default class TessFaceExtension extends Extension {
             }
             this._tessPause = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PAUSE_MS, () => {
                 this._tessPause = 0;
-                if (this._userVerifier) {
+                if (this._userVerifier && this._tessLooking) {
                     this._hold = new Batch.Hold();
                     this._startService(SERVICE).catch(logError);
                 }

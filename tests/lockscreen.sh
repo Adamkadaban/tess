@@ -97,6 +97,13 @@ check "and face does not unlock behind a half typed PIN" stays_locked 6
 desk type "829"$'\n'
 check "finishing the PIN does" unlocks_within 4
 
+say "typing right away"
+cam me_still; lock; T=$(date +%s); desk key 4 8
+check "face does not unlock behind digits that woke the screen" stays_locked 7
+check "and was not even tried after them" bash -c "! sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face -> authenticated'"
+desk type "29"$'\n'
+check "finishing the PIN unlocks" unlocks_within 5
+
 say "pictures"
 sleep 20 # tess remembers for a while that it was dark
 cam gray_print_still; lock; desk key space

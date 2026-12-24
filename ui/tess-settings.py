@@ -20,6 +20,7 @@ WEBSITE = "https://github.com/Adamkadaban/tess"
 FETCH_MODELS = "/usr/libexec/tess/fetch-models"
 USER = GLib.get_user_name()
 EXTENSION = "tess-face@adamkadaban.github.io"
+FORCE = "\u2060".join("--force")  # word joiners, or a line may break after the hyphens
 PIN_MIN, PIN_MAX = 4, 16
 
 
@@ -39,6 +40,25 @@ def tpm_help(message):
         return ("This computer's security chip (TPM 2.0) is missing or switched off. Look for “TPM”, “PTT” or “fTPM” in the firmware "
                 "settings and switch it on.")
     return f"The security chip (TPM) did not cooperate. {sentence(message)}"
+
+
+def pam_text():
+    """The sign-in configuration that login, sudo and the lock screen share."""
+    try:
+        with open("/etc/pam.d/common-auth") as f:
+            return "\n".join(line for line in f if not line.lstrip().startswith("#"))
+    except OSError:
+        return None
+
+
+def connected():
+    """pam-auth-update leaves a file alone that an administrator edited, and then nothing asks tess."""
+    text = pam_text()
+    return text is None or "pam_tess.so" in text
+
+
+def home_needs_password():
+    return any(module in (pam_text() or "") for module in ("pam_fscrypt", "pam_ecryptfs", "pam_mount"))
 
 
 def shell_extensions(method):
@@ -109,8 +129,8 @@ class Form(Adw.Dialog):
         v = self.values()
         if "new_pin" in v:
             pin, again = v["new_pin"], v["again"]
-            if pin and not pin.isdigit():
-                return "A PIN has only digits.", True
+            if pin and not (pin.isascii() and pin.isdigit()):
+                return "A PIN has only the digits 0 to 9.", True
             if len(pin) > PIN_MAX:
                 return f"At most {PIN_MAX} digits.", True
             if len(pin) < PIN_MIN:
@@ -278,8 +298,7 @@ class Window(Adw.ApplicationWindow):
         menu.append("About Tess", "app.about")
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True, tooltip_text="Main Menu"))
         view.add_top_bar(header)
-        self.banner = Adw.Banner(button_label="Set New PIN", title="Your PIN stopped working, probably because an update "
-                                 "changed how this computer starts. Your password and saved passwords are fine.")
+        self.banner = Adw.Banner()
         self.banner.connect("button-clicked", lambda *_: self.change_pin())
         view.add_top_bar(self.banner)
         self.set_content(view)
@@ -342,6 +361,9 @@ class Window(Adw.ApplicationWindow):
             if s["message"] == NOT_RUNNING:
                 self.begin("The sign-in service is off", "You can still use your password. Restart the computer if this stays. The "
                            "command “systemctl status tessd” shows what is wrong.", "Try Again", self.refresh)
+            elif s.get("reason") == "state_unreadable":
+                self.begin("Your PIN settings are damaged", "Your password still works. Starting over removes your PIN and face "
+                           "right away, so that you can set them up again.", "Start Over", self.start_over)
             else:
                 self.begin("Tess cannot work here yet", tpm_help(s["message"]), "Try Again", self.refresh)
             self.banner.set_revealed(False)
@@ -352,21 +374,53 @@ class Window(Adw.ApplicationWindow):
                    "blocks guessing."
             if s["face_available"] or s["face_models_missing"]:
                 text += "\n\nAfter that, you can also set up your face to unlock the screen."
-            self.begin("Sign in with a PIN", text, "Set Up PIN", self.set_up_pin)
+            title = "Sign in with a PIN"
+            if home_needs_password():
+                title = "Unlock your screen with a PIN"
+                text = "Your files may be locked with your password. To be safe, keep using the password at the login screen, and " \
+                       "the PIN to unlock the screen afterwards.\n\n" + text
+            self.begin(title, text, "Set Up PIN", self.set_up_pin)
             self.banner.set_revealed(False)
             return
         self.stack.set_visible_child_name("settings")
-        self.banner.set_revealed(not s["boot_state_ok"])
-        if not s["boot_state_ok"]:
-            pin = "Not working. Set a new one."
+        works = s["boot_state_ok"]
+        stale = s["password_changed"]
+        problem = button = None
+        if stale:
+            problem = "Your login password was changed outside Tess, for example by an administrator. The PIN still belongs to the " \
+                      "old one. If you no longer know that, the PIN may be the only way to open your saved passwords, so keep it."
+        elif not works:
+            problem = "Your PIN stopped working, probably because an update changed how this computer starts. Your password and " \
+                      "saved passwords are fine."
+            button = "Set New PIN"
+        elif not connected():
+            problem = "Your PIN is not used, because the sign-in settings were edited by hand. Keep using your password. An " \
+                      f"administrator can run “sudo pam-auth-update {FORCE}”, which replaces those edits."
+        self.banner.set_title(problem or "")
+        self.banner.set_button_label(button)
+        self.banner.set_revealed(problem is not None)
+        if not works:
+            pin = "Not working."
         elif not s["pin_available"]:
             pin = "Paused after too many wrong tries. Use your password; the security chip allows the PIN again after a while."
+        elif not connected():
+            pin = "Set up, but not used."
+        elif stale:
+            pin = "On, with your old password."
+        elif home_needs_password():
+            pin = "On. Use it to unlock the screen. At the login screen, use your password, or your files may stay locked."
         else:
             pin = "On. Signs you in, unlocks the screen and opens your saved passwords."
         self.pin.set_description(pin)
-        works = s["boot_state_ok"]
         self.pin_row.set_title("Change PIN" if works else "Set New PIN")
-        self.pin_row.set_subtitle("Forgot it? You only need your login password." if works else "")
+        self.pin_row.set_sensitive(not stale)
+        if stale:
+            how = "First turn PIN sign-in off, then set it up again."
+        elif works:
+            how = "Forgot it? You only need your login password."
+        else:
+            how = ""
+        self.pin_row.set_subtitle(how)
         self.face_row.set_sensitive(not self.downloading)
         self.face.set_visible(s["face_available"] or s["face_models_missing"] or s["face_enrolled"])
         enrolled = s["face_enrolled"]
@@ -450,9 +504,15 @@ class Window(Adw.ApplicationWindow):
         ask.connect("response", answered)
         ask.present(self)
 
+    def start_over(self):
+        Call({"op": "turn_off", "user": USER}, lambda _: self.refresh())
+
     def turn_off(self):
-        self.confirm("Turn Off PIN Sign-In?", "Your PIN and face are removed. You sign in with your password again.", "Turn Off",
-                     "turn_off", "PIN sign-in is off")
+        text = "Your PIN and face are removed. You sign in with your password again."
+        if self.status["password_changed"]:
+            text += "\n\nDo you still know your old password? If not, choose Cancel. The PIN may be the only way to open your " \
+                    "saved passwords."
+        self.confirm("Turn Off PIN Sign-In?", text, "Turn Off", "turn_off", "PIN sign-in is off")
 
     def set_up_face(self):
         if self.status.get("face_models_missing"):

@@ -755,10 +755,10 @@ impl Pipeline {
         // Inner face region (forehead to chin, cheek to cheek) avoids background in the box corners.
         let (ix, iy) = ((x1 - x0) * 0.2, (y1 - y0) * 0.15);
         let inner = (x0 + ix, y0 + iy, x1 - ix, y1 - iy);
-        if let (Some(cold), Some(on)) = (cold, frame.box_mean(inner.0, inner.1, inner.2, inner.3)) {
-            if let Some(off) = cold.box_mean(inner.0, inner.1, inner.2, inner.3) {
-                r.emitter_delta = Some(on - off);
-            }
+        if let (Some(cold), Some(on)) = (cold, frame.box_mean(inner.0, inner.1, inner.2, inner.3))
+            && let Some(off) = cold.box_mean(inner.0, inner.1, inner.2, inner.3)
+        {
+            r.emitter_delta = Some(on - off);
         }
         r.surround_ratio = surround_ratio(frame, det.bbox);
         if let Some(pad) = &self.pad {
@@ -807,6 +807,7 @@ impl Pipeline {
         watch: &mut Watch,
     ) -> Result<Verdict> {
         let started = Instant::now();
+        camera.prefer(Some(&template.camera));
         let verdict = self.run_check(camera, template, ask, trace, watch);
         trace.took = started.elapsed();
         let stopped = (ask.halt)() != Halt::Continue;
@@ -1264,10 +1265,10 @@ impl Pipeline {
                 return suspicious("the face changed");
             }
             trace.turn_frames += 1;
-            if let Some(t) = turn {
-                if trace.best_turn.is_none_or(|b| t.nose_shift > b.nose_shift) {
-                    trace.best_turn = Some(t);
-                }
+            if let Some(t) = turn
+                && trace.best_turn.is_none_or(|b| t.nose_shift > b.nose_shift)
+            {
+                trace.best_turn = Some(t);
             }
             turned = turn.filter(Turn::shows_depth).map(|_| {
                 let (since, views) = turned.unwrap_or((stream.time(), 0));
@@ -1369,7 +1370,9 @@ impl Pipeline {
         halt: &dyn Fn() -> Halt,
         watch: &mut Watch,
     ) -> Result<Template> {
+        camera.prefer(None);
         let id = camera.stream()?.camera().clone();
+        camera.prefer(Some(&id));
         watch(Event::LookingInColor);
         let color = self.color_views(camera, &id, halt, watch);
         let deadline = Instant::now() + Duration::from_millis(self.config.enroll_deadline_ms);
@@ -1462,12 +1465,15 @@ impl Pipeline {
         let camera = stream.camera().clone();
         let mut enrollment = Enrollment::new(self, samples);
         let mut failure = None;
-        self.scan(stream, deadline, watch, |_, face, aligned, watch| {
+        let seen = self.scan(stream, deadline, watch, |_, face, aligned, watch| {
             failure = enrollment.add(face, aligned, watch).err();
             failure.is_some() || enrollment.complete()
         })?;
         if let Some(e) = failure {
             return Err(e);
+        }
+        if !seen.saw_warm {
+            return Err(Error::Template("the camera sees only darkness".into()));
         }
         let front = enrollment.front_face.clone();
         let views = enrollment.views();

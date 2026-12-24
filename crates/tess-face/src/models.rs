@@ -79,7 +79,7 @@ pub struct Detector {
 impl Detector {
     /// YuNet (OpenCV zoo, 2023mar) at a fixed square input; frames are letterboxed into it.
     pub fn load(path: &Path, size: usize) -> Result<Self> {
-        if size == 0 || STRIDES.iter().any(|s| size % s != 0) {
+        if size == 0 || STRIDES.iter().any(|s| !size.is_multiple_of(*s)) {
             return Err(Error::Model(format!(
                 "detector size {size} must be a multiple of 32"
             )));

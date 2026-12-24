@@ -12,12 +12,14 @@ mod shadow;
 mod store;
 mod vault;
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,16 +40,20 @@ fn main() -> anyhow::Result<()> {
         keyring::helper_main();
     }
     harden::apply();
-    let socket = PathBuf::from(
-        std::env::var("TESS_SOCKET").unwrap_or_else(|_| tess_proto::SOCKET_PATH.into()),
-    );
-    let state_dir =
-        PathBuf::from(std::env::var("TESS_STATE_DIR").unwrap_or_else(|_| STATE_DIR.into()));
-    let store = Store::new(&state_dir).context("open state directory")?;
+    let store = Store::new(Path::new(STATE_DIR)).context("open state directory")?;
     let engine = Arc::new(Mutex::new(Engine::new(store)));
-    let listener = bind(&socket)?;
-    eprintln!("tessd: listening on {}", socket.display());
+    let listener = bind(Path::new(tess_proto::SOCKET_PATH))?;
+    eprintln!("tessd: listening on {}", tess_proto::SOCKET_PATH);
     tell_systemd_ready();
+    let opening = Arc::clone(&engine);
+    std::thread::spawn(move || {
+        if let Ok(tpm) = tess_tpm::Tpm::open() {
+            opening
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .use_tpm(tpm);
+        }
+    });
     // Loading the models takes a while, and neither that nor a broken face setup may hold up PIN and
     // password sign-in.
     match face::TessFace::from_config(Path::new(face::CONFIG_PATH)) {
@@ -73,20 +79,58 @@ fn main() -> anyhow::Result<()> {
         Err(e) => eprintln!("tessd: face disabled: {e:#}"),
     }
 
+    let callers = Callers::default();
     for conn in listener.incoming() {
-        match conn {
-            Ok(stream) => {
-                let engine = Arc::clone(&engine);
-                std::thread::spawn(move || {
-                    if let Err(e) = serve(stream, &engine) {
-                        eprintln!("tessd: connection error: {e:#}");
-                    }
-                });
-            }
-            Err(e) => eprintln!("tessd: accept failed: {e}"),
+        let started = conn.and_then(|stream| {
+            let uid = getsockopt(&stream, PeerCredentials)?.uid();
+            let Some(place) = callers.admit(uid) else {
+                return Ok(()); // Closing the connection makes the caller go on without tess at once.
+            };
+            let engine = Arc::clone(&engine);
+            std::thread::Builder::new().spawn(move || {
+                let _place = place;
+                if let Err(e) = serve(stream, &engine) {
+                    eprintln!("tessd: connection error: {e:#}");
+                }
+            })?;
+            Ok(())
+        });
+        if let Err(e) = started {
+            eprintln!("tessd: cannot answer a request: {e}");
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     Ok(())
+}
+
+/// How many requests each user has open, so that nobody can use up the threads that sign-ins need.
+#[derive(Clone, Default)]
+struct Callers(Arc<Mutex<HashMap<u32, usize>>>);
+
+struct Place(Callers, u32);
+
+impl Callers {
+    fn admit(&self, uid: u32) -> Option<Place> {
+        let limit = if uid == 0 { 128 } else { 16 };
+        let mut open = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let n = open.entry(uid).or_default();
+        (*n < limit).then(|| {
+            *n += 1;
+            Place(self.clone(), uid)
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut open = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = open.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.1);
+            }
+        }
+    }
 }
 
 /// Without this, a sign-in right after a restart could find no socket yet.
@@ -133,8 +177,13 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
     };
     let op = op_name(&request);
     let asks_for_camera = matches!(&request, Request::Status { service: None, .. });
+    let mut out = stream.try_clone()?;
     let (step, face_policy) = {
         let mut engine = engine.lock().unwrap_or_else(|p| p.into_inner());
+        // Whoever gave up waiting was told that it failed, so it must not happen after all.
+        if matches!(wishes(&stream), Halt::Stop) {
+            return Ok(());
+        }
         (engine.begin(peer.uid(), request), engine.face_policy())
     };
     let response = match step {
@@ -149,10 +198,10 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
         Step::Done(r) => r,
         Step::Face(job) => {
             let (uid, started, cancelled) = (job.uid, job.started, Arc::clone(&job.cancelled));
+            let user = job.user.clone();
             let enrolling = peer.uid() != 0;
-            let mut out = stream.try_clone()?;
             let gone = std::cell::Cell::new(false);
-            let result = job.run(face::Client {
+            let client = face::Client {
                 halt: &|| {
                     if gone.get()
                         || cancelled.load(Ordering::Relaxed)
@@ -168,11 +217,18 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
                         .and_then(|()| Ok(out.write_all(bytes)?));
                     gone.set(gone.get() || sent.is_err());
                 },
-            });
+            };
+            // Even a crash has to end the attempt, or it would count as running for good.
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| job.run(client)))
+                .unwrap_or_else(|_| {
+                    Err(Response::Error {
+                        message: "face check failed".into(),
+                    })
+                });
             engine
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .finish_face(uid, started, &cancelled, result)
+                .finish_face(uid, &user, started, &cancelled, result)
         }
     };
     eprintln!(
@@ -224,5 +280,21 @@ fn outcome(r: &Response) -> String {
         Response::Ok => "ok".into(),
         Response::Denied { reason, .. } => format!("denied ({reason:?})"),
         Response::Error { message } => format!("error ({message})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_user_cannot_take_every_place() {
+        let callers = Callers::default();
+        let mut mine: Vec<_> = std::iter::from_fn(|| callers.admit(1000)).collect();
+        assert_eq!(mine.len(), 16);
+        assert!(callers.admit(1001).is_some());
+        assert!(callers.admit(0).is_some());
+        mine.pop();
+        assert!(callers.admit(1000).is_some());
     }
 }

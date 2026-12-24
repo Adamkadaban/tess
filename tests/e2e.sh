@@ -89,8 +89,12 @@ t_root_reset() {
   start_keyring_locked
   check "so the PIN still opens the keyring" pam_login "$PIN"
   check "with every item" items_readable
+  check "tess notices" status_has '"password_changed": true'
   echo "$U:$PW2" | sudo chpasswd
-  check "with the old password back, a new PIN is fine" set_pin "$PW2" "$PIN"
+  start_keyring_locked
+  check "with the old password back, it signs in" pam_login "$PW2"
+  check "and tess notices that it is the same" status_has '"password_changed": false'
+  check "a new PIN is fine again" set_pin "$PW2" "$PIN"
   check "passwd as user" user_passwd "$PW2" "$PW"
   start_keyring_locked
   check "PIN and keyring follow" pam_login "$PIN"
@@ -204,6 +208,69 @@ t_unprivileged() {
   check "another user cannot turn it off" grep -q not_permitted <<<"$reply"
 }
 
+t_locked_account() {
+  say "a locked account stays locked"
+  sudo usermod -L "$U"
+  check "the PIN is refused" not pam_login "$PIN" "$PIN"
+  check "and so is the password" not pam_login "$PW" "$PW"
+  sudo usermod -U "$U"
+  check "until it is unlocked" pam_login "$PIN"
+}
+
+t_user_id_reused() {
+  say "a new account does not inherit the PIN of a deleted one"
+  # usermod would refuse while the user has processes.
+  sudo sed -i "s/^$U:/tessnew:/" /etc/passwd /etc/shadow
+  check "the account has the new name" id tessnew
+  check "the new name has no PIN" bash -c "sudo tessctl --user tessnew status --json | grep -q '\"enrolled\": false'"
+  check "the old PIN does not sign in" bash -c "! printf '%s\n%s\n' '$PIN' '$PIN' | sudo timeout 40 pamtester $SERVICE tessnew authenticate >/dev/null 2>&1"
+  check "its password does" bash -c "printf '%s\n' '$PW' | sudo timeout 40 pamtester $SERVICE tessnew authenticate >/dev/null 2>&1"
+  sudo sed -i "s/^tessnew:/$U:/" /etc/passwd /etc/shadow
+  check "the owner still can" pam_login "$PIN"
+}
+
+t_damaged_state() {
+  say "damaged settings"
+  local file
+  file="/var/lib/tess/users/$(id -u "$U").json"
+  sudo cp "$file" /tmp/tess-state; echo '{' | sudo tee "$file" >/dev/null
+  start_keyring_locked
+  check "the password signs in" pam_login "$PW"
+  check "the reason is given" bash -c "sudo -u $U tessctl status 2>&1 | grep -q StateUnreadable"
+  check "starting over works" sudo -u "$U" tessctl turn-off
+  check "the damaged file is kept" sudo test -e "$file.unreadable"
+  sudo rm -f "$file.unreadable"; sudo mv /tmp/tess-state "$file"
+  check "a restored file works again" pam_login "$PIN"
+}
+
+t_flood() {
+  say "one user cannot keep others from signing in"
+  sudo -u "$U" timeout 20 python3 -c '
+import socket, time
+open_ones = []
+for _ in range(500):
+    s = socket.socket(socket.AF_UNIX); s.connect("/run/tess/tessd.sock"); open_ones.append(s)
+time.sleep(15)' &
+  local flood=$! t0
+  sleep 2
+  t0=$(date +%s%3N)
+  check "the PIN signs in during a flood" pam_login "$PIN"
+  echo "took $(($(date +%s%3N) - t0)) ms"
+  check "quickly" test $(($(date +%s%3N) - t0)) -lt 3000
+  check "tessd did not restart" test "$(systemctl show -p NRestarts --value tessd)" = 0
+  kill "$flood" 2>/dev/null; wait "$flood" 2>/dev/null
+}
+
+t_nobody_waits_for_the_tpm() {
+  say "someone without a PIN does not wait for the TPM"
+  sudo useradd -m tessother 2>/dev/null; echo "tessother:$PW" | sudo chpasswd
+  sudo chmod 000 /dev/tpmrm0; sudo systemctl restart tessd
+  check "the prompt comes at once and the password works" bash -c "printf '%s\n' '$PW' | sudo timeout 5 pamtester $SERVICE tessother authenticate >/dev/null 2>&1"
+  sudo chmod 660 /dev/tpmrm0; sudo systemctl restart tessd
+  sudo userdel -r tessother 2>/dev/null
+  check "tessd does not pull in the TPM" bash -c "! systemctl show -p Wants --value tessd | grep -q tpm2"
+}
+
 t_state_lost() {
   say "losing everything tess stored costs nothing"
   sudo systemctl stop tessd
@@ -243,6 +310,11 @@ t_starts_at_once
 t_unprivileged
 t_tpm_cleared
 t_tpm_gone
+t_nobody_waits_for_the_tpm
+t_locked_account
+t_user_id_reused
+t_damaged_state
+t_flood
 t_state_lost
 t_turn_off
 

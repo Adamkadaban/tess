@@ -52,7 +52,7 @@ Run all of it before every push. There is no CI, because hosted runners have no 
 
 Sign-in must keep working:
 
-- Every call from the PAM module has a timeout, and every failure returns `PAM_IGNORE` so the password still works.
+- Every call from the PAM module has a timeout, connecting included, and every failure returns `PAM_IGNORE` so the password still works.
 - The exception is `gdm-tess-face`. No password module follows it, so there anything but success must be a refusal.
 - The login password opens the keyring without tess. Losing the TPM, `/var/lib/tess` or the package must never cost
   anyone a saved password, so tess never changes the keyring.
@@ -61,6 +61,7 @@ Secrets stay put:
 
 - A PIN is never stored. The login password is stored only encrypted with a key that the TPM releases for the PIN,
   and leaves tessd only to the user's own `gnome-keyring-daemon`.
+- A lock on the account stops the PIN and the face. State counts only for the user name and ID it was made for.
 - Weakening a setting needs the PIN or password. An unlocked session is not enough.
 - The app and the extension decide nothing. tessd does.
 

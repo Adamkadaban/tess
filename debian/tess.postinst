@@ -2,7 +2,13 @@
 set -e
 
 case "$1" in
-  configure|abort-remove|abort-deconfigure) pam-auth-update --package ;;
+  configure|abort-remove|abort-deconfigure)
+    pam-auth-update --package
+    if ! grep -qs '^[^#]*pam_tess.so' /etc/pam.d/common-auth; then
+      echo "tess: /etc/pam.d/common-auth was edited by hand or tess is switched off there, so nothing asks for" >&2
+      echo "tess: the PIN yet. 'sudo pam-auth-update --force' adds it and replaces those edits." >&2
+    fi
+    ;;
 esac
 
 #DEBHELPER#

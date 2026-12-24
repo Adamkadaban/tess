@@ -31,6 +31,8 @@ HINTS = {
     "not lit by the infrared emitter": "The infrared light does not reach your face.",
 }
 ENROLL_ERRORS = {
+    "only darkness": "The camera sees only darkness. If nothing covers it, its infrared light did not turn on. Some built-in cameras "
+                     "need extra setup on Linux for that, and until then face cannot be used.",
     "a different face appeared": "Another face appeared. Only you should be in view.",
     "usable samples captured": "There were not enough clear views. Sit a little further back and try again.",
 }

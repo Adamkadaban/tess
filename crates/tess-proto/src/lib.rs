@@ -6,10 +6,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use nix::errno::Errno;
+use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, socket};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -162,10 +165,12 @@ pub enum DenyReason {
     /// The stored face cannot be used any more, for example with another camera.
     FaceOutdated,
     FaceUnavailable,
+    /// What is stored for the user cannot be read, so it can only be removed.
+    StateUnreadable,
     BadRequest,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Status {
     pub enrolled: bool,
     pub pcrs: Vec<u8>,
@@ -175,6 +180,10 @@ pub struct Status {
     pub tpm_failures: u32,
     pub tpm_max_failures: u32,
     pub pin_available: bool,
+    /// The login password was changed without tess noticing, usually by root. The PIN still releases the
+    /// older one.
+    #[serde(default)]
+    pub password_changed: bool,
     pub face_enrolled: bool,
     /// Face can be used now by the asking service: enrolled, and the user signed in with PIN or
     /// password recently enough this boot.
@@ -242,6 +251,31 @@ pub fn call_at(path: &str, request: &Request, timeout: Duration) -> Result<Respo
     call_with(path, request, timeout, &mut |_| {})
 }
 
+/// Connecting waits while the daemon has too many callers, for which `UnixStream::connect` has no limit.
+fn connect(path: &str, deadline: Instant) -> Result<UnixStream, Error> {
+    let address = UnixAddr::new(path).map_err(std::io::Error::from)?;
+    let fd = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        None,
+    )
+    .map_err(std::io::Error::from)?;
+    loop {
+        match nix::sys::socket::connect(fd.as_raw_fd(), &address) {
+            Ok(()) => break,
+            Err(Errno::EAGAIN | Errno::EINTR) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(Errno::EAGAIN) => return Err(std::io::Error::from(ErrorKind::TimedOut).into()),
+            Err(e) => return Err(std::io::Error::from(e).into()),
+        }
+    }
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 /// The same, reporting progress on the way. The timeout is for all of it.
 pub fn call_with(
     path: &str,
@@ -250,14 +284,14 @@ pub fn call_with(
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<Response, Error> {
     let deadline = Instant::now() + timeout;
-    let mut stream = UnixStream::connect(path)?;
+    let mut stream = connect(path, deadline)?;
     stream.set_write_timeout(Some(timeout))?;
     write_message(&mut stream, request)?;
     let mut reader = BufReader::new(stream);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            return Err(std::io::Error::from(ErrorKind::TimedOut).into());
         }
         reader.get_ref().set_read_timeout(Some(left))?;
         match next_message(&mut reader)? {
@@ -283,6 +317,23 @@ mod tests {
         assert!(
             matches!(back, Request::Authenticate { user, token } if user == "alice" && *token == "1234")
         );
+    }
+
+    #[test]
+    fn a_daemon_that_accepts_nobody_cannot_hang_a_caller() {
+        let path = std::env::temp_dir().join(format!("tess-full-{}", std::process::id()));
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let name = path.to_str().unwrap();
+        // Until the queue is full; nobody ever accepts.
+        let mut waiting = Vec::new();
+        while let Ok(c) = connect(name, Instant::now()) {
+            waiting.push(c);
+        }
+        let started = Instant::now();
+        let request = Request::FaceCancel { user: "a".into() };
+        assert!(call_at(name, &request, Duration::from_millis(200)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

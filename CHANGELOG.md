@@ -2,6 +2,24 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.3.1 (2026-12-24)
+
+Fixes from security and reliability reviews.
+
+- A new account no longer inherits the PIN of a deleted one that had the same user ID.
+- Locking an account now stops its PIN and face too.
+- Face stops reliably when you type, also with the digit that wakes the screen.
+- A camera without a serial number can no longer be imitated by one whose serial number looks like a USB port.
+- Computers without a TPM no longer wait 90 seconds at every start, and people without a PIN never wait for the TPM.
+- A busy or stuck tessd cannot hold up a sign-in, and one user cannot use it up for the others.
+- A camera that is plugged in after starting works without a restart. With two infrared cameras, Tess uses the right one.
+- Tess says so when the PIN is not connected to sign-in, when settings are damaged, when an account is not supported, and
+  when a camera's infrared light stays off.
+- The PIN is refused for SSH through a tunnel too.
+- The runtime guard also covers whole disks, raw disk commands, device mapper, files opened by handle, signals from files,
+  resource limits, and processes that claim to be tessd. It refuses to arm on Btrfs, and is now marked as experimental.
+- Faces set up with 0.3.0 have to be set up again.
+
 ## 0.3.0 (2026-12-24)
 
 - There is no recovery code any more. The GNOME keyring stays encrypted with your login password, and the TPM keeps

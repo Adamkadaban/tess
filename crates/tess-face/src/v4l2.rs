@@ -20,6 +20,7 @@ const COLOR_SIZE: (u32, u32) = (640, 480);
 
 pub struct V4l2Camera {
     device: Option<PathBuf>,
+    preferred: Option<CameraId>,
     width: u32,
     height: u32,
 }
@@ -29,6 +30,7 @@ impl V4l2Camera {
     pub fn new(device: Option<PathBuf>, width: u32, height: u32) -> Self {
         Self {
             device,
+            preferred: None,
             width,
             height,
         }
@@ -38,7 +40,17 @@ impl V4l2Camera {
         if let Some(d) = &self.device {
             return Ok(d.clone());
         }
-        find_grey_node().ok_or_else(|| Error::Camera("no IR (GREY) video node found".into()))
+        let nodes = nodes_offering(V4L2_PIX_FMT_GREY);
+        let same = |p: &&PathBuf| {
+            self.preferred.is_some()
+                && open(p).ok().and_then(|f| identify_open(&f).ok()) == self.preferred
+        };
+        nodes
+            .iter()
+            .find(same)
+            .or(nodes.first())
+            .cloned()
+            .ok_or_else(|| Error::Camera("no IR (GREY) video node found".into()))
     }
 }
 
@@ -64,7 +76,8 @@ fn nodes_offering(format: u32) -> Vec<PathBuf> {
                 .is_some_and(|fmts| fmts.contains(&format))
         })
         .collect();
-    nodes.sort();
+    // video10 comes after video2.
+    nodes.sort_by_key(|p| (p.as_os_str().len(), p.clone()));
     nodes
 }
 
@@ -93,6 +106,10 @@ fn wait_ms(deadline: Instant) -> i32 {
 }
 
 impl Camera for V4l2Camera {
+    fn prefer(&mut self, id: Option<&CameraId>) {
+        self.preferred = id.cloned();
+    }
+
     fn stream(&mut self) -> Result<Box<dyn FrameStream>> {
         let path = self.resolve()?;
         let cam = |e: std::io::Error| Error::Camera(format!("{}: {e}", path.display()));

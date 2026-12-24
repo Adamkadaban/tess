@@ -125,10 +125,12 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
     let Some(user) = pam.user() else {
         return skip;
     };
-    // A TPM PIN proves presence at this machine; it is not offered to remote logins.
-    if pam
-        .rhost()
-        .is_some_and(|h| h != "localhost" && h != "::1" && h != "127.0.0.1")
+    // A TPM PIN proves presence at this machine; it is not offered to remote logins. Those through a
+    // tunnel come from this computer.
+    if pam.service().as_deref() == Some("sshd")
+        || pam
+            .rhost()
+            .is_some_and(|h| h != "localhost" && h != "::1" && h != "127.0.0.1")
     {
         return skip;
     }

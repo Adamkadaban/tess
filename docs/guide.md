@@ -17,6 +17,10 @@ A PIN has 4 to 16 digits. Easy ones like 1234 are refused.
 
 Your password always signs you in and opens your saved passwords.
 
+- **Your home folder is encrypted with your password** (fscrypt, eCryptfs or pam_mount): use the password at the login
+  screen, because a PIN cannot unlock those files. The PIN is fine for the lock screen and `sudo`.
+- **Tess says that your account has no password on this computer:** accounts from a company server (LDAP, SSSD) and
+  systemd-homed are not supported.
 - **You forgot the PIN:** choose **Change PIN** in Tess. It asks for your password, not the old PIN.
 - **The PIN stopped working after an update:** set a new one the same way. This happens when an update changes the Secure
   Boot keys, or when the TPM was cleared.
@@ -41,6 +45,10 @@ until then.
 Settings for administrators are in `/etc/tess/face.toml`. Do not add `sudo` to `services`: any program you run
 could then become root while you sit in front of the camera.
 
+If setup says that the camera sees only darkness, its infrared light did not turn on. Some laptops need extra setup on
+Linux for that, for example with [linux-enable-ir-emitter](https://github.com/EmixamPP/linux-enable-ir-emitter), which we
+have not tested.
+
 To try your camera without installing tess, run `tools/camera-test.sh` from the source. It needs a Rust
 toolchain and saves scores, but no pictures.
 
@@ -59,11 +67,11 @@ relatives have, so an `.rpm` would install without doing anything.
 
 ## Runtime guard
 
-Optional, and not in the app. The guard is a set of kernel rules that keep even root away from the TPM, the
+Optional, experimental, and not in the app. The guard is a set of kernel rules that keep even root away from the TPM, the
 memory of tess and the keyring, and everything under `/usr`, until the next restart. The
 [threat model](threat-model.md) lists what it stops and what it does not.
 
-It needs the `bpf` security module, which Debian 13 turns on.
+It needs the `bpf` security module, which Debian 13 turns on, and does not work on Btrfs.
 
 1. Add `lockdown=confidentiality` to the kernel command line and restart.
 2. Run `sudo systemctl enable tess-guard` and restart again.
@@ -75,8 +83,10 @@ It needs the `bpf` security module, which Debian 13 turns on.
    Storage=none
    ```
 
-While the guard is on, nothing can be installed or updated. To update, run
-`sudo systemctl disable tess-guard`, restart, update, enable it again and restart.
+While the guard is on, nothing can be installed or updated, USB drives cannot be formatted, encrypted external drives
+cannot be unlocked, folders cannot be shared over NFS, drives cannot be resized with LVM, and tools that read a disk's
+health with raw commands fail. To update, run `sudo systemctl disable tess-guard`, restart, update, enable it again and
+restart.
 
 ## Uninstall
 

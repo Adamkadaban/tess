@@ -64,6 +64,15 @@ chain does not change PCR 7; it can talk to the TPM but still faces the PIN and 
 
 **A passive or active TPM bus attacker.** Parameter encryption and primary Name pinning, above.
 
+**Someone whose account was locked or deleted.** A locked account (`usermod -L`, `passwd -l`) cannot use its PIN or face,
+and an expired one is refused by PAM as usual. A PIN belongs to a user name and ID together, so a new account that gets
+the ID of a deleted one does not inherit it. If the name is the same as well, it does: when you delete an account, run
+`tessctl turn-off` as that user first, or remove `/var/lib/tess/users/<user ID>.json`.
+
+**Someone signed in over the network.** The PIN is refused when PAM knows that a sign-in is remote, as with `sshd`. `sudo`
+and `su` inside such a session accept it. GDM marks GNOME Remote Login as remote in its source code, but this has not been
+tried.
+
 **Another local user.** Cannot obtain a password from `tessd`, which hands it only to the keyring daemon of the
 user who signed in, and decides who is asking by `SO_PEERCRED`, not by anything in the message. Cannot
 use `tessd` to look through the camera either: setting up a face needs the session in front of the
@@ -104,20 +113,31 @@ unless `lockdown=confidentiality` is set, which blocks kernel memory reads throu
 - start `tessd` or `gnome-keyring-daemon` under a tracer,
 - make them run foreign code: they may only map executable code from `/usr`, so `LD_PRELOAD`,
   memfd, and anonymous executable memory are refused,
-- change `/usr` at all (writes, creates, renames, deletes, chmod, xattrs), or write the root block
-  device underneath it,
-- send them a signal that would produce a core dump, or kill `tessd` (only systemd can stop it),
-- read, replace, or delete the tess state in `/var/lib/tess`,
+- change `/usr` at all (writes, creates, renames, deletes, chmod, xattrs), write to any block device, send raw SCSI,
+  eMMC or NVMe commands to a disk, or change a device mapping,
+- send them a signal that would produce a core dump, lower their resource limits so that they run into one, or kill
+  `tessd` (only systemd can stop it),
+- open, empty, replace, or delete the tess state in `/var/lib/tess`,
+- pass as `tessd` by changing which executable a process claims to run,
 - call `bpf()` (only PID 1 can), so the guard cannot be inspected or detached; unpin or unmount it,
 - kexec into another kernel.
 
-Each of these is tested twice on the real VM: once before arming to prove root can do it, and once
-after to prove it cannot (`tests/guard.sh`, `tests/reboot.sh`).
+`tests/guard.sh` tries these on a real VM, most of them also before arming, to prove that root could do it.
+
+Treat the guard as experimental. It blocks the ways around it that we know, and two reviews each found some that were
+missing. Root has many ways to reach a disk or a process, so expect more. The guard refuses to arm on Btrfs, where it
+could not recognize the files it protects.
 
 What root **can still do**:
 
 - Prepare before a sign-in: as the user, pose as the keyring daemon (see above) and receive the password
-  when the user next signs in. The guard protects what is already in place, not the choice of who gets it.
+  when the user next signs in. Or start the user's session with a low resource limit, so that the real daemon
+  crashes later and dumps its memory. The guard protects what is already in place, not how it came to be there.
+- Read the tess state from the raw disk. Its contents still need the PIN and the TPM, or the login password.
+- Hide `/var/lib/tess`, or a folder above it, behind another mount or by moving it. That can break sign-in, but gives
+  no access to what is stored.
+- Mount another program over `/usr/bin/gnome-keyring-daemon` and receive the password at the next sign-in.
+- Send commands that only one maker's disk controller understands.
 - Use the keyring as the user: impersonate them on D-Bus and ask `gnome-keyring-daemon` for
   stored items. That API never exposes the login password.
 - Capture the PIN or password as it is typed (keylogging input devices, or changing the PAM configuration in
@@ -146,7 +166,8 @@ Face is a **re-authentication convenience**, not a credential:
 - After 5 consecutive face failures, face is disabled until the next PIN or password sign-in. Everything
   after someone was compared counts, including attempts that are cancelled, and so do attempts that are
   still running.
-- Typing at the lock screen stops face at the first character. Otherwise it could unlock halfway through
+- Typing at the lock screen stops face at the first character, also one that only just woke the screen, and keeps it off
+  for the next few seconds. Otherwise it could unlock halfway through
   a PIN, and the rest would go to whatever window is behind the lock screen.
 - It is only offered at the lock screen, through its own PAM service, which GNOME runs next to the one
   asking for the PIN. That service cannot open a session. Any program running as the user can call `sudo` or trigger
@@ -192,8 +213,8 @@ old one is forgotten. tess even helps there, as long as the PIN works.
 - Secure Boot keys or settings changed (for example by a firmware, `fwupd` or Windows update), or the TPM was cleared
   or replaced: the PIN stops working. The prompt says so, and a new PIN fixes it.
 - Password changed with `passwd` or in the settings: the PIN follows.
-- Password reset by root: the PIN goes on working and still opens the keyring, and tess refuses to replace it until
-  PIN sign-in is turned off. After signing in with the new password,
+- Password changed without tess noticing, usually by root: the PIN goes on working and still opens the keyring, and tess
+  refuses to replace it until PIN sign-in is turned off. After signing in with the new password,
   GNOME asks for the old one to open the keyring, as it does without tess.
 - `/var/lib/tess` lost, or tess removed: sign in with the password.
 - `tessd` down or hung: PAM gives up after a few seconds and `pam_unix` handles the password.

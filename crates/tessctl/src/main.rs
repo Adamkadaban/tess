@@ -234,6 +234,11 @@ fn status(user: &str, json: bool) -> anyhow::Result<()> {
                 (None, true) => "on",
             }
         );
+        if s.password_changed {
+            println!(
+                "Password:      changed without tess; the PIN still opens what the old one opened"
+            );
+        }
         println!("Bound to PCRs: {:?}", s.pcrs);
     }
     println!("TPM failures:  {}/{}", s.tpm_failures, s.tpm_max_failures);

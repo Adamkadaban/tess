@@ -20,6 +20,24 @@ unsafe extern "C" {
 
 const SHADOW: &str = "/etc/shadow";
 
+/// What `/etc/shadow` says about an account.
+pub enum Account {
+    /// Has a password that can be checked.
+    Usable(Zeroizing<String>),
+    /// An administrator locked it.
+    Locked,
+    /// Has no password here, for example because it comes from a server.
+    Elsewhere,
+}
+
+pub fn account(user: &str) -> Account {
+    match shadow_hash(user) {
+        Some(h) if h.starts_with(['!', '*']) => Account::Locked,
+        Some(h) if !h.is_empty() => Account::Usable(h),
+        _ => Account::Elsewhere,
+    }
+}
+
 pub fn verify(user: &str, password: &[u8]) -> bool {
     match shadow_hash(user) {
         Some(hash) => hash_matches(&hash, password),
@@ -27,7 +45,7 @@ pub fn verify(user: &str, password: &[u8]) -> bool {
     }
 }
 
-pub fn hash_matches(hash: &str, password: &[u8]) -> bool {
+fn hash_matches(hash: &str, password: &[u8]) -> bool {
     // Locked ("!", "!!...") or disabled ("*") accounts never verify.
     if hash.is_empty() || hash.starts_with('!') || hash.starts_with('*') {
         return false;
@@ -38,7 +56,7 @@ pub fn hash_matches(hash: &str, password: &[u8]) -> bool {
     }
 }
 
-pub fn shadow_hash(user: &str) -> Option<Zeroizing<String>> {
+fn shadow_hash(user: &str) -> Option<Zeroizing<String>> {
     let contents = Zeroizing::new(std::fs::read_to_string(SHADOW).ok()?);
     contents.lines().find_map(|line| {
         let mut fields = line.splitn(3, ':');

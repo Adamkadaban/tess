@@ -25,4 +25,4 @@ Only the latest release gets fixes.
 - face accepting something that `docs/face-evaluation.md` says it refuses
 
 Already known: face can be fooled by a prepared attacker with a photo of you, and root can do more than tess can
-prevent unless the runtime guard is armed.
+prevent. The runtime guard is experimental, and new ways around it are worth reporting.

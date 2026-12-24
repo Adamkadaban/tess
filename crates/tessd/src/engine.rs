@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tess_proto::{DenyReason, Method, Request, Response, Secret, Status};
-use tess_tpm::{Error as TpmError, Tpm};
+use tess_tpm::{Error as TpmError, LockoutState, Tpm};
 use zeroize::Zeroizing;
 
 use crate::face::{
@@ -17,8 +17,9 @@ use crate::face::{
     template_key,
 };
 use crate::keyring::{self, Outcome};
+use crate::shadow::{self, Account};
 use crate::store::{STATE_VERSION, Store, UserState};
-use crate::{shadow, vault};
+use crate::vault;
 
 pub const DEFAULT_PCRS: &[u8] = &[7];
 const MAX_FACE_FAILURES: u32 = 5;
@@ -27,6 +28,9 @@ const PIN_MAX: usize = 16;
 /// How long to keep retrying the keyring unlock after a sign-in; at a cold login the user's
 /// gnome-keyring-daemon starts a little after authentication succeeds.
 const UNLOCK_WINDOW: Duration = Duration::from_secs(90);
+/// After someone started typing, no new look at their face for this long. GDM may only now be starting the
+/// one that the typing was meant to stop.
+const TYPING: Duration = Duration::from_secs(4);
 
 /// A PIN or password sign-in this boot. Only such a sign-in gives the key that face templates are
 /// encrypted with.
@@ -60,6 +64,7 @@ pub struct FaceJob {
     /// Set by [`Request::FaceCancel`].
     pub cancelled: Arc<AtomicBool>,
     pub uid: u32,
+    pub user: String,
     pub started: Duration,
     pub kind: FaceJobKind,
 }
@@ -126,6 +131,8 @@ pub struct Engine {
     face_failures: HashMap<u32, u32>,
     /// Attempts that are still running. Each may yet fail, so they count towards the limit.
     face_running: HashMap<u32, Vec<Arc<AtomicBool>>>,
+    /// When a user last started typing at the lock screen.
+    typing: HashMap<u32, Instant>,
 }
 
 fn deny(reason: DenyReason, message: impl Into<String>) -> Response {
@@ -209,6 +216,7 @@ impl Engine {
             unlocking: Arc::new(Mutex::new(HashMap::new())),
             face_failures: HashMap::new(),
             face_running: HashMap::new(),
+            typing: HashMap::new(),
         }
     }
 
@@ -218,6 +226,11 @@ impl Engine {
         let face: SharedFace = Arc::new(Mutex::new(face));
         self.face = Some(Arc::clone(&face));
         self.store.anyone_uses_face().then_some(face)
+    }
+
+    /// Opening the TPM can take seconds, so that is done once before anyone waits for it.
+    pub fn use_tpm(&mut self, tpm: Tpm) {
+        self.tpm.get_or_insert(tpm);
     }
 
     fn tpm(&mut self) -> Result<&mut Tpm, Response> {
@@ -253,7 +266,7 @@ impl Engine {
         let job = match request {
             Request::Face { user, service } => self
                 .authorize(peer, &user, Access::RootOnly)
-                .and_then(|uid| self.face_verify_job(uid, &service)),
+                .and_then(|uid| self.face_verify_job(uid, &user, &service)),
             Request::FaceEnroll {
                 user,
                 token,
@@ -286,6 +299,7 @@ impl Engine {
     pub fn finish_face(
         &mut self,
         job_uid: u32,
+        user: &str,
         started: Duration,
         cancelled: &Arc<AtomicBool>,
         result: Result<Option<FaceTemplate>, Response>,
@@ -297,6 +311,14 @@ impl Engine {
             .established
             .get(&job_uid)
             .is_some_and(|s| s.signed_in > started);
+        // Typing may have come while the last comparison was already under way.
+        let result = match result {
+            Ok(None) if cancelled.load(Ordering::Relaxed) => Err(deny(
+                DenyReason::FaceNotSeen,
+                "stopped, because you are typing",
+            )),
+            other => other,
+        };
         match &result {
             Ok(None) => {
                 self.face_failures.remove(&job_uid);
@@ -314,7 +336,7 @@ impl Engine {
                 method: Method::Face,
             },
             Ok(Some(template)) => {
-                let saved = self.require_state(job_uid).and_then(|mut state| {
+                let saved = self.require_state(job_uid, user).and_then(|mut state| {
                     let key = &self
                         .established
                         .get(&job_uid)
@@ -337,7 +359,8 @@ impl Engine {
         match request {
             Request::Status { user, service } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.status(uid, service.as_deref()).map(Response::Status)
+                self.status(uid, &user, service.as_deref())
+                    .map(Response::Status)
             }
             Request::Authenticate { user, token } => {
                 let uid = self.authorize(peer, &user, Access::RootOnly)?;
@@ -367,7 +390,7 @@ impl Engine {
             }
             Request::FaceRemove { user } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                let mut state = self.require_state(uid)?;
+                let mut state = self.require_state(uid, &user)?;
                 state.face = None;
                 state.face_in_color = false;
                 self.save(&state)?;
@@ -375,6 +398,7 @@ impl Engine {
             }
             Request::FaceCancel { user } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                self.typing.insert(uid, Instant::now());
                 for cancelled in self.face_running.get(&uid).into_iter().flatten() {
                     cancelled.store(true, Ordering::Relaxed);
                 }
@@ -386,7 +410,7 @@ impl Engine {
                 token,
             } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                let mut state = self.require_state(uid)?;
+                let mut state = self.require_state(uid, &user)?;
                 // An unlocked session alone must not be enough to make face easier to fool.
                 if state.face_always_turn && !always_turn {
                     let token = token.ok_or_else(|| {
@@ -421,10 +445,17 @@ impl Engine {
         }
     }
 
-    fn require_state(&self, uid: u32) -> Result<UserState, Response> {
-        self.store
-            .load(uid)
-            .map_err(error)?
+    fn load(&self, uid: u32, user: &str) -> Result<Option<UserState>, Response> {
+        self.store.load(uid, user).map_err(|e| {
+            deny(
+                DenyReason::StateUnreadable,
+                format!("what Tess stored for you cannot be read: {e}"),
+            )
+        })
+    }
+
+    fn require_state(&self, uid: u32, user: &str) -> Result<UserState, Response> {
+        self.load(uid, user)?
             .ok_or_else(|| deny(DenyReason::NotEnrolled, "no PIN is set up"))
     }
 
@@ -432,20 +463,37 @@ impl Engine {
         self.store.save(state).map_err(error)
     }
 
-    fn status(&mut self, uid: u32, service: Option<&str>) -> Result<Status, Response> {
-        let state = self.store.load(uid).map_err(error)?;
+    fn tpm_state(&mut self, state: Option<&UserState>) -> Result<(LockoutState, bool), Response> {
+        let lockout = self.tpm_call(|t| t.lockout_state())?;
+        let same = match state {
+            Some(s) => self.can_unseal(&s.pin)?,
+            None => true,
+        };
+        Ok((lockout, same))
+    }
+
+    fn status(&mut self, uid: u32, user: &str, service: Option<&str>) -> Result<Status, Response> {
+        let state = self.load(uid, user)?;
+        let account = shadow::account(user);
+        // Every sign-in of everyone asks this first. Whoever has no PIN must not wait for the TPM.
+        if service.is_some() && (state.is_none() || !matches!(account, Account::Usable(_))) {
+            return Ok(Status::default());
+        }
+        let password_changed = match (&state, &account) {
+            (Some(s), Account::Usable(h)) => {
+                !s.shadow.is_empty() && s.shadow != fingerprint(uid, h)
+            }
+            _ => false,
+        };
         let pcrs = state.as_ref().map_or_else(Vec::new, |s| s.pcrs.clone());
-        let tpm = self.tpm_call(|t| t.lockout_state()).and_then(|lockout| {
-            let same = match &state {
-                Some(s) => self.can_unseal(&s.pin)?,
-                None => true,
-            };
-            Ok((lockout, same))
-        });
+        // The first request after the computer slept can fail, because the TPM forgot what was loaded.
+        let tpm = self
+            .tpm_state(state.as_ref())
+            .or_else(|_| self.tpm_state(state.as_ref()));
         let (lockout, boot_state_ok) = match tpm {
             // With a PIN set up, a broken TPM must not get in the way of the password.
             Err(_) if state.is_some() => (
-                tess_tpm::LockoutState {
+                LockoutState {
                     counter: 1,
                     max_auth_fail: 1,
                     interval_secs: 0,
@@ -471,6 +519,7 @@ impl Engine {
             tpm_failures: lockout.counter,
             tpm_max_failures: lockout.max_auth_fail,
             pin_available: pin_attempt_allowed(&lockout),
+            password_changed,
             face_enrolled,
             face_ready: face_note.is_none(),
             face_note,
@@ -482,13 +531,24 @@ impl Engine {
     }
 
     fn authenticate(&mut self, uid: u32, user: &str, token: &str) -> Result<Response, Response> {
-        let state = self.require_state(uid)?;
+        let mut state = self.require_state(uid, user)?;
+        let account = usable(user)?;
         if shadow::verify(user, token.as_bytes()) {
             // Nothing opens if root changed the password. It is still the right one, and the PIN keeps
             // working too.
             if let Some(key) = vault::unlock_key(token, uid, &state.key).map_err(error)? {
                 self.established.insert(uid, Session::new(&key, uid));
                 self.face_failures.remove(&uid);
+                // The same password was set again, which only changes how it is stored.
+                let now = fingerprint(uid, &account);
+                if state.shadow != now {
+                    state.shadow = now;
+                    if let Err(e) = self.save(&state) {
+                        eprintln!(
+                            "tessd: uid={uid} cannot save that the password is the same: {e:?}"
+                        );
+                    }
+                }
             }
             self.open_keyring(uid, Zeroizing::new(token.to_string()));
             return Ok(Response::Authenticated {
@@ -533,7 +593,7 @@ impl Engine {
             return;
         }
         let unlocking = Arc::clone(&self.unlocking);
-        std::thread::spawn(move || {
+        let started = std::thread::Builder::new().spawn(move || {
             let deadline = Instant::now() + UNLOCK_WINDOW;
             loop {
                 let password = unlocking
@@ -567,6 +627,13 @@ impl Engine {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&uid);
         });
+        if let Err(e) = started {
+            eprintln!("tessd: uid={uid} cannot unlock the keyring: {e}");
+            self.unlocking
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&uid);
+        }
     }
 
     /// Runs after pam_unix updated shadow, so `new` must already verify. pam_gnome_keyring re-encrypts the
@@ -578,7 +645,8 @@ impl Engine {
         old: &str,
         new: &str,
     ) -> Result<Response, Response> {
-        let mut state = self.require_state(uid)?;
+        let mut state = self.require_state(uid, user)?;
+        let now = usable(user)?;
         if !shadow::verify(user, new.as_bytes()) {
             return Err(deny(
                 DenyReason::WrongCredential,
@@ -590,11 +658,13 @@ impl Engine {
             .ok_or_else(|| {
                 deny(
                     DenyReason::WrongCredential,
-                    "the PIN still belongs to an older password; set a new PIN in Tess",
+                    "the PIN still belongs to an older password. To connect it to the new one, turn PIN sign-in \
+                     off in Tess and set it up again",
                 )
             })?;
         state.password = vault::lock_password(&key, uid, new).map_err(error)?;
         state.key = vault::lock_key(new, uid, &key).map_err(error)?;
+        state.shadow = fingerprint(uid, &now);
         self.save(&state)?;
         Ok(Response::Ok)
     }
@@ -607,6 +677,7 @@ impl Engine {
         pin: &str,
         pcrs: Option<Vec<u8>>,
     ) -> Result<Response, Response> {
+        let account = usable(user)?;
         if !shadow::verify(user, password.as_bytes()) {
             return Err(deny(
                 DenyReason::WrongCredential,
@@ -614,7 +685,7 @@ impl Engine {
             ));
         }
         check_new_pin(pin)?;
-        let before = self.store.load(uid).map_err(error)?;
+        let before = self.load(uid, user)?;
         let pcrs = pcrs
             .or_else(|| before.as_ref().map(|s| s.pcrs.clone()))
             .unwrap_or_else(|| DEFAULT_PCRS.to_vec());
@@ -626,16 +697,15 @@ impl Engine {
             Some(s) => vault::unlock_key(password, uid, &s.key).map_err(error)?,
             None => None,
         };
-        if let (Some(s), None) = (&before, &kept) {
-            // Root changed the password, so what is stored may be the last copy of the one that the keyring
-            // still has. Do not replace it while the PIN can get at it.
-            if self.can_unseal(&s.pin).unwrap_or(false) {
-                return Err(deny(
-                    DenyReason::NotPermitted,
-                    "an administrator changed your password, and only your current PIN still opens your saved \
-                     passwords. Keep using it, or turn PIN sign-in off first to start afresh",
-                ));
-            }
+        if before.is_some() && kept.is_none() {
+            // What is stored may be the last copy of the password that the keyring still has. Whether the PIN
+            // can get at it right now does not matter: a boot state can change back.
+            return Err(deny(
+                DenyReason::NotPermitted,
+                "your login password was changed without Tess, so the PIN belongs to the old one. If your saved \
+                 passwords open with the new password, or you remember the old one, turn PIN sign-in off and set \
+                 it up again. Otherwise keep the PIN: it still opens them",
+            ));
         }
         let face = before.filter(|_| kept.is_some());
         let key = match kept {
@@ -651,6 +721,7 @@ impl Engine {
             version: STATE_VERSION,
             uid,
             user: user.to_string(),
+            shadow: fingerprint(uid, &account),
             pcrs: sealed.pcrs.clone(),
             pin: sealed,
             password: vault::lock_password(&key, uid, password).map_err(error)?,
@@ -683,12 +754,13 @@ impl Engine {
         if !self.established.contains_key(&uid) {
             return Err(deny(
                 DenyReason::FaceNotEstablished,
-                "your password was changed by an administrator; use your PIN, or set a new one first",
+                "your login password was changed without Tess; use your PIN here",
             ));
         }
         Ok(FaceJob {
             face,
             uid,
+            user: user.to_string(),
             cancelled: Arc::default(),
             started: since_boot(),
             kind: FaceJobKind::Enroll {
@@ -732,8 +804,20 @@ impl Engine {
         Ok(session)
     }
 
-    fn face_verify_job(&mut self, uid: u32, service: &str) -> Result<FaceJob, Response> {
-        let state = self.require_state(uid)?;
+    fn face_verify_job(
+        &mut self,
+        uid: u32,
+        user: &str,
+        service: &str,
+    ) -> Result<FaceJob, Response> {
+        let state = self.require_state(uid, user)?;
+        usable(user)?;
+        if self.typing.get(&uid).is_some_and(|t| t.elapsed() < TYPING) {
+            return Err(deny(
+                DenyReason::FaceNotSeen,
+                "stopped, because you are typing",
+            ));
+        }
         let sealed = state
             .face
             .ok_or_else(|| deny(DenyReason::FaceUnavailable, "face not enrolled"))?;
@@ -753,6 +837,7 @@ impl Engine {
         Ok(FaceJob {
             face,
             uid,
+            user: user.to_string(),
             cancelled,
             started: since_boot(),
             kind: FaceJobKind::Verify {
@@ -768,6 +853,25 @@ fn user_gid(uid: u32) -> Option<u32> {
         .ok()
         .flatten()
         .map(|u| u.gid.as_raw())
+}
+
+/// The account's shadow entry, or why tess must not let it in: a lock has to stop the PIN and the face too.
+fn usable(user: &str) -> Result<Zeroizing<String>, Response> {
+    match shadow::account(user) {
+        Account::Usable(hash) => Ok(hash),
+        Account::Locked => Err(deny(DenyReason::NotPermitted, "this account is locked")),
+        Account::Elsewhere => Err(deny(
+            DenyReason::NotPermitted,
+            "this account has no password on this computer, for example because it comes from a server; \
+             Tess cannot be used with it",
+        )),
+    }
+}
+
+/// Tells whether a shadow entry changed, without keeping a second copy of it.
+fn fingerprint(uid: u32, hash: &str) -> String {
+    let value = auth_value("shadow", uid, hash.as_bytes());
+    value.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn face_response(e: FaceError) -> Response {

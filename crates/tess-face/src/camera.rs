@@ -25,6 +25,9 @@ pub trait ColorStream {
 }
 
 pub trait Camera: Send {
+    /// With several infrared cameras, use this one if it is there.
+    fn prefer(&mut self, _id: Option<&CameraId>) {}
+
     fn stream(&mut self) -> Result<Box<dyn FrameStream>>;
 
     /// The color sensor of the very camera `like`, or `None` if it has none. Cameras such as the
