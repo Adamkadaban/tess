@@ -1,9 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=PIN and Face
-Comment=Set up signing in with a PIN and your face
+Name=Tess
+GenericName=PIN and Face Sign-In
+Comment=Sign in with a PIN, and unlock the screen with your face
 Exec=tess-settings
-Icon=channel-secure-symbolic
-Categories=GNOME;GTK;Settings;
-Keywords=PIN;face;TPM;sign in;login;lock screen;
+Icon=io.github.adamkadaban.Tess
+Categories=GNOME;GTK;Settings;Security;
+Keywords=tess;PIN;face;TPM;hello;sign in;login;lock screen;password;
 StartupNotify=true

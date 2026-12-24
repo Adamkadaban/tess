@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 #
-# provision.sh — bring up a Gen2 Trusted-Launch Debian 13 VM with a real vTPM 2.0.
+# provision.sh: bring up a Gen2 Trusted-Launch Debian 13 VM with a real vTPM 2.0.
 #
 # WARNING: this provisions a billable Azure VM (bills by the second). Deallocate when idle
 # (deploy/azure/deallocate.sh) and delete at wind-down (deploy/azure/teardown.sh). The developer's
-# host TPM/keyring is never used — only this Azure VM and CI. The vTPM here is the only "real"
-# TPM 2.0 acceptance gate; swtpm covers CI.
+# host TPM and keyring are never used.
 #
 # Configurable via environment variables (sane defaults shown):
 #   TESS_RG          resource group name      (default: tess2-rg)
@@ -120,10 +119,6 @@ echo ">> VM is up. The vTPM should expose /dev/tpmrm0 inside the guest."
 echo "   Connect with:"
 echo
 echo "     ssh ${ADMIN_USER}@${PUBLIC_IP}"
-echo
-echo "   Then self-check readiness:"
-echo
-echo "     ssh ${ADMIN_USER}@${PUBLIC_IP} tess doctor"
 echo
 echo ">> Remember: deallocate when idle (deploy/azure/deallocate.sh),"
 echo "   delete at wind-down (deploy/azure/teardown.sh)."

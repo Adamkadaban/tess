@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.adamkadaban.Tess</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Tess</name>
+  <summary>Sign in with a PIN, unlock with your face</summary>
+  <description>
+    <p>
+      Tess lets you sign in with a short PIN instead of your password. The security chip of your computer (TPM)
+      checks the PIN, blocks guessing, and unlocks your saved passwords.
+    </p>
+    <p>
+      With an infrared camera, such as the Logitech Brio, you can also unlock the screen by looking at it. Your PIN
+      and password always keep working.
+    </p>
+  </description>
+  <developer id="io.github.adamkadaban">
+    <name>Adam Hassan</name>
+  </developer>
+  <launchable type="desktop-id">io.github.adamkadaban.Tess.desktop</launchable>
+  <icon type="stock">io.github.adamkadaban.Tess</icon>
+  <categories>
+    <category>Settings</category>
+    <category>Security</category>
+  </categories>
+  <url type="homepage">https://github.com/Adamkadaban/LinuxTPMKeyring-v2</url>
+  <url type="bugtracker">https://github.com/Adamkadaban/LinuxTPMKeyring-v2/issues</url>
+  <provides>
+    <binary>tess-settings</binary>
+    <binary>tessctl</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.2.0" date="2026-12-23">
+      <description>
+        <p>First packaged release: PIN sign-in, face at the lock screen, and this app to set them up.</p>
+      </description>
+    </release>
+  </releases>
+</component>

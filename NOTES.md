@@ -136,3 +136,16 @@ extension handles `_onConversationStopped` itself.
 ## 2026-12-23: the Logitech Brio delivers infrared or color, never both
 **Resolution:** with both streams open, only infrared arrives. tess closes one before opening the other;
 the first color picture comes 0.2 to 1 second later, and is dark or bright until the exposure settles.
+
+## 2026-12-23: identities 19 and 101 were mistaken for lookalikes
+**Resolution:** a later evaluation counted them as strangers again, and the documents then claimed 1 false accept
+in 115,000. `face-eval sessions` now reports them on their own, so nobody has to remember.
+
+## 2026-12-23: removing tess would have locked people out of their saved passwords
+**Resolution:** the login keyring is encrypted with a secret only the TPM and tessd can produce. `debian/tess.prerm`
+refuses removal while anyone in `/var/lib/tess/users` still has an account. dpkg skips prerm for a package that
+was unpacked but never configured, so `tess.postrm` keeps that state as well.
+
+## 2026-12-23: an interrupted look in color was remembered as darkness
+**Resolution:** typing during the look made tess skip color for the next 20 seconds. Only a look that ran to its
+end now says anything about the light (`look` in `pipeline.rs`).

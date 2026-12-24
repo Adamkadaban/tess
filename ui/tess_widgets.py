@@ -12,6 +12,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, GLib, Graphene, Gsk, Gtk  # noqa: E402
 
 SOCKET = "/run/tess/tessd.sock"
+NOT_RUNNING = "tess is not running"
 TURNS = ("left", "right", "up", "down")
 # Where each direction sits on the ring, in degrees clockwise from the top. The picture is mirrored, so
 # your left is on the left.
@@ -321,7 +322,7 @@ class Call:
         except TimeoutError:
             error = "tess did not answer in time"
         except (OSError, ValueError):
-            error = "tess is not running"
+            error = NOT_RUNNING
         GLib.idle_add(self.finish, {"result": "error", "message": error})
 
     def picture(self):

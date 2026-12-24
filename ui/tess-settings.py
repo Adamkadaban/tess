@@ -13,11 +13,31 @@ import gi  # noqa: E402
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
-from tess_widgets import Call, Guide, Mirror, add_css, enroll_error, label, sentence  # noqa: E402
+from tess_widgets import NOT_RUNNING, Call, Guide, Mirror, add_css, enroll_error, label, sentence  # noqa: E402
 
+APP = "io.github.adamkadaban.Tess"
+WEBSITE = "https://github.com/Adamkadaban/LinuxTPMKeyring-v2"
 USER = GLib.get_user_name()
 EXTENSION = "tess-face@adamkadaban.github.io"
 PIN_MIN, PIN_MAX = 4, 16
+
+
+def version():
+    try:
+        with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "version")) as f:
+            return f.read().strip()
+    except OSError:
+        return "development"
+
+
+def tpm_help(message):
+    """What to do about a TPM that tessd cannot use."""
+    if "TPM" not in message:
+        return sentence(message)
+    if not os.path.exists("/dev/tpmrm0"):
+        return ("This computer's security chip (TPM 2.0) is missing or switched off. Look for “TPM”, “PTT” or “fTPM” in the firmware "
+                "settings and switch it on.")
+    return f"The security chip (TPM) did not cooperate. {sentence(message)}"
 
 
 def shell_extensions(method):
@@ -65,7 +85,7 @@ class Form(Adw.Dialog):
             if kind == "pin":
                 row.set_input_purpose(Gtk.InputPurpose.PIN)
             row.connect("changed", lambda *_: self.check())
-            row.connect("entry-activated", lambda *_: self.submit())
+            row.connect("entry-activated", self.on_enter)
             rows.append(row)
             self.fields[key] = row
         box.append(rows)
@@ -104,6 +124,15 @@ class Form(Adw.Dialog):
         self.problem.set_label(text if say else "")
         self.button.set_sensitive(not text and self.running is None)
 
+    def on_enter(self, row):
+        """Enter goes to the next field that is still empty, and submits after the last one."""
+        rows = list(self.fields.values())
+        for later in rows[rows.index(row) + 1:]:
+            if not later.get_text():
+                later.grab_focus()
+                return
+        self.submit()
+
     def submit(self):
         if self.running or self.wrong()[0]:
             return
@@ -134,18 +163,19 @@ class RecoveryCode(Adw.Dialog):
     """Shown once, right after setting up a PIN."""
 
     def __init__(self, code, done):
-        super().__init__(title="Recovery Code", content_width=460, can_close=False)
+        super().__init__(title="Save Your Recovery Code", content_width=460, can_close=False)
         page = Adw.ToolbarView()
         page.add_top_bar(Adw.HeaderBar(show_end_title_buttons=False))
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_top=6, margin_bottom=24, margin_start=24, margin_end=24)
-        box.append(label("Write this down and keep it somewhere other than this computer. You need it if you forget your "
-                         "PIN or the computer's startup settings change. It is shown only now.",
+        box.append(label("Your PIN is ready. Now write this code down and keep it somewhere other than this computer. An update can "
+                         "change how the computer starts, and then this code is the only way back to your saved passwords. It is "
+                         "shown only now.",
                          xalign=0.5, justify=Gtk.Justification.CENTER))
         groups = code.split("-")
         half = (len(groups) + 1) // 2
-        text = "-".join(groups[:half]) + "\n" + "-".join(groups[half:])
+        text = "-".join(groups[:half]) + "-\n" + "-".join(groups[half:])
         box.append(label(text, "code", xalign=0.5, justify=Gtk.Justification.CENTER, selectable=True, margin_top=6, margin_bottom=6))
-        written = Gtk.CheckButton(label="I have written it down", halign=Gtk.Align.CENTER)
+        written = Gtk.CheckButton(label="I have saved it", halign=Gtk.Align.CENTER)
         button = Gtk.Button(label="Done", halign=Gtk.Align.CENTER, width_request=180, sensitive=False,
                             css_classes=["pill", "suggested-action"])
         written.bind_property("active", button, "sensitive", 0)
@@ -165,8 +195,8 @@ class FaceForm(Form):
     """Asks for the PIN and starts the camera. Hands over to FaceSetup once tessd accepted the PIN."""
 
     def __init__(self, parent, done):
-        super().__init__("Set Up Face", "Enter your PIN or password. The camera then turns on and you see yourself here. No picture is "
-                         "kept.", (("token", "PIN or Password", "password"),), "Turn On Camera", None, None)
+        super().__init__("Set Up Face", "Face is quick, but weaker than your PIN: a carefully made picture of you may get past it. "
+                         "Tess keeps measurements of your face on this computer, and no pictures.", (("token", "PIN or Password", "password"),), "Turn On Camera", None, None)
         self.parent, self.after = parent, done
 
     def ask(self):
@@ -270,11 +300,15 @@ class FaceSetup(Adw.Dialog):
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="PIN and Face", default_width=520, default_height=640, width_request=360,
+        super().__init__(application=app, title="Tess", default_width=520, default_height=680, width_request=360,
                          height_request=400)
         self.toasts = Adw.ToastOverlay()
         view = Adw.ToolbarView(content=self.toasts)
-        view.add_top_bar(Adw.HeaderBar())
+        header = Adw.HeaderBar()
+        menu = Gio.Menu()
+        menu.append("About Tess", "app.about")
+        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True, tooltip_text="Main Menu"))
+        view.add_top_bar(header)
         self.banner = Adw.Banner(button_label="Use Recovery Code")
         self.banner.connect("button-clicked", lambda *_: self.recover())
         view.add_top_bar(self.banner)
@@ -287,13 +321,17 @@ class Window(Adw.ApplicationWindow):
         self.refresh()
         self.connect("notify::is-active", lambda *_: self.is_active() and self.refresh())
 
-    def refresh(self):
-        Call({"op": "status", "user": USER}, self.on_status, timeout=15)
+    def refresh(self, then=None):
+        def answered(s):
+            self.on_status(s)
+            if then:
+                then()
+        Call({"op": "status", "user": USER}, answered, timeout=15)
 
     # Pages
 
     def build_start(self):
-        self.start = Adw.StatusPage(icon_name="channel-secure-symbolic")
+        self.start = Adw.StatusPage(icon_name=APP)
         self.start_button = Gtk.Button(halign=Gtk.Align.CENTER, css_classes=["pill", "suggested-action"])
         self.start_button.connect("clicked", lambda *_: self.start_action())
         self.start.set_child(self.start_button)
@@ -303,21 +341,22 @@ class Window(Adw.ApplicationWindow):
         page = Adw.PreferencesPage()
         self.pin = Adw.PreferencesGroup(title="PIN")
         self.pin_row = self.row(self.pin, "Change PIN", self.change_pin)
-        self.row(self.pin, "Use Recovery Code", self.recover, "If you forgot your PIN, or it stopped working after a startup change")
+        self.row(self.pin, "Use Recovery Code", self.recover, "If you forgot your PIN, or it stopped working after an update")
+        self.lost = self.row(self.pin, "Start Over Without the Code", self.start_over, "Gives up your saved passwords")
         page.add(self.pin)
 
         self.face = Adw.PreferencesGroup(title="Face")
         self.face_row = self.row(self.face, "", self.set_up_face)
         self.turn = Adw.SwitchRow(title="Always Ask for a Head Turn")
-        self.turn.set_subtitle("Slower, and harder to fool with a picture of you. When this is off, you turn your head only if the "
-                               "color camera cannot confirm that it is you.")
+        self.turn.set_subtitle("Slower, and harder to fool with a picture of you. Otherwise only when it is too dark to see you in "
+                               "color, or you look different.")
         self.turn_changed = self.turn.connect("notify::active", lambda *_: self.on_turn())
         self.face.add(self.turn)
         self.remove = self.row(self.face, "Remove Face", self.remove_face, leads_on=False)
         page.add(self.face)
 
         end = Adw.PreferencesGroup()
-        self.row(end, "Turn Off PIN Sign-In", self.turn_off, "Also removes your face and the recovery code")
+        self.off = self.row(end, "Turn Off PIN Sign-In", self.turn_off, "Also removes your face and the recovery code")
         page.add(end)
         return page
 
@@ -331,27 +370,37 @@ class Window(Adw.ApplicationWindow):
 
     def on_status(self, s):
         if s["result"] != "status":
-            self.begin("tess is not running", "The sign-in service did not answer. It may be starting; otherwise check it with "
-                       "“systemctl status tessd”.", "Try Again", self.refresh)
+            if s["message"] == NOT_RUNNING:
+                self.begin("The sign-in service is off", "You can still use your password. Restart the computer if this stays. The "
+                           "command “systemctl status tessd” shows what is wrong.", "Try Again", self.refresh)
+            else:
+                self.begin("Tess cannot work here yet", tpm_help(s["message"]), "Try Again", self.refresh)
             self.banner.set_revealed(False)
             return
         self.status = s
         if not s["enrolled"]:
-            self.begin("Sign in with a PIN", "Quicker to type than your password, and it only works on this computer: its security "
-                       "chip checks the PIN and blocks guessing.", "Set Up PIN", self.set_up_pin)
+            text = "Quicker to type than your password, and it only works on this computer: its security chip checks the PIN and " \
+                   "blocks guessing."
+            if s["face_available"]:
+                text += "\n\nAfter that, you can also set up your face to unlock the screen."
+            self.begin("Sign in with a PIN", text, "Set Up PIN", self.set_up_pin)
             self.banner.set_revealed(False)
             return
         self.stack.set_visible_child_name("settings")
-        self.banner.set_title("The computer's startup settings changed, so your PIN does not work until you use the recovery code.")
+        self.banner.set_title("The way this computer starts, or its security chip, has changed. Your PIN and saved passwords are locked "
+                              "until you enter the recovery code.")
         self.banner.set_revealed(not s["boot_state_ok"])
         if not s["boot_state_ok"]:
             pin = "Not working until you use the recovery code."
         elif not s["pin_available"]:
-            pin = "Paused after too many wrong tries. Your password still works."
+            pin = "Paused after too many wrong tries. Use your password; the security chip allows the PIN again after a while."
         else:
             pin = "On. Signs you in, unlocks the screen and opens your saved passwords."
         self.pin.set_description(pin)
         self.pin_row.set_sensitive(s["boot_state_ok"] and s["pin_available"])
+        self.lost.set_visible(not s["boot_state_ok"])
+        self.off.set_sensitive(s["boot_state_ok"])
+        self.face_row.set_sensitive(s["boot_state_ok"])
         self.face.set_visible(s["face_available"] or s["face_enrolled"])
         enrolled = s["face_enrolled"]
         self.face_row.set_title("Set Up Face Again" if enrolled else "Set Up Face")
@@ -388,11 +437,39 @@ class Window(Adw.ApplicationWindow):
 
     def set_up_pin(self):
         def enrolled(answer):
-            RecoveryCode(answer["recovery_code"], self.refresh).present(self)
-        Form("Set Up PIN", f"Enter your login password, then choose a PIN of at least {PIN_MIN} digits.",
-             (("password", "Login Password", "password"), ("new_pin", "New PIN", "pin"), ("again", "Repeat PIN", "pin")), "Set Up",
+            RecoveryCode(answer["recovery_code"], lambda: self.refresh(self.offer_face)).present(self)
+        Form("Set Up PIN", f"Choose a PIN of {PIN_MIN} to {PIN_MAX} digits. It also locks your saved passwords to this computer, and "
+             "you get a recovery code for them in the next step.",
+             (("password", "Login Password", "password"), ("new_pin", "New PIN", "pin"), ("again", "Repeat PIN", "pin")), "Create PIN",
              lambda v: {"op": "enroll", "user": USER, "password": v["password"], "pin": v["new_pin"], "pcrs": None},
              enrolled).present(self)
+
+    def offer_face(self):
+        if not self.status.get("face_available") or self.status.get("face_enrolled"):
+            return
+        ask = Adw.AlertDialog(heading="Unlock With Your Face Too?", body="It takes about ten seconds. Your PIN keeps working.",
+                              default_response="yes", close_response="no")
+        ask.add_response("no", "Not Now")
+        ask.add_response("yes", "Set Up Face")
+        ask.set_response_appearance("yes", Adw.ResponseAppearance.SUGGESTED)
+        ask.connect("response", lambda _, answer: answer == "yes" and self.set_up_face())
+        ask.present(self)
+
+    def start_over(self):
+        def done(_):
+            keyring = os.path.join(GLib.get_user_data_dir(), "keyrings", "login.keyring")
+            text = "Sign out and back in with your password"
+            try:
+                os.rename(keyring, f"{keyring.removesuffix('keyring')}unreadable-{GLib.get_real_time() // 1000000}")
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                text = f"Could not move {keyring}: {e.strerror}"
+            self.toast(text)
+        Form("Start Over Without the Code", "Do this only if the recovery code is lost. The passwords saved on this computer, for example "
+             "for websites and apps, are given up. Tess turns off, and you begin with an empty keyring.",
+             (("password", "Login Password", "password"),), "Start Over",
+             lambda v: {"op": "start_over", "user": USER, "password": v["password"]}, done, destructive=True).present(self)
 
     def change_pin(self):
         Form("Change PIN", "Your recovery code stays the same.",
@@ -401,7 +478,7 @@ class Window(Adw.ApplicationWindow):
              lambda _: self.toast("PIN changed")).present(self)
 
     def recover(self):
-        Form("Use Recovery Code", "This sets a new PIN and accepts the computer's current startup settings.",
+        Form("Use Recovery Code", "This sets a new PIN and accepts the way the computer starts now.",
              (("code", "Recovery Code", "code"), ("password", "Login Password", "password"), ("new_pin", "New PIN", "pin"),
               ("again", "Repeat PIN", "pin")), "Set New PIN",
              lambda v: {"op": "recover", "user": USER, "recovery_code": "".join(v["code"].split()).upper(), "password": v["password"],
@@ -458,7 +535,17 @@ class Window(Adw.ApplicationWindow):
 
 class App(Adw.Application):
     def __init__(self):
-        super().__init__(application_id="io.github.adamkadaban.Tess")
+        super().__init__(application_id=APP)
+        about = Gio.SimpleAction.new("about", None)
+        about.connect("activate", lambda *_: self.about())
+        self.add_action(about)
+
+    def about(self):
+        about = Adw.AboutDialog(application_name="Tess", application_icon=APP, version=version(), developer_name="Adam Hassan",
+                                website=WEBSITE, issue_url=f"{WEBSITE}/issues", license_type=Gtk.License.MIT_X11,
+                                comments="Sign in with a PIN that this computer's security chip checks, and unlock the screen with your "
+                                         "face.")
+        about.present(self.props.active_window)
 
     def do_activate(self):
         add_css()

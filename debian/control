@@ -1,0 +1,35 @@
+Source: tess
+Section: admin
+Priority: optional
+Maintainer: Adam Hassan <adamkadaban@gmail.com>
+Build-Depends: debhelper-compat (= 13), bpftool, clang, libbpf-dev, libcrypt-dev, libelf-dev, libpam0g-dev,
+ libtss2-dev, pkg-config, zlib1g-dev
+Standards-Version: 4.7.2
+Homepage: https://github.com/Adamkadaban/LinuxTPMKeyring-v2
+Rules-Requires-Root: no
+
+Package: tess
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}, gir1.2-adw-1 (>= 1.6), gir1.2-gtk-4.0, gnome-keyring,
+ libpam-gnome-keyring, libpam-runtime, python3, python3-gi, tpm-udev
+Recommends: tess-face-models
+Enhances: gnome-shell
+Description: sign in with a PIN checked by the TPM, unlock with your face
+ Tess signs you in with a short PIN. The security chip of the computer (TPM
+ 2.0) checks it, blocks guessing, and releases the secret that unlocks the
+ GNOME login keyring. The password keeps working everywhere.
+ .
+ With an infrared camera, such as the Logitech Brio, the GNOME 48 lock screen
+ can also be unlocked by looking at it.
+ .
+ Nothing changes for anyone until they set up a PIN in the Tess app or with
+ tessctl.
+
+Package: tess-face-models
+Architecture: all
+Depends: ${misc:Depends}
+Enhances: tess
+Description: face recognition models for tess
+ The neural networks tess uses to find a face, tell people apart, and spot
+ pictures. They come from several projects with their own licenses; see the
+ copyright file before passing this package on.

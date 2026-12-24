@@ -1,0 +1,35 @@
+#!/bin/sh
+set -e
+
+guard_check() {
+  if [ -e /sys/fs/bpf/tess-guard ] || systemctl -q is-active tess-guard.service 2>/dev/null; then
+    echo "tess: the runtime guard is armed, so nothing under /usr can change until the next restart." >&2
+    echo "tess: run 'sudo systemctl disable tess-guard', restart, and try again. Enable it again afterwards." >&2
+    exit 1
+  fi
+}
+
+case "$1" in
+  remove|deconfigure)
+    guard_check
+    users=""
+    for state in /var/lib/tess/users/*.json; do
+      [ -e "$state" ] || continue
+      uid="$(basename "$state" .json)"
+      name="$(getent passwd "$uid" | cut -d: -f1)"
+      # An account that no longer exists has nothing left to unlock.
+      [ -z "$name" ] || users="$users $name"
+    done
+    if [ -n "$users" ]; then
+      echo "tess: a PIN is still set up for:$users" >&2
+      echo "tess: without tess, their saved passwords could not be unlocked any more. Each of them first" >&2
+      echo "tess: chooses 'Turn Off PIN Sign-In' in the Tess app, or runs 'tessctl unenroll'." >&2
+      exit 1
+    fi
+    if [ "$1" = remove ]; then
+      pam-auth-update --package --remove tess
+    fi
+    ;;
+esac
+
+#DEBHELPER#

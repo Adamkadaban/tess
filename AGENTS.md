@@ -22,6 +22,7 @@ Crates: `tess-tpm` (sealing), `tess-proto` (socket protocol), `tessd` (root daem
       cargo fmt --all --check
       cargo clippy --workspace --all-targets -- -D warnings
       cargo test --workspace
+      deploy/install.sh   # builds and installs the packages
       tests/e2e.sh && tests/face.sh SESSIONS MODELS && tests/camera.sh SESSIONS && tests/guard.sh   # then reboot, tests/reboot.sh
 
 - `unsafe` only in: `pam-tess/src/ffi.rs`, `tessd/src/shadow.rs`, `tess-face/src/v4l2_sys.rs`, and
@@ -41,6 +42,8 @@ Crates: `tess-tpm` (sealing), `tess-proto` (socket protocol), `tessd` (root daem
   camera is accepted. Do not weaken these for convenience.
 - Assume attackers have the code and the models. Never rely on something in the repository staying
   secret, and never describe face as proof against a prepared attacker.
+- The version is in `Cargo.toml`, `debian/changelog`, `CHANGELOG.md` and the AppStream metainfo. The package must
+  never be removable while someone is enrolled (`debian/tess.prerm`).
 - `face-eval` on mock data touches no TPM, PAM, or camera and may run anywhere. The test VM is
   burstable and becomes very slow once its CPU credits run out.
 - Do not copy code from GPL projects (for example GunduLabs/gaze); learning interface facts is fine.

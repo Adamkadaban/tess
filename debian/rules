@@ -1,0 +1,45 @@
+#!/usr/bin/make -f
+export PATH := $(HOME)/.cargo/bin:$(PATH)
+EXTENSION := tess-face@adamkadaban.github.io
+PAM := /usr/lib/$(shell dpkg-architecture -qDEB_HOST_MULTIARCH)/security
+VERSION := $(shell dpkg-parsechangelog -S Version)
+TESS := debian/tess
+
+%:
+	dh $@
+
+# cargo has its own build directory, which is worth keeping between packages.
+override_dh_auto_clean:
+override_dh_auto_configure:
+override_dh_auto_test:
+
+override_dh_auto_build:
+	cargo build --release --locked -p tessd -p tessctl -p tess-guard -p pam-tess
+
+override_dh_auto_install:
+	install -D -m 0755 target/release/tessd $(TESS)/usr/libexec/tess/tessd
+	install -D -m 0755 target/release/tess-guard $(TESS)/usr/libexec/tess/tess-guard
+	install -D -m 0755 target/release/tessctl $(TESS)/usr/bin/tessctl
+	install -D -m 0644 target/release/libpam_tess.so $(TESS)$(PAM)/pam_tess.so
+	install -D -m 0644 -t $(TESS)/usr/lib/systemd/system deploy/systemd/*.service
+	install -D -m 0644 deploy/pam/tess $(TESS)/usr/share/pam-configs/tess
+	install -D -m 0644 deploy/pam/gdm-tess-face $(TESS)/etc/pam.d/gdm-tess-face
+	install -D -m 0644 deploy/face.toml.example $(TESS)/etc/tess/face.toml
+	install -D -m 0644 ui/tess_widgets.py $(TESS)/usr/share/tess/ui/tess_widgets.py
+	install -D -m 0755 ui/tess-settings.py $(TESS)/usr/share/tess/ui/tess-settings.py
+	echo $(VERSION) > $(TESS)/usr/share/tess/ui/version
+	ln -s ../share/tess/ui/tess-settings.py $(TESS)/usr/bin/tess-settings
+	install -D -m 0644 -t $(TESS)/usr/share/applications ui/*.desktop
+	install -D -m 0644 -t $(TESS)/usr/share/metainfo ui/*.metainfo.xml
+	install -D -m 0644 -t $(TESS)/usr/share/icons/hicolor/scalable/apps ui/icons/io.github.adamkadaban.Tess.svg
+	install -D -m 0644 -t $(TESS)/usr/share/icons/hicolor/symbolic/apps ui/icons/io.github.adamkadaban.Tess-symbolic.svg
+	install -D -m 0644 -t $(TESS)/usr/share/gnome-shell/extensions/$(EXTENSION) gnome/$(EXTENSION)/*
+	install -D -m 0644 -t debian/tess-face-models/usr/share/tess/models models/yunet.onnx models/edgeface_s.onnx \
+		models/sface.onnx models/frir.onnx models/flir.onnx
+
+override_dh_installsystemd:
+	dh_installsystemd -p tess tessd.service
+	dh_installsystemd -p tess --no-enable --no-start --no-stop-on-upgrade tess-guard.service
+
+# The PAM module is loaded, not linked against.
+override_dh_makeshlibs:
