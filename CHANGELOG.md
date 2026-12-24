@@ -2,6 +2,11 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.5.1 (2026-12-24)
+
+- Setting up a face shows the camera picture and which way to turn again. In 0.5.0 the window stayed empty.
+- Shorter text in the app.
+
 ## 0.5.0 (2026-12-24)
 
 - Tess no longer has fields for your current PIN or password. Your desktop asks for them in its own window, and one

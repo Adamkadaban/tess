@@ -40,6 +40,7 @@ tests/e2e.sh
 tests/face.sh SESSIONS MODELS       # recordings made with tools/mockir
 tests/camera.sh SESSIONS            # needs the linux-image-amd64 kernel
 tests/lockscreen.sh SCENES MODELS   # needs GNOME
+tests/app.sh SCENES MODELS          # after lockscreen.sh
 tests/reboot.sh prepare             # restart, then:
 tests/reboot.sh
 ```

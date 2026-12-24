@@ -200,7 +200,7 @@ export default class TessFaceExtension extends Extension {
                 const text = this.tessRow?.text;
                 // What tessd says when face is off for now already tells what to do instead.
                 if (text && !/PIN|password/.test(text))
-                    this.tessRow.say(`${text === LOOKING ? 'Face unlock stopped' : text}. Use your PIN or password.`);
+                    this.tessRow.say(`${text === LOOKING ? "Couldn't recognize you" : text}. Use your PIN or password.`);
                 this.tessRow?.rest();
                 return;
             }

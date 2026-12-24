@@ -32,6 +32,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.1" date="2026-12-24">
+      <description>
+        <p>Setting up a face shows the camera picture again.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-24">
       <description>
         <p>Your desktop's own window now asks for your PIN or password, and only once when you set up a PIN and face.</p>

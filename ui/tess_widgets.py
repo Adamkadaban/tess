@@ -20,20 +20,20 @@ ANGLES = {"up": 0, "right": 90, "down": 180, "left": 270}
 
 # What to do about a picture that could not be used.
 HINTS = {
-    "overexposed": "Too bright. Move back a little.",
+    "overexposed": "Too bright. Move back.",
     "face too small": "Move closer.",
     "no face": "Face not in view.",
     "too blurry": "Hold still.",
     "look at the camera": "Look at the camera.",
-    "low detector confidence": "Face unclear. Adjust lighting or position.",
-    "bright surround, like paper": "Looks like a photo or paper.",
+    "low detector confidence": "Face unclear. Adjust lighting.",
+    "bright surround, like paper": "Looks like a photo.",
     "looks like a picture": "Looks like a photo.",
-    "not lit by the infrared emitter": "Infrared light not reaching your face. Move closer.",
+    "not lit by the infrared emitter": "Move closer to the camera.",
 }
 ENROLL_ERRORS = {
-    "only darkness": "Camera sees only darkness. Check that nothing covers it and that its infrared emitter is working.",
-    "a different face appeared": "Another face appeared. Only you should be in view.",
-    "usable samples captured": "Not enough clear frames captured. Try again.",
+    "only darkness": "Camera sees only darkness. Make sure nothing is covering it.",
+    "a different face appeared": "Another face appeared. Keep only yourself in view.",
+    "usable samples captured": "Not enough clear frames. Try again.",
 }
 
 CSS = """
@@ -264,7 +264,7 @@ class Guide:
         elif missing:
             title = {"left": "Turn slightly left", "right": "Turn slightly right",
                      "up": "Tilt head slightly up", "down": "Tilt head slightly down"}[missing[0]]
-            self.say(title, f"{len(TURNS) - len(missing)} of {len(TURNS)} directions done.")
+            self.say(title, f"{len(TURNS) - len(missing)} of {len(TURNS)} done")
         else:
             self.say("Look straight ahead again", "Almost done.")
 
@@ -279,7 +279,7 @@ class Guide:
         """Say what is wrong once it has been wrong for a moment; single bad pictures are normal."""
         hint = HINTS.get(problem)
         if self.kept and problem == "look at the camera":
-            hint = "Turned too far. Turn back slightly."
+            hint = "Turned too far."
         if hint is None:
             self.wrong = None
             self.hint("Hold it there." if self.mirror.far_enough() else None)

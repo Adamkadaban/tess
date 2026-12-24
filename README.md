@@ -20,7 +20,7 @@ Sign in to Linux with a PIN. Unlock the screen with your face.
 ## Install
 
 You need Debian 13, a TPM 2.0 and Secure Boot. Any computer that supports Windows 11 has both. Face also needs GNOME
-48 and an infrared USB camera. So far only the Logitech Brio has been tested.
+48 and an infrared USB camera (tested with the Logitech Brio).
 
 Download the `.deb` from [Releases](https://github.com/Adamkadaban/tess/releases/latest), then:
 
@@ -49,9 +49,9 @@ are untested.
 Your PIN only works on your computer, and the TPM in it blocks repeated guesses. tess does not replace disk
 encryption, so use LUKS if your computer could get stolen.
 
-Face is weaker. In simulated tests, 3 of about 1.1 million attempts by strangers got in, but only one person has
-tried it with a real camera, and someone with a good infrared photo of you may be able to fool it. It is off until you
-set it up, never works right after a restart, and turns off after five failed tries.
+Face is weaker. In simulated tests, 3 of about 1.1 million attempts by strangers got in, and someone with a good
+infrared photo of you may be able to fool it. It is off until you set it up, never works right after a restart,
+and turns off after five failed tries.
 
 No outside audit has been done. See the [threat model](docs/threat-model.md) and
 [how face was tested](docs/face-evaluation.md). Please report problems [privately](SECURITY.md).
