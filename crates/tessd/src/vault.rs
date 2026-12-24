@@ -21,10 +21,22 @@ pub struct Locked {
     ciphertext: String,
 }
 
-/// The user's key, encrypted with their login password.
-pub fn lock_key(password: &str, uid: u32, key: &[u8]) -> anyhow::Result<Locked> {
-    let salt = random::<16>()?;
-    lock(&*from_password(password, &salt)?, &salt, uid, key)
+/// Made from a login password. Can lock the user's key later, without anyone keeping the password.
+pub struct PasswordKey {
+    salt: [u8; 16],
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl PasswordKey {
+    pub fn new(password: &str) -> anyhow::Result<Self> {
+        let salt = random()?;
+        let key = from_password(password, &salt)?;
+        Ok(Self { salt, key })
+    }
+
+    pub fn lock(&self, uid: u32, key: &[u8]) -> anyhow::Result<Locked> {
+        lock(&self.key, &self.salt, uid, key)
+    }
 }
 
 /// `None` if the password is not the one it was locked with.
@@ -94,7 +106,9 @@ mod tests {
     #[test]
     fn the_key_opens_only_with_its_own_password_and_user() {
         let key = [7u8; 32];
-        let by_password = lock_key("correct horse", 1000, &key).unwrap();
+        let by_password = PasswordKey::new("correct horse")
+            .and_then(|p| p.lock(1000, &key))
+            .unwrap();
         let open = |password, uid| unlock_key(password, uid, &by_password).unwrap();
         assert_eq!(open("correct horse", 1000).unwrap().as_slice(), key);
         assert!(open("wrong", 1000).is_none());

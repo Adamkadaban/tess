@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
-use tess_proto::{Progress, Request, Response, Secret, Status};
+use tess_proto::{Progress, Proof, Request, Response, Secret, Status};
 use zeroize::Zeroizing;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -134,13 +134,13 @@ fn main() -> anyhow::Result<()> {
             expect_ok(call(
                 &Request::SetPin {
                     user,
-                    token,
+                    proof: Proof::Typed(token),
                     pin,
                     pcrs,
                 },
                 TIMEOUT,
             )?)?;
-            println!("Your PIN is set. Your password keeps working.");
+            println!("PIN set. Your password still works.");
             Ok(())
         }
         Cmd::TurnOff => {
@@ -153,11 +153,11 @@ fn main() -> anyhow::Result<()> {
         } => {
             let token = input.secret("PIN or login password: ")?;
             println!(
-                "Look straight at the camera, then slowly turn your head a little left, right, up and down..."
+                "Look straight at the camera, then slowly turn your head left, right, up, and down..."
             );
             let request = Request::FaceEnroll {
                 user,
-                token,
+                proof: Proof::Typed(token),
                 samples,
                 pictures: false,
             };
@@ -185,15 +185,15 @@ fn main() -> anyhow::Result<()> {
         Cmd::Face {
             cmd: FaceCmd::AlwaysTurn { on },
         } => {
-            let token = if on {
+            let proof = if on {
                 None
             } else {
-                Some(input.secret("PIN or login password: ")?)
+                Some(Proof::Typed(input.secret("PIN or login password: ")?))
             };
             let request = Request::FaceSettings {
                 user,
                 always_turn: on,
-                token,
+                proof,
             };
             expect_ok(call(&request, TIMEOUT)?)?;
             println!(
@@ -201,7 +201,7 @@ fn main() -> anyhow::Result<()> {
                 if on {
                     "now always asks for a head turn"
                 } else {
-                    "asks for a head turn only when it is too dark to check you in color"
+                    "asks for a head turn only when the color camera cannot verify you"
                 }
             );
             Ok(())
@@ -241,7 +241,7 @@ fn status(user: &str, json: bool) -> anyhow::Result<()> {
     } else if !s.boot_state_ok {
         println!("PIN:           stopped working; set a new one");
     } else if !s.pin_available {
-        println!("PIN:           paused after too many wrong tries; use your password");
+        println!("PIN:           paused after too many wrong attempts; use your password");
     } else {
         println!("PIN:           on");
     }

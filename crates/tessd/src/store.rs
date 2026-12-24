@@ -22,8 +22,9 @@ pub struct UserState {
     pub pcrs: Vec<u8>,
     /// A random key, sealed in the TPM under the PIN.
     pub pin: SealedBlob,
-    /// That key, encrypted with the login password.
-    pub key: Locked,
+    /// That key, encrypted with the login password, once tessd has seen that.
+    #[serde(default)]
+    pub key: Option<Locked>,
     /// Encrypted with another key derived from it, so it is unreadable without a PIN or password sign-in.
     #[serde(default)]
     pub face: Option<SealedTemplate>,
@@ -141,10 +142,10 @@ fn remove_if_there(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vault;
+    use crate::vault::PasswordKey;
 
     fn state(uid: u32, user: &str) -> UserState {
-        let locked = vault::lock_key("x", uid, &[1; 32]).unwrap();
+        let locked = PasswordKey::new("x").and_then(|p| p.lock(uid, &[1; 32]));
         UserState {
             version: STATE_VERSION,
             uid,
@@ -157,7 +158,7 @@ mod tests {
                 pcrs: vec![7],
                 pcr_digest: vec![],
             },
-            key: locked,
+            key: Some(locked.unwrap()),
             face: None,
             face_in_color: false,
             face_always_turn: false,

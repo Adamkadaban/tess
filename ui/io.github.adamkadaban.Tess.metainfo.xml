@@ -7,12 +7,12 @@
   <summary>Sign in with a PIN, unlock with your face</summary>
   <description>
     <p>
-      Tess lets you sign in with a short PIN instead of your password. The security chip of your computer (TPM)
-      checks the PIN and blocks guessing.
+      Tess lets you sign in with a PIN instead of your password. Your computer's TPM security chip verifies the PIN and
+      limits wrong guesses.
     </p>
     <p>
-      With an infrared camera, such as the Logitech Brio, you can also unlock the screen by looking at it. Your PIN
-      and password always keep working.
+      With an infrared camera, such as the Logitech Brio, you can also unlock the GNOME lock screen with your face.
+      Your login password always continues to work.
     </p>
   </description>
   <developer id="io.github.adamkadaban">
@@ -32,6 +32,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.0" date="2026-12-24">
+      <description>
+        <p>Your desktop's own window now asks for your PIN or password, and only once when you set up a PIN and face.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-24">
       <description>
         <p>Tess no longer stores your password. GNOME asks for it when an app first needs a saved password.</p>

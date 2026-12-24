@@ -21,20 +21,19 @@ ANGLES = {"up": 0, "right": 90, "down": 180, "left": 270}
 # What to do about a picture that could not be used.
 HINTS = {
     "overexposed": "Too bright. Move back a little.",
-    "face too small": "Come a little closer.",
-    "no face": "Your face is not in view.",
-    "too blurry": "Hold still for a moment.",
-    "look at the camera": "Look towards the camera.",
-    "low detector confidence": "Your face is hard to make out.",
-    "bright surround, like paper": "This looks like a sheet of paper.",
-    "looks like a picture": "This looks like a picture.",
-    "not lit by the infrared emitter": "The infrared light does not reach your face.",
+    "face too small": "Move closer.",
+    "no face": "Face not in view.",
+    "too blurry": "Hold still.",
+    "look at the camera": "Look at the camera.",
+    "low detector confidence": "Face unclear. Adjust lighting or position.",
+    "bright surround, like paper": "Looks like a photo or paper.",
+    "looks like a picture": "Looks like a photo.",
+    "not lit by the infrared emitter": "Infrared light not reaching your face. Move closer.",
 }
 ENROLL_ERRORS = {
-    "only darkness": "The camera sees only darkness. If nothing covers it, its infrared light did not turn on. Some built-in cameras "
-                     "need extra setup on Linux for that, and until then face cannot be used.",
+    "only darkness": "Camera sees only darkness. Check that nothing covers it and that its infrared emitter is working.",
     "a different face appeared": "Another face appeared. Only you should be in view.",
-    "usable samples captured": "There were not enough clear views. Sit a little further back and try again.",
+    "usable samples captured": "Not enough clear frames captured. Try again.",
 }
 
 CSS = """
@@ -261,10 +260,10 @@ class Guide:
         missing = self.missing()
         self.mirror.next = missing[0] if self.kept and missing else None
         if not self.kept:
-            self.say("Look straight at the camera", "Hold still for a moment.")
+            self.say("Look straight at the camera", "Hold still.")
         elif missing:
-            title = {"left": "Turn a little to your left", "right": "Turn a little to your right",
-                     "up": "Tilt your head up a little", "down": "Tilt your head down a little"}[missing[0]]
+            title = {"left": "Turn slightly left", "right": "Turn slightly right",
+                     "up": "Tilt head slightly up", "down": "Tilt head slightly down"}[missing[0]]
             self.say(title, f"{len(TURNS) - len(missing)} of {len(TURNS)} directions done.")
         else:
             self.say("Look straight ahead again", "Almost done.")
@@ -280,7 +279,7 @@ class Guide:
         """Say what is wrong once it has been wrong for a moment; single bad pictures are normal."""
         hint = HINTS.get(problem)
         if self.kept and problem == "look at the camera":
-            hint = "A little too far. Turn back slightly."
+            hint = "Turned too far. Turn back slightly."
         if hint is None:
             self.wrong = None
             self.hint("Hold it there." if self.mirror.far_enough() else None)

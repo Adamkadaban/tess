@@ -21,6 +21,17 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 
 pub type Secret = Zeroizing<String>;
 
+/// Shows that it is really the user who wants to change how they sign in. An unlocked session alone must not
+/// be enough to choose a PIN or add another person's face.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Proof {
+    /// Their PIN or login password.
+    Typed(Secret),
+    /// What [`Response::Ticket`] held.
+    Ticket(Secret),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -34,6 +45,9 @@ pub enum Request {
     Authenticate {
         user: String,
         token: Secret,
+        /// The PAM service asking.
+        #[serde(default)]
+        service: Option<String>,
     },
     /// Root only. Called from the PAM password stack after the login password changed.
     PasswordChanged {
@@ -46,10 +60,19 @@ pub enum Request {
         user: String,
         service: String,
     },
-    /// Set up a PIN, or replace the one there is. `token` is the login password, or the current PIN.
+    /// The user is about to authenticate with polkit to set up their first PIN.
+    Prepare {
+        user: String,
+    },
+    /// Root only. The user just typed their PIN or password for polkit, which `Response::Ticket` proves for a
+    /// few minutes.
+    Authorize {
+        user: String,
+    },
+    /// Set up a PIN, or replace the one there is. For the first one, only the login password counts.
     SetPin {
         user: String,
-        token: Secret,
+        proof: Proof,
         pin: Secret,
         #[serde(default)]
         pcrs: Option<Vec<u8>>,
@@ -58,23 +81,21 @@ pub enum Request {
     TurnOff {
         user: String,
     },
-    /// `token` is the PIN or login password: an unlocked session alone must not be enough to add
-    /// another person's face.
     FaceEnroll {
         user: String,
-        token: Secret,
+        proof: Proof,
         samples: u32,
         /// Also send what the camera sees, for a window that guides the user. A line `finish` from the
         /// client ends the enrollment with the views it has.
         #[serde(default)]
         pictures: bool,
     },
-    /// Whether face always asks for a head turn. Switching that off needs the PIN or password.
+    /// Whether face always asks for a head turn. Only switching that off needs a proof.
     FaceSettings {
         user: String,
         always_turn: bool,
         #[serde(default)]
-        token: Option<Secret>,
+        proof: Option<Proof>,
     },
     FaceRemove {
         user: String,
@@ -102,6 +123,9 @@ pub enum Response {
     Progress(Progress),
     Authenticated {
         method: Method,
+    },
+    Ticket {
+        ticket: Secret,
     },
     Ok,
     Denied {
@@ -154,6 +178,8 @@ pub enum DenyReason {
     BootStateChanged,
     TpmMismatch,
     NotPermitted,
+    /// The ticket is wrong or too old.
+    NotAuthorized,
     FaceNotEstablished,
     FaceNoMatch,
     /// Recognized, but the head turn was missing or too small.
@@ -304,12 +330,13 @@ mod tests {
         let req = Request::Authenticate {
             user: "alice".into(),
             token: Zeroizing::new("1234".into()),
+            service: None,
         };
         let mut buf = Vec::new();
         write_message(&mut buf, &req).unwrap();
         let back: Request = read_message(&mut buf.as_slice()).unwrap();
         assert!(
-            matches!(back, Request::Authenticate { user, token } if user == "alice" && *token == "1234")
+            matches!(back, Request::Authenticate { user, token, .. } if user == "alice" && *token == "1234")
         );
     }
 

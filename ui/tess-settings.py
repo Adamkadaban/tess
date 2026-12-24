@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 """Settings for tess: set up and change the PIN, and set up your face.
 
-Everything is decided by tessd, which asks for the PIN or password before anything that matters. This
-window only passes on what is typed and shows the answers."""
+Everything is decided by tessd. Before anything that matters, people prove who they are in the authentication
+window of their desktop. This one never asks for the PIN or password they have."""
 import os
 import sys
 
@@ -18,6 +18,7 @@ from tess_widgets import NOT_RUNNING, Call, Guide, Mirror, add_css, enroll_error
 APP = "io.github.adamkadaban.Tess"
 WEBSITE = "https://github.com/Adamkadaban/tess"
 FETCH_MODELS = "/usr/libexec/tess/fetch-models"
+AUTHORIZE = "/usr/libexec/tess/authorize"
 USER = GLib.get_user_name()
 EXTENSION = "tess-face@adamkadaban.github.io"
 FORCE = "\u2060".join("--force")  # word joiners, or a line may break after the hyphens
@@ -37,9 +38,8 @@ def tpm_help(message):
     if "TPM" not in message:
         return sentence(message)
     if not os.path.exists("/dev/tpmrm0"):
-        return ("This computer's security chip (TPM 2.0) is missing or switched off. Look for “TPM”, “PTT” or “fTPM” in the firmware "
-                "settings and switch it on.")
-    return f"The security chip (TPM) did not cooperate. {sentence(message)}"
+        return ("No TPM 2.0 security chip found. Check your firmware settings for “TPM”, “PTT”, or “fTPM” and turn it on.")
+    return f"TPM error: {sentence(message)}"
 
 
 def pam_text():
@@ -88,8 +88,76 @@ def enable_extension():
     return bool(lock_screen_uses_face())
 
 
+class Approved:
+    """A request that tessd accepts only from someone who just authenticated. One authentication is good for a few
+    minutes, so whoever sets up a PIN and then a face is asked once."""
+
+    ticket = None
+
+    def __init__(self, request, on_answer, on_progress=None, timeout=60):
+        self.request, self.on_answer, self.on_progress, self.timeout = request, on_answer, on_progress, timeout
+        self.call = None
+        self.asked = self.closed = False
+        if Approved.ticket:
+            self.send()
+        else:
+            self.ask()
+
+    def ask(self):
+        self.asked = True
+        self.call = Call({"op": "prepare", "user": USER}, self.authenticate, timeout=15)
+
+    def authenticate(self, prepared):
+        if prepared["result"] != "ok":
+            self.on_answer(prepared)
+            return
+        try:
+            process = Gio.Subprocess.new(["pkexec", AUTHORIZE], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+        except GLib.Error as e:
+            self.fail(e.message)
+            return
+        process.communicate_utf8_async(None, None, self.authenticated)
+
+    def authenticated(self, process, result):
+        _, ticket, errors = process.communicate_utf8_finish(result)
+        if self.closed:
+            return
+        status = process.get_exit_status() if process.get_if_exited() else -1
+        if status == 0:
+            Approved.ticket = ticket.strip()
+            self.send()
+        elif status == 126:
+            self.fail("")  # They closed the window.
+        elif "agent" in errors:
+            self.fail("Your desktop has no authentication window. Use “tessctl” in a terminal instead.")
+        elif status == 127:
+            self.fail("Authentication failed.")
+        else:
+            self.fail((errors.strip().splitlines() or ["Authentication failed."])[-1].removeprefix("Error: "))
+
+    def fail(self, message):
+        self.on_answer({"result": "denied", "reason": "not_authorized", "message": message})
+
+    def send(self):
+        self.call = Call({**self.request, "proof": {"ticket": Approved.ticket}}, self.answered, self.on_progress, self.timeout)
+
+    def answered(self, answer):
+        if answer.get("reason") == "not_authorized" and not self.asked:
+            self.ask()
+            return
+        self.on_answer(answer)
+
+    def tell(self, word):
+        self.call.tell(word)
+
+    def close(self):
+        self.closed = True
+        if self.call:
+            self.call.close()
+
+
 class Form(Adw.Dialog):
-    """A few secrets to type, one button, and whatever is wrong with them."""
+    """An explanation, perhaps a few fields, one button, and whatever is wrong with them."""
 
     def __init__(self, title, text, fields, button, request, done):
         super().__init__(title=title, content_width=420)
@@ -109,7 +177,8 @@ class Form(Adw.Dialog):
             row.connect("entry-activated", self.on_enter)
             rows.append(row)
             self.fields[key] = row
-        box.append(rows)
+        if fields:
+            box.append(rows)
         self.problem = label("", xalign=0.5, justify=Gtk.Justification.CENTER)
         box.append(self.problem)
         self.button = Gtk.Button(label=button, halign=Gtk.Align.CENTER, width_request=180,
@@ -118,7 +187,7 @@ class Form(Adw.Dialog):
         box.append(self.button)
         page.set_content(box)
         self.set_child(page)
-        self.set_focus(next(iter(self.fields.values())))
+        self.set_focus(next(iter(self.fields.values()), self.button))
         self.check()
 
     def values(self):
@@ -130,14 +199,14 @@ class Form(Adw.Dialog):
         if "new_pin" in v:
             pin, again = v["new_pin"], v["again"]
             if pin and not (pin.isascii() and pin.isdigit()):
-                return "A PIN has only the digits 0 to 9.", True
+                return "Use digits 0 to 9 only.", True
             if len(pin) > PIN_MAX:
                 return f"At most {PIN_MAX} digits.", True
             if len(pin) < PIN_MIN:
                 return f"At least {PIN_MIN} digits.", bool(pin)
             if pin != again:
-                return "The two PINs are different.", len(again) >= len(pin)
-        return ("", True) if all(v.values()) else ("Something is still empty.", False)
+                return "PINs do not match.", len(again) >= len(pin)
+        return ("", True) if all(v.values()) else ("Fill in all fields.", False)
 
     def check(self):
         text, say = self.wrong()
@@ -159,24 +228,21 @@ class Form(Adw.Dialog):
             return
         self.button.set_sensitive(False)
         self.problem.set_css_classes(["dim-label"])
-        self.problem.set_label("Checking")
+        self.problem.set_label("")
         self.running = self.ask()
 
     def ask(self):
-        return Call(self.request(self.values()), self.on_answer)
+        return Approved(self.request(self.values()), self.on_answer)
 
     def on_answer(self, answer):
         self.running = None
         if answer["result"] in ("denied", "error"):
             self.check()
             self.problem.set_css_classes(["bad"])
-            text = sentence(answer["message"])
-            if answer.get("reason") == "wrong_credential":
-                first = next(iter(self.fields.values()))
-                first.grab_focus()
-                text = f"That is not your {'login password' if first.get_title() == 'Login Password' else 'PIN or password'}."
+            text = sentence(answer["message"]) if answer["message"] else ""
             self.problem.set_label(text)
-            self.announce(text, Gtk.AccessibleAnnouncementPriority.HIGH)
+            if text:
+                self.announce(text, Gtk.AccessibleAnnouncementPriority.HIGH)
             return
         for row in self.fields.values():
             row.set_text("")
@@ -185,20 +251,18 @@ class Form(Adw.Dialog):
 
 
 class FaceForm(Form):
-    """Asks for the PIN and starts the camera. Hands over to FaceSetup once tessd accepted the PIN."""
+    """Starts the camera, and hands over to FaceSetup once tessd accepted that."""
 
     def __init__(self, parent, done):
-        super().__init__("Set Up Face", "Face is quick, but weaker than your PIN: a carefully made picture of you may get past it. "
-                         "Tess keeps measurements of your face on this computer, and no pictures.", (("token", "PIN or Password", "password"),), "Turn On Camera", None, None)
+        super().__init__("Set Up Face", "Face unlock is less secure than a PIN and may be fooled by a photo of you. "
+                         "Tess stores face measurements on this computer, not photos.", (), "Turn On Camera", None, None)
         self.parent, self.after = parent, done
 
     def ask(self):
-        return Call({"op": "face_enroll", "user": USER, "token": self.values()["token"], "samples": 8, "pictures": True},
-                    self.on_answer, self.on_accepted, timeout=60)
+        return Approved({"op": "face_enroll", "user": USER, "samples": 8, "pictures": True}, self.on_answer, self.on_accepted)
 
     def on_accepted(self, message, pixels):
         call, self.running = self.running, None
-        self.fields["token"].set_text("")
         setup = FaceSetup(call, self.parent, self.after)
         self.close()
         setup.present(self.parent)
@@ -278,15 +342,14 @@ class FaceSetup(Adw.Dialog):
         self.mirror.done = not missing
         self.mirror.symbol("object-select-symbolic", None if missing else "good")
         if enable_extension():
-            text = "Lock the screen and look at the camera to try it. Your PIN keeps working."
+            text = "To test it, lock the screen, wake it, and look at the camera. Your PIN still works."
         else:
-            text = "Sign out and back in once, so that the lock screen can use it. Your PIN keeps working."
+            text = "Sign out and back in once to enable it on the lock screen. Your PIN still works."
         self.say("Your face is set up", text, "good")
         self.offer("Done", self.close, True)
         self.done()
 
     def again(self):
-        # tessd wants the PIN each time, and this window does not remember it.
         self.close()
         FaceForm(self.parent, self.done).present(self.parent)
 
@@ -340,8 +403,8 @@ class Window(Adw.ApplicationWindow):
         self.face = Adw.PreferencesGroup(title="Face")
         self.face_row = self.row(self.face, "", self.set_up_face)
         self.turn = Adw.SwitchRow(title="Always Ask for a Head Turn")
-        self.turn.set_subtitle("Slower, and harder to fool with a picture of you. Otherwise only when it is too dark to see you in "
-                               "color, or you look different.")
+        self.turn.set_subtitle("Slower, but harder to fool with a photo. Otherwise, Tess only asks for a head turn when "
+                               "it is too dark for color or your appearance changes.")
         self.turn_changed = self.turn.connect("notify::active", lambda *_: self.on_turn())
         self.face.add(self.turn)
         self.remove = self.row(self.face, "Remove Face", self.remove_face, leads_on=False)
@@ -363,29 +426,29 @@ class Window(Adw.ApplicationWindow):
     def on_status(self, s):
         if s["result"] != "status":
             if s["message"] == NOT_RUNNING:
-                self.begin("The sign-in service is off", "You can still use your password. Restart the computer if this stays. The "
-                           "command “systemctl status tessd” shows what is wrong.", "Try Again", self.refresh)
+                self.begin("Sign-in service is not running", "Your password still works. Try restarting, or run "
+                           "“systemctl status tessd” to check the error.", "Try Again", self.refresh)
             elif s.get("reason") == "state_unreadable":
-                self.begin("Your PIN settings are damaged", "Your password still works. Starting over removes your PIN and face "
-                           "right away, so that you can set them up again.", "Start Over", self.start_over)
+                self.begin("PIN settings are damaged", "Your password still works. Starting over clears your PIN and face "
+                           "so you can set them up again.", "Start Over", self.start_over)
             else:
-                self.begin("Tess cannot work here yet", tpm_help(s["message"]), "Try Again", self.refresh)
+                self.begin("Tess cannot run here", tpm_help(s["message"]), "Try Again", self.refresh)
             self.banner.set_revealed(False)
             return
         self.status = s
         if not s["enrolled"]:
-            text = "Quicker to type than your password, and it only works on this computer: its security chip checks the PIN and " \
-                   "blocks guessing."
+            text = "Sign in with a PIN instead of your password. The TPM security chip checks it on this computer and " \
+                   "limits wrong guesses."
             title = "Sign in with a PIN"
             if home_needs_password():
                 title = "Unlock your screen with a PIN"
-                text = "Your files may be locked with your password. To be safe, keep using the password at the login screen, and " \
-                       "the PIN to unlock the screen afterwards.\n\n" + text
+                text = "Your home folder may be encrypted with your password. Use your password at the login screen, and your " \
+                       "PIN to unlock the screen afterwards.\n\n" + text
             else:
-                text += "\n\nAfter you sign in with the PIN, GNOME may ask you to unlock the “login keyring”, where apps save " \
-                        "passwords. Type your password there, not the PIN."
+                text += "\n\nWhen signing in with a PIN, GNOME may ask for your password to unlock the login keyring for " \
+                        "saved app passwords."
             if s["face_available"] or s["face_models_missing"]:
-                text += "\n\nOnce the PIN is set up, you can also unlock the screen with your face."
+                text += "\n\nOnce a PIN is set up, you can also unlock the screen with your face."
             self.begin(title, text, "Set Up PIN", self.set_up_pin)
             self.banner.set_revealed(False)
             return
@@ -393,25 +456,24 @@ class Window(Adw.ApplicationWindow):
         works = s["boot_state_ok"]
         problem = button = None
         if not works:
-            problem = "Your PIN stopped working, probably because an update changed how this computer starts. Your password " \
-                      "still works."
+            problem = "Your PIN stopped working, likely after a system or firmware update. Your password still works."
             button = "Set New PIN"
         elif not connected():
-            problem = "Your PIN is not used, because the sign-in settings were edited by hand. Keep using your password. An " \
-                      f"administrator can run “sudo pam-auth-update {FORCE}”, which replaces those edits."
+            problem = "PIN sign-in is disabled because PAM settings were edited manually. Use your password, or have an " \
+                      f"administrator run “sudo pam-auth-update {FORCE}” to reset them."
         self.banner.set_title(problem or "")
         self.banner.set_button_label(button)
         self.banner.set_revealed(problem is not None)
         if not works:
             pin = "Not working."
         elif not s["pin_available"]:
-            pin = "Paused after too many wrong tries. Use your password; the security chip allows the PIN again after a while."
+            pin = "Paused after too many wrong attempts. Use your password until the TPM lockout clears."
         elif not connected():
             pin = "Set up, but not used."
         elif home_needs_password():
-            pin = "On. Use it to unlock the screen. At the login screen, use your password, or your files may stay locked."
+            pin = "On for screen unlock. Use your password at the login screen so your encrypted files stay accessible."
         else:
-            pin = "On. Signs you in and unlocks the screen. If GNOME asks to unlock the “login keyring”, type your password."
+            pin = "On. Signs you in and unlocks the screen. GNOME may still ask for your password to unlock the login keyring."
         self.pin.set_description(pin)
         self.pin_row.set_title("Change PIN" if works else "Set New PIN")
         self.pin_row.set_subtitle("Forgot it? Use your login password." if works else "")
@@ -422,9 +484,9 @@ class Window(Adw.ApplicationWindow):
         if self.downloading:
             about = "Downloading"
         elif s["face_models_missing"]:
-            about = "Downloads the recognition models first (68 MB)"
+            about = "Requires downloading face models (68\u00a0MB)"
         elif enrolled and not s["face_in_color"]:
-            about = "It was too dark for color last time, so face always asks for a head turn"
+            about = "Too dark for color last time; head turn is required"
         else:
             about = ""
         self.face_row.set_subtitle(about)
@@ -457,22 +519,22 @@ class Window(Adw.ApplicationWindow):
 
     # Actions
 
-    def pin_form(self, title, text, button, done, first="Login Password"):
-        Form(title, text, (("token", first, "password"), ("new_pin", "New PIN", "pin"), ("again", "Repeat New PIN", "pin")),
-             button, lambda v: {"op": "set_pin", "user": USER, "token": v["token"], "pin": v["new_pin"]}, done).present(self)
+    def pin_form(self, title, text, button, done):
+        Form(title, text, (("new_pin", "New PIN", "pin"), ("again", "Repeat New PIN", "pin")), button,
+             lambda v: {"op": "set_pin", "user": USER, "pin": v["new_pin"]}, done).present(self)
 
     def set_up_pin(self):
-        self.pin_form("Set Up PIN", f"Choose a PIN of {PIN_MIN} to {PIN_MAX} digits. Your password is only needed to "
-                      "check that it is you. Tess does not keep it.", "Create PIN",
+        self.pin_form("Set Up PIN", f"Choose a {PIN_MIN} to {PIN_MAX} digit PIN. Your system then asks for your password to verify "
+                      "your account.", "Create PIN",
                       lambda _: self.refresh(self.offer_face))
 
     def offer_face(self):
         s = self.status
         if not (s.get("face_available") or s.get("face_models_missing")) or s.get("face_enrolled"):
             return
-        body = "It takes about ten seconds. Your PIN keeps working."
+        body = "Setup takes about 10 seconds. Your PIN still works."
         if s.get("face_models_missing"):
-            body += " Tess first downloads the recognition models (68 MB)."
+            body += " Tess will download the face models (68\u00a0MB) first."
         ask = Adw.AlertDialog(heading="Unlock With Your Face Too?", body=body,
                               default_response="yes", close_response="no")
         ask.add_response("no", "Not Now")
@@ -483,10 +545,13 @@ class Window(Adw.ApplicationWindow):
 
     def change_pin(self):
         if self.status["boot_state_ok"]:
-            self.pin_form("Change PIN", "Type your current PIN, or your login password if you forgot it.", "Change",
-                          lambda _: self.toast("PIN changed"), "Current PIN or Password")
+            self.pin_form("Change PIN", f"Choose a new {PIN_MIN} to {PIN_MAX} digit PIN. Your system may then ask for your current "
+                          "PIN. If you forgot it, use your login password.",
+                          "Change", lambda _: self.toast("PIN changed"))
         else:
-            self.pin_form("Set New PIN", "The old PIN no longer works. Your password is needed to check that it is you.", "Set PIN", lambda _: self.toast("Your PIN works again"))
+            self.pin_form("Set New PIN", f"Your old PIN no longer works. Choose a new {PIN_MIN} to {PIN_MAX} digit PIN. Your system "
+                          "then asks for your password to verify your account.",
+                          "Set PIN", lambda _: self.toast("New PIN set"))
 
     def confirm(self, heading, body, button, request, done):
         ask = Adw.AlertDialog(heading=heading, body=body, default_response="cancel", close_response="cancel")
@@ -519,7 +584,7 @@ class Window(Adw.ApplicationWindow):
             if self.status.get("face_available"):
                 self.set_up_face()
             else:
-                self.toast("The models are here, but face is still not available")
+                self.toast("Models downloaded, but face unlock is still unavailable")
 
         def finished(process, result):
             self.downloading = False
@@ -527,7 +592,7 @@ class Window(Adw.ApplicationWindow):
             if process.get_if_exited() and process.get_exit_status() == 0:
                 self.refresh(downloaded)
             elif process.get_if_exited() and process.get_exit_status() in (126, 127):
-                self.toast("Nothing was downloaded, because that needs an administrator")
+                self.toast("Download cancelled: administrator permission is required")
             else:
                 self.toast((errors.strip().splitlines() or ["The download failed"])[-1])
         if self.downloading:
@@ -563,11 +628,17 @@ class Window(Adw.ApplicationWindow):
             self.turn.set_sensitive(False)
             Call(ask, saved)
             return
-        # Making face easier to fool needs the PIN. The switch follows once that worked.
+        # Making face easier to fool needs approval. The switch follows once that worked.
         self.set_turn(True)
-        Form("Head Turn Only When Needed", "Face then asks for a head turn only if the color camera cannot confirm that it is you.",
-             (("token", "PIN or Password", "password"),), "Confirm", lambda v: {**ask, "token": v["token"]},
-             lambda _: self.toast("Face asks for a head turn only when needed")).present(self)
+
+        def allowed(answer):
+            self.turn.set_sensitive(True)
+            if answer["result"] == "ok":
+                self.toast("Face asks for a head turn only when needed")
+            elif answer["message"]:
+                self.toast(sentence(answer["message"]))
+        self.turn.set_sensitive(False)
+        Approved(ask, allowed)
 
 
 class App(Adw.Application):
@@ -580,8 +651,7 @@ class App(Adw.Application):
     def about(self):
         about = Adw.AboutDialog(application_name="Tess", application_icon=APP, version=version(), developer_name="Adam Hassan",
                                 website=WEBSITE, issue_url=f"{WEBSITE}/issues", license_type=Gtk.License.MIT_X11,
-                                comments="Sign in with a PIN that this computer's security chip checks, and unlock the screen with your "
-                                         "face.")
+                                comments="Sign in with a TPM-backed PIN and unlock the screen with your face.")
         about.present(self.props.active_window)
 
     def do_activate(self):

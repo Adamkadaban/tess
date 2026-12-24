@@ -9,6 +9,7 @@ mod harden;
 mod seat;
 mod shadow;
 mod store;
+mod ticket;
 mod vault;
 
 use std::collections::HashMap;
@@ -258,6 +259,8 @@ fn op_name(r: &Request) -> &'static str {
         Request::Authenticate { .. } => "authenticate",
         Request::PasswordChanged { .. } => "password_changed",
         Request::Face { .. } => "face",
+        Request::Prepare { .. } => "prepare",
+        Request::Authorize { .. } => "authorize",
         Request::SetPin { .. } => "set_pin",
         Request::TurnOff { .. } => "turn_off",
         Request::FaceEnroll { .. } => "face_enroll",
@@ -273,6 +276,7 @@ fn outcome(r: &Response) -> String {
         Response::Status(_) => "status".into(),
         Response::Progress(_) => "progress".into(),
         Response::Authenticated { method, .. } => format!("authenticated via {method:?}"),
+        Response::Ticket { .. } => "ticket".into(),
         Response::Ok => "ok".into(),
         Response::Denied { reason, .. } => format!("denied ({reason:?})"),
         Response::Error { message } => format!("error ({message})"),

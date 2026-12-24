@@ -2,6 +2,14 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.5.0 (2026-12-24)
+
+- Tess no longer has fields for your current PIN or password. Your desktop asks for them in its own window, and one
+  answer is good for five minutes, so setting up a PIN and then your face asks only once.
+- Downloading the face models no longer needs an administrator.
+- After an administrator changed your password, face no longer has to be set up again.
+- Shorter, clearer text throughout the app.
+
 ## 0.4.0 (2026-12-24)
 
 - tess no longer stores your login password, not even encrypted. Upgrading removes the copy that 0.3 kept. Your PIN and

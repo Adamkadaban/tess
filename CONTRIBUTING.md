@@ -61,6 +61,7 @@ Secrets stay put:
 - The first PIN needs the login password. The PIN is good for `sudo`, so no program may choose one.
 - A lock on the account stops the PIN and the face. State counts only for the user name and ID it was made for.
 - Weakening a setting needs the PIN or password. An unlocked session is not enough.
+- The app never asks for either. The desktop does, through `pkexec` and `crates/tessctl/src/bin/authorize.rs`.
 - The app and the extension decide nothing. tessd does.
 
 Face stays a convenience:

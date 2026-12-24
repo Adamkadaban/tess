@@ -18,7 +18,14 @@ tess never stores the login password, not even encrypted. In `/var/lib/tess`, re
 password. tess neither changes nor opens it, so after a PIN sign-in GNOME has to ask for the password.
 
 The first PIN needs the login password. The PIN is good for `sudo`, so otherwise any program running as the user could
-choose a PIN and become root with it. Replacing the PIN needs the current one or the password.
+choose a PIN and become root with it. Replacing the PIN, adding a face or making face easier to fool needs the current PIN
+or the password.
+
+The Tess app never sees either. It starts a small helper with `pkexec`, so the desktop asks in its own window. The helper
+then gets a random ticket from `tessd` and hands it to the app. Only root can ask for a ticket, and only right after the
+PIN or password was typed in that window, so a fingerprint is not enough. A ticket is good for one user and five minutes,
+and only the latest one counts. Someone who gets to an unlocked computer in that time, with Tess still open, can change
+the PIN or add a face.
 
 ## The TPM gate
 
@@ -146,7 +153,7 @@ opens both on its own.
 - Secure Boot keys or settings changed (for example by a firmware, `fwupd` or Windows update), or the TPM was cleared
   or replaced: the PIN stops working. The prompt says so, and a new PIN fixes it.
 - Password changed with `passwd` or in the settings: PIN and face go on as before.
-- Password changed without tess noticing, usually by root: the PIN goes on working, but after a restart face waits for the
-  PIN. Changing the PIN with the new password makes a new `K`, so the face has to be set up again.
+- Password changed without tess noticing, usually by root: the PIN goes on working. After a restart, face waits for
+  the PIN until both the new password and the PIN were used once without a restart in between.
 - `/var/lib/tess` lost, or tess removed: sign in with the password.
 - `tessd` down or hung: PAM gives up after a few seconds and `pam_unix` handles the password.

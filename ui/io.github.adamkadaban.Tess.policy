@@ -5,13 +5,25 @@
   <vendor>Tess</vendor>
   <action id="io.github.adamkadaban.Tess.fetch-models">
     <description>Download the face recognition models</description>
-    <message>Tess wants to download the face recognition models for this computer</message>
+    <message>Authentication is required to download face recognition models</message>
     <icon_name>io.github.adamkadaban.Tess</icon_name>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin</allow_active>
+      <!-- Fixed files with fixed checksums, always to the same place. -->
+      <allow_active>yes</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/tess/fetch-models</annotate>
+  </action>
+  <action id="io.github.adamkadaban.Tess.authorize">
+    <description>Change your PIN and face</description>
+    <message>Authentication is required to change your PIN or face settings</message>
+    <icon_name>io.github.adamkadaban.Tess</icon_name>
+    <defaults>
+      <allow_any>auth_self</allow_any>
+      <allow_inactive>auth_self</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/tess/authorize</annotate>
   </action>
 </policyconfig>

@@ -164,7 +164,11 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
     let Some(token) = pam.get_authtok(prompt) else {
         return PAM_IGNORE;
     };
-    let request = Request::Authenticate { user, token };
+    let request = Request::Authenticate {
+        user,
+        token,
+        service: pam.service(),
+    };
     match call_at(&opts.socket, &request, opts.auth_timeout) {
         // A PIN must not be handed to later modules: pam_gnome_keyring would try it as the password of the
         // keyring, or create a new one with it. A password is left for it, and opens the keyring as usual.

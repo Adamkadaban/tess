@@ -4,10 +4,14 @@
 #   sudo tools/fetch-models.sh [DIR]      default: /usr/share/tess/models
 set -euo pipefail
 umask 022
-# Whoever approves the dialog of the Tess app approves only the usual place.
+# The Tess app may run this as root without asking anyone, but only for the usual place.
 [[ -z "${PKEXEC_UID:-}" ]] || set --
 DEST="${1:-/usr/share/tess/models}"
 mkdir -p "$DEST"
+
+# Root only writes the files. Talking to other computers does not need it.
+download=(curl)
+[[ "$EUID" != 0 ]] || download=(setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs curl)
 
 fetch() {
   local name="$1" url="$2" sha="$3"
@@ -15,7 +19,7 @@ fetch() {
   echo "$sha  $DEST/$name" | sha256sum -c --status - 2>/dev/null && return
   # Next to its destination, so that it appears there complete or not at all.
   tmp="$(mktemp "$DEST/.download.XXXXXX")"
-  curl -fsSL --retry 3 --connect-timeout 20 --speed-limit 1000 --speed-time 30 -o "$tmp" "$url" || { rm -f "$tmp"; echo "could not download $name" >&2; exit 1; }
+  "${download[@]}" -fsSL --retry 3 --connect-timeout 20 --speed-limit 1000 --speed-time 30 "$url" | cat > "$tmp" || { rm -f "$tmp"; echo "could not download $name" >&2; exit 1; }
   echo "$sha  $tmp" | sha256sum -c --quiet - || { rm -f "$tmp"; echo "checksum mismatch for $name" >&2; exit 1; }
   chmod 0644 "$tmp"
   mv "$tmp" "$DEST/$name"

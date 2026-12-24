@@ -100,15 +100,21 @@ t_password_change() {
   check "and the PIN changes it back" set_pin "$PIN2" "$PIN"
 }
 
+stored_key() { sudo python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['key'])" "/var/lib/tess/users/$(id -u "$U").json"; }
+
 t_root_reset() {
   say "root changes the password: the PIN goes on as before"
-  local before
+  local before old
   da_clear
   before="$(da_counter)"
+  old="$(stored_key)"
+  sudo systemctl restart tessd; sleep 0.5
   echo "$U:$PW" | sudo chpasswd
   check "the new password signs in" pam_login "$PW"
+  check "but cannot turn on face yet" test "$old" = "$(stored_key)"
   check "no TPM attempt is spent on it" test "$(da_counter)" -eq "$before"
   check "the PIN signs in" pam_login "$PIN"
+  check "and connects the new password" test "$old" != "$(stored_key)"
   check "the new password sets a new PIN" set_pin "$PW" "$PIN2"
   check "which signs in" pam_login "$PIN2"
   check "back to the first PIN" set_pin "$PIN2" "$PIN"
@@ -215,7 +221,7 @@ t_unprivileged() {
   check "nor has the stored state" bash -c "! sudo grep -rqF '$PW' /var/lib/tess"
   check "not even encrypted" bash -c "! sudo grep -rq '\"password\"' /var/lib/tess"
   check "which only root can read" not sudo -u "$U" ls /var/lib/tess/users
-  reply="$(user_socket_call "$U" "{\"op\":\"set_pin\",\"user\":\"$U\",\"token\":\"\",\"pin\":\"$PIN2\"}")"
+  reply="$(user_socket_call "$U" "{\"op\":\"set_pin\",\"user\":\"$U\",\"proof\":{\"typed\":\"\"},\"pin\":\"$PIN2\"}")"
   echo "$reply"
   check "a program of the user cannot choose a PIN" grep -q wrong_credential <<<"$reply"
   reply="$(user_socket_call nobody "{\"op\":\"turn_off\",\"user\":\"$U\"}")"
@@ -301,6 +307,55 @@ json.dump(s, open(sys.argv[1], 'w'))" "$file"
   check "the PIN works as before" pam_login "$PIN"
 }
 
+# Asks tessd as a user, with the ticket if there is one.
+set_pin_with() { user_socket_call "$1" "{\"op\":\"set_pin\",\"user\":\"$U\",\"proof\":{\"ticket\":\"$2\"},\"pin\":\"$3\"}"; }
+# What the desktop does when the app asks: its window runs the PAM service polkit-1, then pkexec the helper.
+polkit_auth() { printf '%s\n' "$2" | sudo timeout 40 pamtester polkit-1 "$1" authenticate >/dev/null 2>&1; }
+helper() { sudo env PKEXEC_UID="$(id -u "$1")" /usr/libexec/tess/authorize; }
+authorize() { user_socket_call "$1" "{\"op\":\"prepare\",\"user\":\"$1\"}" >/dev/null; polkit_auth "$1" "$2" && helper "$1"; }
+
+t_ticket() {
+  say "a ticket from the authentication window"
+  local ticket old
+  sudo useradd -m tessother 2>/dev/null; echo "tessother:$PW2" | sudo chpasswd
+  check "nobody makes one for themselves" grep -q not_permitted <<<"$(user_socket_call "$U" "{\"op\":\"authorize\",\"user\":\"$U\"}")"
+  check "the helper refuses without pkexec" not sudo /usr/libexec/tess/authorize
+  check "or without root" not sudo -u "$U" env PKEXEC_UID=0 /usr/libexec/tess/authorize
+  check "a made up one is refused" grep -q not_authorized <<<"$(set_pin_with "$U" "" "$PIN2")"
+  check "nobody gets one without typing anything" not helper "$U"
+  pam_login "$PIN"
+  check "a sign-in elsewhere does not count" not helper "$U"
+  polkit_auth "$U" "$PIN"; sleep 11
+  check "nor does one from a while ago" not helper "$U"
+  old="$(authorize "$U" "$PIN")"
+  check "one answer gives one ticket" not helper "$U"
+  ticket="$(authorize "$U" "$PIN")"
+  check "an older one is refused" grep -q not_authorized <<<"$(set_pin_with "$U" "$old" "$PIN2")"
+  check "someone else's is refused" grep -q not_authorized <<<"$(set_pin_with "$U" "$(authorize tessother "$PW2")" "$PIN2")"
+  check "someone else cannot use it" grep -q not_permitted <<<"$(set_pin_with tessother "$ticket" "$PIN2")"
+  check "an easy PIN is refused" grep -q "too easy" <<<"$(set_pin_with "$U" "$ticket" 1234)"
+  check "it changes the PIN, also after that" grep -q '"ok"' <<<"$(set_pin_with "$U" "$ticket" "$PIN2")"
+  check "which signs in" pam_login "$PIN2"
+  check "and again, without asking" grep -q '"ok"' <<<"$(set_pin_with "$U" "$ticket" "$PIN")"
+  check "which signs in too" pam_login "$PIN"
+  sudo systemctl restart tessd; sleep 0.5
+  check "a restart of tessd ends it" grep -q not_authorized <<<"$(set_pin_with "$U" "$ticket" "$PIN2")"
+  sudo userdel -r tessother 2>/dev/null
+}
+
+t_first_pin_by_ticket() {
+  say "the first PIN with the authentication window"
+  sudo -u "$U" tessctl turn-off >/dev/null
+  check "without a PIN, tess stays out of the way" bash -c "! printf '%s\n' '$PW' | sudo pamtester polkit-1 $U authenticate 2>&1 | grep -q '^PIN'"
+  user_socket_call "$U" "{\"op\":\"prepare\",\"user\":\"$U\"}"
+  check "sign-in elsewhere does not change" pam_login "$PW"
+  check "a wrong password is refused" not polkit_auth "$U" wrong
+  check "the password is accepted" polkit_auth "$U" "$PW"
+  check "the first PIN is set" grep -q '"ok"' <<<"$(set_pin_with "$U" "$(helper "$U")" "$PIN")"
+  check "and signs in" pam_login "$PIN"
+  check "the password is connected to face at once" not grep -qx None <<<"$(stored_key)"
+}
+
 t_state_lost() {
   say "losing everything tess stored costs nothing"
   sudo systemctl stop tessd
@@ -348,6 +403,8 @@ t_user_id_reused
 t_damaged_state
 t_flood
 t_upgrade
+t_ticket
+t_first_pin_by_ticket
 t_state_lost
 t_turn_off
 

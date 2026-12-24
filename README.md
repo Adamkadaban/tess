@@ -30,9 +30,9 @@ sudo apt install ./tess_*_amd64.deb
 
 Sign out and back in, open **Tess**, and choose **Set Up PIN**. To uninstall, run `sudo apt remove tess`.
 
-GNOME unlocks your saved passwords only with your login password. If you sign in with the PIN, it asks for the password
-when an app first needs one of them. To avoid that, type your password once after a restart and use the PIN or your face
-from then on.
+GNOME only unlocks saved passwords (the login keyring) with your login password. If you sign in with a PIN, GNOME
+asks for your password when an app first needs it. To avoid this, sign in with your password once after rebooting,
+then use your PIN or face.
 
 <div align="center">
 <img src="docs/images/settings.png" width="460" alt="Tess with a PIN and face set up">
@@ -50,8 +50,8 @@ Your PIN only works on your computer, and the TPM in it blocks repeated guesses.
 encryption, so use LUKS if your computer could get stolen.
 
 Face is weaker. In simulated tests, 3 of about 1.1 million attempts by strangers got in, but only one person has
-tried it with a real camera, and someone with a good infrared picture of you may be able to fool it. It is off until you set it up, never works right after a
-restart, and turns off after five failed tries.
+tried it with a real camera, and someone with a good infrared photo of you may be able to fool it. It is off until you
+set it up, never works right after a restart, and turns off after five failed tries.
 
 No outside audit has been done. See the [threat model](docs/threat-model.md) and
 [how face was tested](docs/face-evaluation.md). Please report problems [privately](SECURITY.md).

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use tess_proto::{DenyReason, Method, Request, Response, Status};
+use tess_proto::{DenyReason, Method, Proof, Request, Response, Status};
 use tess_tpm::{Error as TpmError, LockoutState, Tpm};
 use zeroize::Zeroizing;
 
@@ -18,7 +18,8 @@ use crate::face::{
 };
 use crate::shadow::{self, Account};
 use crate::store::{STATE_VERSION, Store, UserState};
-use crate::vault;
+use crate::ticket::Tickets;
+use crate::vault::{self, PasswordKey};
 
 pub const DEFAULT_PCRS: &[u8] = &[7];
 const MAX_FACE_FAILURES: u32 = 5;
@@ -28,17 +29,24 @@ const PIN_MAX: usize = 16;
 /// one that the typing was meant to stop.
 const TYPING: Duration = Duration::from_secs(4);
 
-/// A PIN or password sign-in this boot. Only such a sign-in gives the key that face templates are
+/// How long someone may take to authenticate for their first PIN.
+const PREPARED: Duration = Duration::from_secs(120);
+/// The PAM service of the authentication window.
+const POLKIT: &str = "polkit-1";
+/// How soon after typing their PIN or password there someone gets a ticket.
+const TYPED: Duration = Duration::from_secs(10);
+
+/// A PIN or password sign-in this boot. Only such a sign-in gives the user's key, which their face is
 /// encrypted with.
 struct Session {
-    face_key: Zeroizing<[u8; 32]>,
+    key: Zeroizing<Vec<u8>>,
     signed_in: Duration,
 }
 
 impl Session {
-    fn new(key: &[u8], uid: u32) -> Self {
+    fn new(key: Zeroizing<Vec<u8>>) -> Self {
         Self {
-            face_key: template_key(key, uid),
+            key,
             signed_in: since_boot(),
         }
     }
@@ -126,6 +134,12 @@ pub struct Engine {
     face_running: HashMap<u32, Vec<Arc<AtomicBool>>>,
     /// When a user last started typing at the lock screen.
     typing: HashMap<u32, Instant>,
+    /// When a user without a PIN said that they will authenticate to set one up.
+    prepared: HashMap<u32, Instant>,
+    typed_for_polkit: HashMap<u32, Instant>,
+    tickets: Tickets,
+    /// Made from a correct password that did not open the user's key, until that is known.
+    passwords: HashMap<u32, PasswordKey>,
 }
 
 fn deny(reason: DenyReason, message: impl Into<String>) -> Response {
@@ -209,6 +223,10 @@ impl Engine {
             face_failures: HashMap::new(),
             face_running: HashMap::new(),
             typing: HashMap::new(),
+            prepared: HashMap::new(),
+            typed_for_polkit: HashMap::new(),
+            tickets: Tickets::default(),
+            passwords: HashMap::new(),
         }
     }
 
@@ -261,7 +279,7 @@ impl Engine {
                 .and_then(|uid| self.face_verify_job(uid, &user, &service)),
             Request::FaceEnroll {
                 user,
-                token,
+                proof,
                 samples,
                 pictures,
             } => self
@@ -274,7 +292,7 @@ impl Engine {
                             "sit at the computer to set up your face",
                         ));
                     }
-                    self.face_enroll_job(uid, &user, &token, samples, pictures)
+                    self.face_enroll_job(uid, &user, &proof, samples, pictures)
                 }),
             other => {
                 return Step::Done(match self.dispatch(peer, other) {
@@ -329,12 +347,12 @@ impl Engine {
             },
             Ok(Some(template)) => {
                 let saved = self.require_state(job_uid, user).and_then(|mut state| {
-                    let key = &self
+                    let session = self
                         .established
                         .get(&job_uid)
-                        .ok_or_else(|| deny(DenyReason::FaceNotEstablished, "sign-in expired"))?
-                        .face_key;
-                    state.face = Some(seal_template(key, job_uid, &template).map_err(error)?);
+                        .ok_or_else(|| deny(DenyReason::FaceNotEstablished, "sign-in expired"))?;
+                    let key = template_key(&session.key, job_uid);
+                    state.face = Some(seal_template(&key, job_uid, &template).map_err(error)?);
                     state.face_in_color = template.color.is_some();
                     self.save(&state)
                 });
@@ -354,9 +372,17 @@ impl Engine {
                 self.status(uid, &user, service.as_deref())
                     .map(Response::Status)
             }
-            Request::Authenticate { user, token } => {
+            Request::Authenticate {
+                user,
+                token,
+                service,
+            } => {
                 let uid = self.authorize(peer, &user, Access::RootOnly)?;
-                self.authenticate(uid, &user, &token)
+                let answer = self.authenticate(uid, &user, &token)?;
+                if service.as_deref() == Some(POLKIT) {
+                    self.typed_for_polkit.insert(uid, Instant::now());
+                }
+                Ok(answer)
             }
             Request::PasswordChanged { user, old, new } => {
                 let uid = self.authorize(peer, &user, Access::RootOnly)?;
@@ -365,19 +391,41 @@ impl Engine {
             Request::Face { .. } | Request::FaceEnroll { .. } => {
                 Err(error("face requests are scheduled by begin()"))
             }
+            Request::Prepare { user } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                self.prepared.insert(uid, Instant::now());
+                Ok(Response::Ok)
+            }
+            Request::Authorize { user } => {
+                let uid = self.authorize(peer, &user, Access::RootOnly)?;
+                usable(&user)?;
+                self.prepared.remove(&uid);
+                // polkit may also be content with a fingerprint, a face or nothing, and that must not be enough
+                // to choose a PIN.
+                let typed = self.typed_for_polkit.remove(&uid);
+                if typed.is_none_or(|at| at.elapsed() >= TYPED) {
+                    return Err(deny(
+                        DenyReason::NotAuthorized,
+                        "this needs your PIN or password, typed in the authentication window",
+                    ));
+                }
+                let ticket = self.tickets.issue(uid, since_boot()).map_err(error)?;
+                Ok(Response::Ticket { ticket })
+            }
             Request::SetPin {
                 user,
-                token,
+                proof,
                 pin,
                 pcrs,
             } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.set_pin(uid, &user, &token, &pin, pcrs)
+                self.set_pin(uid, &user, &proof, &pin, pcrs)
             }
             Request::TurnOff { user } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
                 self.store.remove(uid).map_err(error)?;
                 self.established.remove(&uid);
+                self.passwords.remove(&uid);
                 Ok(Response::Ok)
             }
             Request::FaceRemove { user } => {
@@ -399,16 +447,16 @@ impl Engine {
             Request::FaceSettings {
                 user,
                 always_turn,
-                token,
+                proof,
             } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
                 let mut state = self.require_state(uid, &user)?;
                 // An unlocked session alone must not be enough to make face easier to fool.
                 if state.face_always_turn && !always_turn {
-                    let token = token.ok_or_else(|| {
-                        deny(DenyReason::WrongCredential, "PIN or password needed")
-                    })?;
-                    self.authenticate(uid, &user, &token)?;
+                    let proof = proof
+                        .ok_or_else(|| deny(DenyReason::NotAuthorized, "PIN or password needed"))?;
+                    self.prove(uid, &user, &proof)?;
+                    state = self.require_state(uid, &user)?; // Proving may have linked the password.
                 }
                 state.face_always_turn = always_turn;
                 self.save(&state)?;
@@ -466,6 +514,14 @@ impl Engine {
 
     fn status(&mut self, uid: u32, user: &str, service: Option<&str>) -> Result<Status, Response> {
         let state = self.load(uid, user)?;
+        if state.is_none() && service == Some(POLKIT) && self.is_prepared(uid) {
+            // Lets pam_tess ask for the password, and tessd see it.
+            return Ok(Status {
+                enrolled: true,
+                boot_state_ok: true,
+                ..Status::default()
+            });
+        }
         let account = shadow::account(user);
         // Every sign-in of everyone asks this first. Whoever has no PIN must not wait for the TPM.
         if service.is_some() && (state.is_none() || !matches!(account, Account::Usable)) {
@@ -515,19 +571,57 @@ impl Engine {
         })
     }
 
+    fn is_prepared(&self, uid: u32) -> bool {
+        self.prepared
+            .get(&uid)
+            .is_some_and(|at| at.elapsed() < PREPARED)
+    }
+
+    fn prove(&mut self, uid: u32, user: &str, proof: &Proof) -> Result<(), Response> {
+        usable(user)?;
+        match proof {
+            Proof::Typed(token) => self.authenticate(uid, user, token).map(drop),
+            Proof::Ticket(ticket) if self.tickets.valid(uid, ticket, since_boot()) => Ok(()),
+            Proof::Ticket(_) => Err(deny(
+                DenyReason::NotAuthorized,
+                "authentication is needed again",
+            )),
+        }
+    }
+
     fn authenticate(&mut self, uid: u32, user: &str, token: &str) -> Result<Response, Response> {
-        let state = self.require_state(uid, user)?;
+        let state = self.load(uid, user)?;
+        if state.is_none() && !self.is_prepared(uid) {
+            return Err(deny(DenyReason::NotEnrolled, "no PIN is set up"));
+        }
         usable(user)?;
         let is_password = shadow::verify(user, token.as_bytes());
-        let key = if is_password {
-            // Does not open if root changed the password, which is right all the same.
-            vault::unlock_key(token, uid, &state.key).map_err(error)?
-        } else {
-            Some(self.key_from_pin(uid, &state, token)?)
+        let key = match &state {
+            Some(s) if is_password => match &s.key {
+                Some(locked) => vault::unlock_key(token, uid, locked).map_err(error)?,
+                None => None,
+            },
+            Some(s) => Some(self.key_from_pin(uid, s, token)?),
+            None if is_password => None,
+            None => {
+                return Err(deny(
+                    DenyReason::WrongCredential,
+                    "login password is incorrect",
+                ));
+            }
         };
         if let Some(key) = key {
-            self.established.insert(uid, Session::new(&key, uid));
+            self.established.insert(uid, Session::new(key));
             self.face_failures.remove(&uid);
+        } else {
+            // The first PIN is about to be set up, or the password was changed without tess.
+            self.passwords
+                .insert(uid, PasswordKey::new(token).map_err(error)?);
+        }
+        if let Some(state) = state
+            && let Err(e) = self.link_password(uid, state)
+        {
+            eprintln!("tessd: uid={uid} the password cannot turn on face yet: {e:?}");
         }
         Ok(Response::Authenticated {
             method: if is_password {
@@ -536,6 +630,17 @@ impl Engine {
                 Method::Pin
             },
         })
+    }
+
+    /// Once both the password and the user's key are known, one can open the other after a restart.
+    fn link_password(&mut self, uid: u32, mut state: UserState) -> Result<(), Response> {
+        if let Some(session) = self.established.get(&uid)
+            && let Some(password) = self.passwords.remove(&uid)
+        {
+            state.key = Some(password.lock(uid, &session.key).map_err(error)?);
+            self.save(&state)?;
+        }
+        Ok(())
     }
 
     /// Releases the user's key from the TPM, if this is their PIN.
@@ -579,16 +684,21 @@ impl Engine {
                 "new password does not match shadow",
             ));
         }
-        let key = vault::unlock_key(old, uid, &state.key)
-            .map_err(error)?
-            .ok_or_else(|| {
-                deny(
-                    DenyReason::WrongCredential,
-                    "the key belongs to an older password",
-                )
-            })?;
-        state.key = vault::lock_key(new, uid, &key).map_err(error)?;
-        self.save(&state)?;
+        let known = match &state.key {
+            Some(locked) => vault::unlock_key(old, uid, locked).map_err(error)?,
+            None => None,
+        };
+        let password = PasswordKey::new(new).map_err(error)?;
+        match known {
+            Some(key) => {
+                state.key = Some(password.lock(uid, &key).map_err(error)?);
+                self.save(&state)?;
+            }
+            None => {
+                self.passwords.insert(uid, password);
+                self.link_password(uid, state)?;
+            }
+        }
         Ok(Response::Ok)
     }
 
@@ -598,19 +708,17 @@ impl Engine {
         &mut self,
         uid: u32,
         user: &str,
-        token: &str,
+        proof: &Proof,
         pin: &str,
         pcrs: Option<Vec<u8>>,
     ) -> Result<Response, Response> {
         usable(user)?;
         let before = self.load(uid, user)?;
-        let is_password = shadow::verify(user, token.as_bytes());
-        if before.is_none() && !is_password {
-            return Err(deny(
-                DenyReason::WrongCredential,
-                "login password is incorrect",
-            ));
+        if before.is_none() && matches!(proof, Proof::Typed(_)) {
+            self.prepared.insert(uid, Instant::now());
         }
+        self.prove(uid, user, proof)?;
+        self.prepared.remove(&uid);
         check_new_pin(pin)?;
         let pcrs = pcrs
             .or_else(|| before.as_ref().map(|s| s.pcrs.clone()))
@@ -618,25 +726,24 @@ impl Engine {
         if pcrs.iter().any(|&p| p > 23) {
             return Err(deny(DenyReason::BadRequest, "PCR index out of range"));
         }
-        // Keeping the key keeps the face. A password that root changed does not open it.
-        let kept = match &before {
-            Some(s) if is_password => vault::unlock_key(token, uid, &s.key).map_err(error)?,
-            Some(s) => Some(self.key_from_pin(uid, s, token)?),
-            None => None,
-        };
-        let before = before.filter(|_| kept.is_some());
-        let key = match kept {
-            Some(key) => key,
-            None => self.tpm_call(|t| t.random_key())?,
+        // Keeping the key keeps the face. A password that root changed does not give it.
+        let kept = before.and_then(|s| {
+            let key = self.established.get(&uid)?.key.clone();
+            // Proving may have linked the password meanwhile.
+            Some((self.load(uid, user).ok().flatten().unwrap_or(s), key))
+        });
+        let (before, key) = match kept {
+            Some((state, key)) => (Some(state), key),
+            None => (None, self.tpm_call(|t| t.random_key())?),
         };
         let auth = auth_value("pin", uid, pin.as_bytes());
         let sealed = self.tpm_call(|t| t.seal(&key, &auth, &pcrs))?;
         if self.tpm_call(|t| t.unseal(&sealed, &auth))?.as_slice() != key.as_slice() {
             return Err(error("sealed key did not round-trip"));
         }
-        let by_password = match &before {
-            Some(s) if !is_password => s.key.clone(),
-            _ => vault::lock_key(token, uid, &key).map_err(error)?,
+        let by_password = match self.passwords.get(&uid) {
+            Some(password) => Some(password.lock(uid, &key).map_err(error)?),
+            None => before.as_ref().and_then(|s| s.key.clone()),
         };
         self.save(&UserState {
             version: STATE_VERSION,
@@ -649,7 +756,8 @@ impl Engine {
             face_always_turn: before.as_ref().is_some_and(|s| s.face_always_turn),
             face: before.and_then(|s| s.face),
         })?;
-        self.established.insert(uid, Session::new(&key, uid));
+        self.passwords.remove(&uid);
+        self.established.insert(uid, Session::new(key));
         self.face_failures.remove(&uid);
         Ok(Response::Ok)
     }
@@ -664,16 +772,17 @@ impl Engine {
         &mut self,
         uid: u32,
         user: &str,
-        token: &str,
+        proof: &Proof,
         samples: u32,
         pictures: bool,
     ) -> Result<FaceJob, Response> {
         let face = self.face_engine()?;
-        self.authenticate(uid, user, token)?;
+        self.require_state(uid, user)?;
+        self.prove(uid, user, proof)?;
         if !self.established.contains_key(&uid) {
             return Err(deny(
                 DenyReason::FaceNotEstablished,
-                "your login password was changed without Tess; use your PIN here",
+                "use your PIN once, for example to unlock the screen, and try again",
             ));
         }
         Ok(FaceJob {
@@ -741,12 +850,13 @@ impl Engine {
             .face
             .ok_or_else(|| deny(DenyReason::FaceUnavailable, "face not enrolled"))?;
         let session = self.face_allowed(uid, Some(service))?;
-        let template = open_template(&session.face_key, uid, &sealed).map_err(|e| {
-            deny(
-                DenyReason::FaceOutdated,
-                format!("set up your face again: {e}"),
-            )
-        })?;
+        let template =
+            open_template(&template_key(&session.key, uid), uid, &sealed).map_err(|e| {
+                deny(
+                    DenyReason::FaceOutdated,
+                    format!("set up your face again: {e}"),
+                )
+            })?;
         let face = self.face_engine()?;
         let cancelled = Arc::<AtomicBool>::default();
         self.face_running

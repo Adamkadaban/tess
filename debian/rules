@@ -19,6 +19,7 @@ override_dh_auto_build:
 override_dh_auto_install:
 	install -D -m 0755 target/release/tessd $(TESS)/usr/libexec/tess/tessd
 	install -D -m 0755 target/release/tessctl $(TESS)/usr/bin/tessctl
+	install -D -m 0755 target/release/authorize $(TESS)/usr/libexec/tess/authorize
 	install -D -m 0644 target/release/libpam_tess.so $(TESS)$(PAM)/pam_tess.so
 	install -D -m 0644 -t $(TESS)/usr/lib/systemd/system deploy/systemd/*.service
 	install -D -m 0644 deploy/pam/tess $(TESS)/usr/share/pam-configs/tess

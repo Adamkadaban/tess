@@ -1,6 +1,6 @@
 # Guide
 
-The Tess app does the everyday things. `tessctl` does the same in a terminal, and a little more.
+Use the Tess app for everyday setup, or `tessctl` in the terminal for the same options and more.
 
 ## Commands
 
@@ -13,9 +13,12 @@ tessctl face remove
 
 A PIN has 4 to 16 digits. Easy ones like 1234 are refused.
 
+Before the app changes how you sign in, your desktop asks for your PIN or password in its own window, never in Tess. One
+answer is good for five minutes. `tessctl` asks in the terminal.
+
 ## If something goes wrong
 
-Your password always signs you in and opens your saved passwords.
+Your login password always signs you in and unlocks your saved passwords.
 
 - **GNOME asks for your password after you signed in with the PIN:** it needs that to open your saved passwords. Type it
   once, or sign in with the password after a restart.
@@ -23,18 +26,17 @@ Your password always signs you in and opens your saved passwords.
   screen, because a PIN cannot unlock those files. The PIN is fine for the lock screen and `sudo`.
 - **Tess says that your account has no password on this computer:** accounts from a company server (LDAP, SSSD) and
   systemd-homed are not supported.
-- **You forgot the PIN:** choose **Change PIN** in Tess and use your password instead of the old PIN.
+- **You forgot the PIN:** choose **Change PIN** in Tess. When your desktop asks for your PIN or password, use the password.
 - **The PIN stopped working after an update:** set a new one with your password. This happens when an update
   changes the Secure Boot keys, or when the TPM was cleared.
 - **You changed your password:** the PIN keeps working.
-- **An administrator changed your password:** the PIN keeps working too, but after a restart, face waits for the PIN and
-  not for the password. To fix that, change the PIN with your new password and set up your face again. GNOME asks for
-  the old password to open your saved passwords, as it does without tess.
+- **An administrator changed your password:** the PIN keeps working too. The first time after a restart, face waits for the
+  PIN and not for the new password. GNOME asks for the old password to open your saved passwords, as it does without tess.
 
 ## Face
 
-Choose **Set Up Face** in Tess. The first time, it downloads the recognition models (68 MB), which an administrator
-has to approve. Then look straight at the camera and turn your head as it asks. No pictures are stored.
+Choose **Set Up Face** in Tess. The first time, it downloads the recognition models (68 MB).
+Then look straight at the camera and turn your head as it asks. No pictures are stored.
 
 At the lock screen, wake the screen and look at the camera. tess checks you in infrared, then in color. If the
 room is too dark for color, it asks you to turn your head a little. Start typing to use the PIN instead.
@@ -42,7 +44,7 @@ room is too dark for color, it asks you to turn your head a little. Start typing
 You need your PIN or password once after each restart, and again after 72 hours. Five failed tries turn face off
 until then.
 
-**Always Ask for a Head Turn** is slower and harder to fool with a picture.
+**Always Ask for a Head Turn** is slower, but harder to fool with a photo.
 
 Settings for administrators are in `/etc/tess/face.toml`. Do not add `sudo` to `services`: any program you run
 could then become root while you sit in front of the camera.
