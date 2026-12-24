@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Post-reboot acceptance: enrollment survives a reboot, the guard re-arms at boot, kernel lockdown
 # is in confidentiality mode, and a PIN sign-in still unlocks the keyring. Run on the test VM after
-# guard.sh (or e2e.sh with the final unenroll skipped) and a reboot.
+# guard.sh and a reboot.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 

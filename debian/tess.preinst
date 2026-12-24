@@ -10,7 +10,14 @@ guard_check() {
 }
 
 case "$1" in
-  install|upgrade) guard_check ;;
+  install|upgrade)
+    guard_check
+    # 0.2 encrypted the login keyring with a key of its own, which only 0.2 can undo.
+    if grep -qs '"version": 1,' /var/lib/tess/users/*.json; then
+      echo "tess: turn off PIN sign-in in Tess before upgrading from 0.2, then set it up again." >&2
+      exit 1
+    fi
+    ;;
 esac
 
 #DEBHELPER#

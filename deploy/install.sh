@@ -26,7 +26,7 @@ if [[ "${1:-}" == "--hardened" ]]; then
   grep -q '\[confidentiality\]' /sys/kernel/security/lockdown || {
     echo "error: add lockdown=confidentiality to the kernel command line first" >&2; exit 1; }
   sudo install -D -m 0644 /dev/stdin /etc/systemd/coredump.conf.d/tess.conf <<'CONF'
-# tess hardened profile: a core dump of gnome-keyring-daemon would contain the keyring secret.
+# tess hardened profile: a core dump of gnome-keyring-daemon would contain the login password.
 [Coredump]
 Storage=none
 CONF

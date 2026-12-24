@@ -4,10 +4,10 @@ U=tesse2e
 PW='Correct-Horse-9'
 PW2='Battery-Staple-7'
 PIN=482913
-# tessd delivers the keyring secret to /run/user/<uid>/keyring/control, as in a real session.
+PIN2=739164
+# tessd delivers the password to /run/user/<uid>/keyring/control, as in a real session.
 RUN="/run/user/$(id -u "$U" 2>/dev/null || echo 0)"
 SERVICE=tess-e2e
-RECOVERY=''
 PASS=0
 FAIL=0
 
@@ -71,12 +71,12 @@ items_readable() {
 items_readable_or_after_sign_in() { items_readable || { pam_login "$PIN" && items_readable; }; }
 
 pam_login() { printf '%s\n' "$@" | sudo env XDG_RUNTIME_DIR="$RUN" timeout 40 pamtester "$SERVICE" "$U" authenticate open_session >/dev/null 2>&1; }
-# Real passwd as the user (under a pty), so pam_unix collects the old password like a person would.
+# Real passwd in the user's session (under a pty), so pam_unix collects the old password like a person would.
 user_passwd() {
   { sleep 1; printf '%s\n' "$1"; sleep 1; printf '%s\n' "$2"; sleep 1; printf '%s\n' "$2"; sleep 2; } \
-    | sudo -u "$U" timeout 30 script -qec passwd /dev/null >/dev/null 2>&1
+    | as_user timeout 30 script -qec passwd /dev/null >/dev/null 2>&1
 }
-recover() { printf '%s\n%s\n%s\n%s\n' "$1" "$PW" "$PIN" "$PIN" | sudo -u "$U" tessctl --stdin recover >/dev/null 2>&1; }
+set_pin() { printf '%s\n%s\n%s\n' "$1" "$2" "$2" | sudo -u "$U" tessctl --stdin set-pin >/dev/null 2>&1; }
 
 user_socket_call() {
   sudo -u "$1" python3 -c '
@@ -114,17 +114,11 @@ PAMEOF
 }
 
 t_enroll() {
-  say "enroll (PCRs 7,16 so a boot-state change can be simulated with debug PCR 16)"
-  local out
-  out="$(printf '%s\n%s\n%s\n' "$PW" "$PIN" "$PIN" | as_user tessctl --stdin enroll --pcrs 7,16 2>&1)"
-  echo "$out" | grep -v -E '[0-9A-Z]{4}(-[0-9A-Z]{4}){7}'
-  RECOVERY="$(echo "$out" | grep -oE '[0-9A-Z]{4}(-[0-9A-Z]{4}){7}' | head -1)"
-  check "enroll printed a recovery code" test -n "$RECOVERY"
-  # gnome-keyring-daemon occasionally crashes when a D-Bus client leaves mid-request (an assertion in
-  # invoke_get_property_in_idle_cb) and comes back locked, so allow for one sign-in.
-  check "items survive rekey" items_readable_or_after_sign_in
-  start_keyring_with "$PW"
-  check "old login password no longer unlocks keyring" keyring_locked
+  say "set up a PIN (PCRs 7,16 so a boot-state change can be simulated with debug PCR 16)"
+  local before
+  before="$(sudo sha256sum "/home/$U/.local/share/keyrings/login.keyring")"
+  check "PIN is set" bash -c "printf '%s\n%s\n%s\n' '$PW' '$PIN' '$PIN' | sudo -u $U tessctl --stdin set-pin --pcrs 7,16"
+  check "the keyring file is untouched" test "$before" = "$(sudo sha256sum "/home/$U/.local/share/keyrings/login.keyring")"
+  check "status shows it" status_has '"enrolled": true'
   as_user tessctl status
 }
-

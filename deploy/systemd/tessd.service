@@ -17,7 +17,7 @@ StateDirectory=tess
 StateDirectoryMode=0700
 UMask=0077
 
-# Holds the unsealed keyring secret transiently: keep it out of swap and core dumps.
+# Holds login passwords for a moment: keep it out of swap and core dumps.
 LimitMEMLOCK=infinity
 LimitCORE=0
 

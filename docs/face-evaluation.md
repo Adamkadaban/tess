@@ -115,7 +115,7 @@ natural resemblance. They hardly help once two bands are covered.
 This was done on aligned pictures. A real attack also has to survive printing in infrared-visible ink
 and the head turn, which makes it harder, but we have not measured by how much. Treat face as something
 a prepared attacker with a photo of you and time at your lock screen may defeat. That is why it never
-releases the keyring secret, works only after a PIN, and stops after five failures.
+releases the login password, works only after a PIN, and stops after five failures.
 
 ## Pictures instead of a person
 

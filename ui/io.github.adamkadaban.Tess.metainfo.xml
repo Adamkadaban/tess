@@ -32,6 +32,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.0" date="2026-12-24">
+      <description>
+        <p>Your password always opens your saved passwords, so there is no recovery code to keep any more.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-23">
       <description>
         <p>First packaged release: PIN sign-in, face at the lock screen, and this app to set them up.</p>

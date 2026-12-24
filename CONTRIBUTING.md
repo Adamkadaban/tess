@@ -54,18 +54,19 @@ Sign-in must keep working:
 
 - Every call from the PAM module has a timeout, and every failure returns `PAM_IGNORE` so the password still works.
 - The exception is `gdm-tess-face`. No password module follows it, so there anything but success must be a refusal.
-- The package cannot be removed while someone has a PIN (`debian/tess.prerm`).
+- The login password opens the keyring without tess. Losing the TPM, `/var/lib/tess` or the package must never cost
+  anyone a saved password, so tess never changes the keyring.
 
 Secrets stay put:
 
-- The keyring secret, a PIN, or anything derived from them is never stored outside the TPM, except in the copy
-  encrypted with the recovery code.
+- A PIN is never stored. The login password is stored only encrypted with a key that the TPM releases for the PIN,
+  and leaves tessd only to the user's own `gnome-keyring-daemon`.
 - Weakening a setting needs the PIN or password. An unlocked session is not enough.
 - The app and the extension decide nothing. tessd does.
 
 Face stays a convenience:
 
-- It never releases the keyring secret, and works only after a PIN or password sign-in since the last restart.
+- It never releases the login password, and works only after a PIN or password sign-in since the last restart.
 - Once a face was compared, the attempt counts, however it ends. Typing stops face at once.
 - It is for the lock screen, and accepts only the camera it was set up with.
 - Attackers have this code and the models. Do not rely on either being secret.

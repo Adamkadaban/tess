@@ -31,38 +31,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Set up a PIN and move the login keyring onto a TPM-sealed secret.
-    Enroll {
-        /// PCRs the secret is bound to (default 7: Secure Boot state).
+    /// Set up a PIN, or replace the one you have.
+    SetPin {
+        /// PCRs the PIN is bound to (default 7: Secure Boot state).
         #[arg(long, value_delimiter = ',')]
         pcrs: Option<Vec<u8>>,
-        /// The login keyring's current password differs from the login password; ask for it.
-        #[arg(long)]
-        keyring_password_differs: bool,
-        /// Enroll even if no gnome-keyring is running; the keyring is created at first sign-in.
-        #[arg(long)]
-        no_keyring: bool,
     },
-    /// Change the PIN.
-    ChangePin,
-    /// Use the recovery code after a boot-state change, a forgotten PIN, or a password reset.
-    Recover,
-    /// Remove tess and give the login keyring the login password again.
-    Unenroll {
-        /// Unenroll even if no gnome-keyring is running (the keyring is not re-keyed).
-        #[arg(long)]
-        no_keyring: bool,
-        /// Ask for the PIN as well, for when an administrator changed the login password.
-        #[arg(long)]
-        with_pin: bool,
-    },
-    /// The recovery code is lost and nothing else opens the login keyring: remove tess, put the
-    /// unreadable keyring aside, and begin with an empty one. Saved passwords are lost.
-    StartOver {
-        /// Do it even though the right PIN could still open the keyring, or the TPM does not answer.
-        #[arg(long)]
-        give_up_passwords: bool,
-    },
+    /// Forget the PIN and the face. Your password and saved passwords stay as they are.
+    TurnOff,
     /// Biometric re-authentication.
     Face {
         #[command(subcommand)]
@@ -144,60 +120,26 @@ fn main() -> anyhow::Result<()> {
     let input = Input { stdin: cli.stdin };
     match cli.cmd {
         Cmd::Status { json } => status(&user, json),
-        Cmd::Enroll {
-            pcrs,
-            keyring_password_differs,
-            no_keyring,
-        } => enroll(&user, &input, pcrs, keyring_password_differs, no_keyring),
-        Cmd::ChangePin => {
-            let old_pin = input.secret("Current PIN: ")?;
-            let new_pin = input.new_pin()?;
-            expect_ok(call(
-                &Request::ChangePin {
-                    user,
-                    old_pin,
-                    new_pin,
-                },
-                TIMEOUT,
-            )?)?;
-            println!("PIN changed.");
-            Ok(())
-        }
-        Cmd::Recover => {
-            let recovery_code = input.secret("Recovery code: ")?;
+        Cmd::SetPin { pcrs } => {
             let password = input.secret("Login password: ")?;
-            let new_pin = input.new_pin()?;
+            let pin = input.new_pin()?;
             expect_ok(call(
-                &Request::Recover {
-                    user,
-                    recovery_code,
-                    password,
-                    new_pin,
-                },
-                TIMEOUT,
-            )?)?;
-            println!("Recovered: PIN and password re-bound to the current boot state.");
-            Ok(())
-        }
-        Cmd::Unenroll {
-            no_keyring,
-            with_pin,
-        } => {
-            let password = input.secret("Login password: ")?;
-            let pin = with_pin.then(|| input.secret("PIN: ")).transpose()?;
-            expect_ok(call(
-                &Request::Unenroll {
+                &Request::SetPin {
                     user,
                     password,
-                    no_keyring,
                     pin,
+                    pcrs,
                 },
                 TIMEOUT,
             )?)?;
-            println!("Unenrolled. The login keyring uses your login password again.");
+            println!("Your PIN is set. Your password keeps working.");
             Ok(())
         }
-        Cmd::StartOver { give_up_passwords } => start_over(user, &input, give_up_passwords),
+        Cmd::TurnOff => {
+            expect_ok(call(&Request::TurnOff { user }, TIMEOUT)?)?;
+            println!("PIN sign-in is off. Your password and saved passwords are unchanged.");
+            Ok(())
+        }
         Cmd::Face {
             cmd: FaceCmd::Enroll { samples },
         } => {
@@ -274,103 +216,26 @@ fn status(user: &str, json: bool) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&s)?);
         return Ok(());
     }
-    println!("user:            {user}");
-    println!(
-        "enrolled:        {}{}",
-        s.enrolled,
-        if s.enrolled && !s.committed {
-            " (not finalized)"
-        } else {
-            ""
-        }
-    );
-    if s.enrolled {
-        println!("bound PCRs:      {:?}", s.pcrs);
-        println!(
-            "boot state:      {}",
-            if s.boot_state_ok {
-                "matches enrollment"
-            } else {
-                "CHANGED (run `tessctl recover`, or `tessctl start-over` without the code)"
-            }
-        );
-        println!("PIN usable now:  {}", s.pin_available);
-        println!(
-            "face:            {}",
-            if s.face_ready {
-                "ready"
-            } else if s.face_enrolled {
-                "enrolled (after PIN/password sign-in)"
-            } else {
-                "not enrolled"
-            }
-        );
-    }
-    println!("TPM failures:    {}/{}", s.tpm_failures, s.tpm_max_failures);
-    Ok(())
-}
-
-fn start_over(user: String, input: &Input, give_up_passwords: bool) -> anyhow::Result<()> {
-    let home = nix::unistd::User::from_name(&user)?
-        .context("no such user")?
-        .dir;
-    println!("This gives up the passwords saved in {user}'s login keyring.");
-    let password = input.secret("Login password: ")?;
-    expect_ok(call(
-        &Request::StartOver {
-            user,
-            password,
-            give_up_passwords,
-        },
-        TIMEOUT,
-    )?)?;
-    let keyring = home.join(".local/share/keyrings/login.keyring");
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let aside = keyring.with_extension(format!("unreadable-{}", now.as_secs()));
-    match std::fs::rename(&keyring, &aside) {
-        Ok(()) => println!("The old keyring is now {}.", aside.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("tess is off, but move {} away", keyring.display()));
-        }
-    }
-    println!("Sign out and back in with your password to get a new, empty keyring.");
-    Ok(())
-}
-
-fn enroll(
-    user: &str,
-    input: &Input,
-    pcrs: Option<Vec<u8>>,
-    keyring_differs: bool,
-    no_keyring: bool,
-) -> anyhow::Result<()> {
-    let password = input.secret("Login password: ")?;
-    let keyring_password = if keyring_differs {
-        Some(input.secret("Current login keyring password: ")?)
+    if !s.enrolled {
+        println!("PIN:           not set up");
+    } else if !s.boot_state_ok {
+        println!("PIN:           stopped working; set a new one");
+    } else if !s.pin_available {
+        println!("PIN:           paused after too many wrong tries; use your password");
     } else {
-        None
-    };
-    let pin = input.new_pin()?;
-    let request = Request::Enroll {
-        user: user.into(),
-        password,
-        pin,
-        pcrs,
-        keyring_password,
-        no_keyring,
-    };
-    let Response::Enrolled { recovery_code } = call(&request, TIMEOUT)? else {
-        bail!("unexpected response to enroll");
-    };
-    println!("Login keyring now unlocks with your PIN or password (all items preserved).");
-    println!();
-    println!("RECOVERY CODE (write it down and keep it offline):");
-    println!();
-    println!("    {}", recovery_code.as_str());
-    println!();
-    println!("You need it if Secure Boot settings change, or you forget your PIN.");
-    println!("Enrolled.");
+        println!("PIN:           on");
+    }
+    if s.enrolled {
+        println!(
+            "Face:          {}",
+            match (&s.face_note, s.face_enrolled) {
+                (_, false) => "not set up",
+                (Some(note), true) => note,
+                (None, true) => "on",
+            }
+        );
+        println!("Bound to PCRs: {:?}", s.pcrs);
+    }
+    println!("TPM failures:  {}/{}", s.tpm_failures, s.tpm_max_failures);
     Ok(())
 }

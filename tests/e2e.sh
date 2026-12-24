@@ -14,7 +14,7 @@ t_pin_login() {
 }
 
 t_password_login() {
-  say "password login also unlocks keyring (TPM password binding)"
+  say "password login also unlocks keyring"
   start_keyring_locked
   check "pamtester password login succeeds" pam_login "$PW"
   check "keyring unlocked after password login" keyring_unlocked
@@ -45,7 +45,7 @@ t_typo_password() {
 }
 
 t_reserve() {
-  say "TPM attempt reserve keeps the password path alive"
+  say "the last TPM attempt is never used"
   da_clear
   pam_login 111111 111111 || true
   pam_login 222222 222222 || true
@@ -58,12 +58,12 @@ t_reserve() {
   check "DA counter did not grow past reserve" test "$(da_counter)" -eq "$c"
   start_keyring_locked
   check "password still unlocks keyring at max-1" pam_login "$PW"
-  check "items readable via reserved attempt" items_readable
+  check "and the items are readable" items_readable
   da_clear
 }
 
 t_password_change() {
-  say "password change through PAM rebinds the TPM password binding"
+  say "password change through PAM"
   check "passwd as user" user_passwd "$PW" "$PW2"
   start_keyring_locked
   check "new password unlocks keyring" pam_login "$PW2"
@@ -74,70 +74,52 @@ t_password_change() {
 }
 
 t_root_reset() {
-  say "root password reset is detected as stale, costs no TPM attempt"
+  say "root changes the password: the PIN goes on as before"
+  local before
   da_clear
-  echo "$U:$PW" | sudo chpasswd
-  local before after
   before="$(da_counter)"
+  echo "$U:$PW" | sudo chpasswd
   start_keyring_locked
-  check "login still succeeds via pam_unix" pam_login "$PW"
-  after="$(da_counter)"
-  check "no DA attempt spent on stale binding ($before -> $after)" test "$after" -eq "$before"
-  check "keyring stays locked (binding stale)" keyring_locked
-  check "starting over is refused, because the PIN still works" not bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over"
-  check "recover rebinds password" recover "$RECOVERY"
+  check "the new password signs in" pam_login "$PW"
+  check "no TPM attempt is spent on it" test "$(da_counter)" -eq "$before"
   start_keyring_locked
-  check "password unlocks keyring after recover" pam_login "$PW"
-  check "keyring unlocked after recover" keyring_unlocked
+  check "the PIN signs in" pam_login "$PIN"
+  check "and still opens the keyring, which has the old password" items_readable
+  check "a new PIN is refused, because it would discard the old password" not set_pin "$PW" "$PIN2"
+  start_keyring_locked
+  check "so the PIN still opens the keyring" pam_login "$PIN"
+  check "with every item" items_readable
+  echo "$U:$PW2" | sudo chpasswd
+  check "with the old password back, a new PIN is fine" set_pin "$PW2" "$PIN"
+  check "passwd as user" user_passwd "$PW2" "$PW"
+  start_keyring_locked
+  check "PIN and keyring follow" pam_login "$PIN"
+  check "items readable" items_readable
 }
 
 t_boot_state() {
-  say "boot-state change blocks unseal; recovery re-binds"
+  say "a changed boot state stops the PIN and nothing else"
+  local before
   da_clear
   sudo tpm2_pcrextend 16:sha256=0000000000000000000000000000000000000000000000000000000000000001
-  local before
   before="$(da_counter)"
-  check "status reports changed boot state" status_has '"boot_state_ok": false'
+  check "status reports it" status_has '"boot_state_ok": false'
   start_keyring_locked
-  pam_login "$PIN" "$PIN" || true
-  check "keyring locked after boot-state change" keyring_locked
-  check "no DA attempt spent on PCR mismatch" test "$(da_counter)" -eq "$before"
-  check "recover under new boot state" recover "$RECOVERY"
+  check "the PIN is refused" not pam_login "$PIN" "$PIN"
+  check "without spending a TPM attempt" test "$(da_counter)" -eq "$before"
+  check "the user is told" bash -c "printf '%s\n' '$PW' | sudo pamtester $SERVICE $U authenticate 2>&1 | grep -q 'Your PIN stopped working'"
   start_keyring_locked
-  check "PIN works after recovery" pam_login "$PIN"
-  check "items readable after recovery" items_readable
+  check "the password signs in" pam_login "$PW"
+  check "and opens the keyring" items_readable
+  check "a new PIN needs the right password" not set_pin wrong "$PIN"
+  check "setting a new PIN works" set_pin "$PW" "$PIN2"
+  start_keyring_locked
+  check "the old PIN is gone" not pam_login "$PIN" "$PIN"
+  check "the new one signs in" pam_login "$PIN2"
+  check "and opens the keyring" items_readable
   sudo tpm2_pcrreset 16
-  recover "$RECOVERY"
-}
-
-t_start_over() {
-  say "a lost recovery code after a boot-state change does not trap anyone"
-  local lost="/home/$U/.local/share/keyrings"
-  check "refused while the keyring can still be opened" not bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over"
-  sudo tpm2_pcrextend 16:sha256=0000000000000000000000000000000000000000000000000000000000000001
-  check "unenroll cannot work any more" not bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin unenroll"
-  check "a wrong password does not start over" not bash -c "printf 'nope\n' | sudo -u $U tessctl --stdin start-over"
-  check "starting over works" bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over"
-  sudo tpm2_pcrreset 16
-  check "nobody is enrolled" status_has '"enrolled": false'
-  check "the old keyring is kept aside" sudo bash -c "ls $lost/login.unreadable-*"
-  start_keyring_with "$PW"
-  check "the password opens a new keyring" keyring_unlocked
-}
-
-t_lost_code_and_password_reset() {
-  say "the PIN alone can hand the keyring to a new password"
-  echo "$U:$PW2" | sudo chpasswd
-  start_keyring_locked
-  check "unenroll with the new password alone fails" not bash -c "printf '%s\n' '$PW2' | sudo -u $U tessctl --stdin unenroll"
-  check "and works with the PIN" bash -c "printf '%s\n%s\n' '$PW2' '$PIN' | sudo -u $U tessctl --stdin unenroll --with-pin"
-  start_keyring_with "$PW2"
-  check "the new password opens the keyring" items_readable
-  echo "$U:$PW" | sudo chpasswd
-  start_keyring_with "$PW2"
-  sudo rm -rf "/home/$U/.local/share/keyrings"
-  start_keyring_with "$PW"
-  for i in 1 2 3; do printf 'secret-%s' "$i" | as_user secret-tool store --label="e2e $i" app tess-e2e item "$i"; done
+  da_clear
+  check "back to the first PIN" set_pin "$PW" "$PIN"
 }
 
 t_tpm_cleared() {
@@ -145,29 +127,26 @@ t_tpm_cleared() {
   sudo tpm2_clear -c platform 2>/dev/null || sudo tpm2_clear -c lockout
   sudo systemctl restart tessd
   check "status says the PIN cannot work" status_has '"boot_state_ok": false'
-  check "the recovery code works with the new TPM identity" recover "$RECOVERY"
   start_keyring_locked
-  check "and so does the PIN again" pam_login "$PIN"
-  sudo tpm2_clear -c platform 2>/dev/null || sudo tpm2_clear -c lockout
-  sudo systemctl restart tessd
-  check "without the code, starting over works" bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over"
+  check "the password signs in" pam_login "$PW"
+  check "and opens the keyring" items_readable
+  check "a new PIN can be set" set_pin "$PW" "$PIN"
+  start_keyring_locked
+  check "and works" pam_login "$PIN"
 }
 
-t_give_up() {
-  say "PIN, recovery code and TPM all gone"
-  check "starting over is refused while the PIN could still work" not bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over"
+t_tpm_gone() {
+  say "no TPM at all"
   sudo chmod 000 /dev/tpmrm0
   sudo systemctl restart tessd
-  check "unenroll cannot work without the TPM" not bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin unenroll"
-  check "giving up the passwords works even then" bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin start-over --give-up-passwords"
-  check "and leaves nobody enrolled" not sudo bash -c "ls /var/lib/tess/users/*.json"
+  start_keyring_locked
+  check "the password signs in" pam_login "$PW"
+  check "and opens the keyring" items_readable
+  check "a new PIN is refused with a reason" bash -c "printf '%s\n4829\n4829\n' '$PW' | sudo -u $U tessctl --stdin set-pin 2>&1 | grep -q TPM"
   sudo chmod 660 /dev/tpmrm0
   sudo systemctl restart tessd
-}
-
-t_wrong_recovery() {
-  say "wrong recovery code rejected"
-  check "bogus code rejected" not recover 'AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA'
+  start_keyring_locked
+  check "the PIN is back with the TPM" pam_login "$PIN"
 }
 
 t_daemon_down() {
@@ -209,7 +188,7 @@ t_starts_at_once() {
 }
 
 t_unprivileged() {
-  say "non-root callers cannot obtain the keyring secret"
+  say "nobody gets the password out of tess"
   local reply
   reply="$(user_socket_call "$U" "{\"op\":\"authenticate\",\"user\":\"$U\",\"token\":\"$PIN\"}")"
   echo "$reply"
@@ -217,21 +196,34 @@ t_unprivileged() {
   reply="$(user_socket_call root "{\"op\":\"authenticate\",\"user\":\"$U\",\"token\":\"$PIN\"}")"
   echo "$reply"
   check "root sign-in succeeds" grep -q '"result":"authenticated"' <<<"$reply"
-  check "tessd never returns the keyring secret, even to root" bash -c "! grep -qiE 'secret|[0-9a-f]{64}' <<<'$reply'"
-  reply="$(user_socket_call nobody "{\"op\":\"unenroll\",\"user\":\"$U\",\"password\":\"x\"}")"
+  check "the answer has no password in it" bash -c "! grep -qF '$PW' <<<'$reply'"
+  check "nor has the stored state" bash -c "! sudo grep -rqF '$PW' /var/lib/tess"
+  check "which only root can read" not sudo -u "$U" ls /var/lib/tess/users
+  reply="$(user_socket_call nobody "{\"op\":\"turn_off\",\"user\":\"$U\"}")"
   echo "$reply"
-  check "other user cannot unenroll" grep -q not_permitted <<<"$reply"
+  check "another user cannot turn it off" grep -q not_permitted <<<"$reply"
 }
 
-t_unenroll() {
-  say "unenroll hands the keyring back to the login password"
+t_state_lost() {
+  say "losing everything tess stored costs nothing"
+  sudo systemctl stop tessd
+  sudo rm -rf /var/lib/tess/users
+  sudo systemctl start tessd
   start_keyring_locked
-  pam_login "$PIN"
-  check "unenroll" bash -c "printf '%s\n' '$PW' | sudo -u $U tessctl --stdin unenroll"
+  check "the password signs in" pam_login "$PW"
+  check "and opens the keyring" items_readable
+  check "a PIN can be set up again" set_pin "$PW" "$PIN"
+}
+
+t_turn_off() {
+  say "turning it off"
+  check "turn off" sudo -u "$U" tessctl turn-off
+  check "status shows it" status_has '"enrolled": false'
+  start_keyring_locked
+  check "the PIN is refused" not pam_login "$PIN" "$PIN"
+  check "the password signs in" pam_login "$PW"
   start_keyring_with "$PW"
-  check "login password unlocks keyring again" keyring_unlocked
-  check "items intact after unenroll" items_readable
-  check "status shows not enrolled" status_has '"enrolled": false'
+  check "and opens the keyring with nothing lost" items_readable
 }
 
 setup
@@ -245,24 +237,14 @@ t_reserve
 t_password_change
 t_root_reset
 t_boot_state
-t_wrong_recovery
 t_daemon_down
 t_daemon_hung
 t_starts_at_once
 t_unprivileged
-t_unenroll
-t_enroll
-t_lost_code_and_password_reset
-t_enroll
-t_start_over
-start_keyring_with "$PW"
-for i in 1 2 3; do printf 'secret-%s' "$i" | as_user secret-tool store --label="e2e $i" app tess-e2e item "$i"; done
-t_enroll
 t_tpm_cleared
-start_keyring_with "$PW"
-for i in 1 2 3; do printf 'secret-%s' "$i" | as_user secret-tool store --label="e2e $i" app tess-e2e item "$i"; done
-t_enroll
-t_give_up
+t_tpm_gone
+t_state_lost
+t_turn_off
 
 stop_keyring
 da_clear

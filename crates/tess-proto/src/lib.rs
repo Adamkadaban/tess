@@ -43,46 +43,17 @@ pub enum Request {
         user: String,
         service: String,
     },
-    /// `keyring_password` defaults to `password`. With `no_keyring`, enrollment proceeds even if
-    /// the user's keyring daemon is not running (the keyring is then created at first sign-in).
-    Enroll {
+    /// Set up a PIN, or replace the one there is.
+    SetPin {
         user: String,
         password: Secret,
         pin: Secret,
+        #[serde(default)]
         pcrs: Option<Vec<u8>>,
-        #[serde(default)]
-        keyring_password: Option<Secret>,
-        #[serde(default)]
-        no_keyring: bool,
     },
-    ChangePin {
+    /// Forget the PIN and the face. The login password and the keyring stay as they are.
+    TurnOff {
         user: String,
-        old_pin: Secret,
-        new_pin: Secret,
-    },
-    Recover {
-        user: String,
-        recovery_code: Secret,
-        password: Secret,
-        new_pin: Secret,
-    },
-    Unenroll {
-        user: String,
-        password: Secret,
-        #[serde(default)]
-        no_keyring: bool,
-        /// Release the keyring secret with the PIN, for when the password was changed outside tess.
-        #[serde(default)]
-        pin: Option<Secret>,
-    },
-    /// Forget everything when neither PIN nor password can release the keyring secret and the recovery
-    /// code is lost. The login keyring stays encrypted for good.
-    StartOver {
-        user: String,
-        password: Secret,
-        /// Also do it if the right PIN would still open the keyring, or the TPM cannot be asked.
-        #[serde(default)]
-        give_up_passwords: bool,
     },
     /// `token` is the PIN or login password: an unlocked session alone must not be enough to add
     /// another person's face.
@@ -126,13 +97,10 @@ pub enum Response {
     Status(Status),
     /// Not the answer yet.
     Progress(Progress),
-    /// The keyring secret never travels over this socket: tessd hands it to the user's
+    /// The login password never travels back over this socket: after a PIN, tessd hands it to the user's
     /// gnome-keyring-daemon directly.
     Authenticated {
         method: Method,
-    },
-    Enrolled {
-        recovery_code: Secret,
     },
     Ok,
     Denied {
@@ -178,7 +146,8 @@ pub enum Progress {
 pub enum DenyReason {
     NotEnrolled,
     WrongCredential,
-    /// The PIN path is held back to keep one TPM attempt in reserve for the password path.
+    /// The last attempt is left alone, so that a forgotten PIN cannot lock the TPM for Windows or disk
+    /// encryption as well.
     PinThrottled,
     TpmLockout,
     BootStateChanged,
@@ -199,9 +168,9 @@ pub enum DenyReason {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Status {
     pub enrolled: bool,
-    pub committed: bool,
     pub pcrs: Vec<u8>,
-    /// Same boot state and same TPM as at enrollment.
+    /// The TPM works, and it and the boot state are the same as when the PIN was set. Otherwise the PIN
+    /// has to be set again.
     pub boot_state_ok: bool,
     pub tpm_failures: u32,
     pub tpm_max_failures: u32,

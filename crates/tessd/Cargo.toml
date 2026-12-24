@@ -1,6 +1,6 @@
 [package]
 name = "tessd"
-description = "tess daemon: sole owner of the TPM; releases the keyring secret to PAM after PIN/password"
+description = "tess daemon: sole owner of the TPM; checks the PIN and opens the user's keyring"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,6 +17,7 @@ sha2.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 chacha20poly1305.workspace = true
+argon2.workspace = true
 getrandom.workspace = true
 subtle.workspace = true
 nix.workspace = true

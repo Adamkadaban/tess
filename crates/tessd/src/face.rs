@@ -1,4 +1,4 @@
-//! Biometric re-authentication. Face never releases the keyring secret: it only answers "is the
+//! Biometric re-authentication. Face never releases the login password: it only answers "is the
 //! enrolled user present and live right now", and tessd consults it only after a PIN or password
 //! sign-in this boot.
 
@@ -219,9 +219,9 @@ pub struct SealedTemplate {
     ciphertext: String,
 }
 
-pub fn template_key(keyring_secret: &[u8], uid: u32) -> Zeroizing<[u8; 32]> {
+pub fn template_key(user_key: &[u8], uid: u32) -> Zeroizing<[u8; 32]> {
     let mut key = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(Some(b"tess-v2 face template"), keyring_secret)
+    Hkdf::<Sha256>::new(Some(b"tess-v2 face template"), user_key)
         .expand(&uid.to_le_bytes(), key.as_mut())
         .expect("32 bytes is a valid HKDF-SHA256 output length");
     key

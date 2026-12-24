@@ -19,7 +19,7 @@ Only the latest release gets fixes.
 
 `docs/threat-model.md` lists what tess protects and what it does not. Particularly interesting:
 
-- signing in, unlocking the screen, or getting the keyring secret without the PIN, the password, or the face
+- signing in, unlocking the screen, or getting the login password without the PIN, the password, or the face
 - guessing PINs faster than the TPM allows, or using up someone's attempts from another account
 - one user reading or changing what belongs to another
 - face accepting something that `docs/face-evaluation.md` says it refuses

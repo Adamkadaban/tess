@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tess-guard acceptance: arms the BPF-LSM guard (irreversible until reboot) and checks that root is
-# kept away from the TPM, tessd, and the gnome-keyring-daemon holding the keyring secret, while
+# kept away from the TPM, tessd, and the gnome-keyring-daemon holding the login password, while
 # sign-in keeps working. Every denial has a control run before arming. Test VM only.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"

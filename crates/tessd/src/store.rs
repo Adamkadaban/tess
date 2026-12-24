@@ -1,5 +1,5 @@
-//! Per-user enrollment state in `/var/lib/tess/users/<uid>.json`, root-only. Contains TPM-sealed
-//! blobs and the recovery ciphertext; nothing here is usable without the TPM or the recovery code.
+//! What tess keeps for a user, in `/var/lib/tess/users/<uid>.json`, readable only by root. None of it is
+//! needed to open the keyring: that stays encrypted with the login password, as GNOME left it.
 
 use std::fs;
 use std::io::Write;
@@ -10,27 +10,23 @@ use serde::{Deserialize, Serialize};
 use tess_tpm::SealedBlob;
 
 use crate::face::SealedTemplate;
-use crate::recovery::RecoveryBlob;
+use crate::vault::Locked;
 
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserState {
     pub version: u32,
     pub uid: u32,
     pub user: String,
-    pub committed: bool,
     pub pcrs: Vec<u8>,
+    /// A random key, sealed in the TPM under the PIN.
     pub pin: SealedBlob,
-    pub password: Option<SealedBlob>,
-    /// The `/etc/shadow` hash the password binding was sealed for. If shadow changes without tess
-    /// seeing it (e.g. root ran `passwd user`), the binding is stale and must not be tried, since a
-    /// stale authValue would cost a TPM dictionary-attack attempt on every login.
-    #[serde(default)]
-    pub password_hash: String,
-    pub recovery: RecoveryBlob,
-    /// Encrypted under a key derived from the keyring secret, so it is unreadable without a PIN or
-    /// password sign-in.
+    /// The login password, encrypted with that key.
+    pub password: Locked,
+    /// That key, encrypted with the login password.
+    pub key: Locked,
+    /// Encrypted with another key derived from it, so it is unreadable without a PIN or password sign-in.
     #[serde(default)]
     pub face: Option<SealedTemplate>,
     /// The face can also be checked in color.

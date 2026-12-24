@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// tess-guard: BPF-LSM policy that keeps the tess keyring secret away from every process except
+// tess-guard: BPF-LSM policy that keeps the login passwords tess holds away from every process except
 // tessd and the user's gnome-keyring-daemon, root included. Pinned in bpffs and self-protecting,
 // so it lasts until reboot. All kernel pointer walks are direct BTF loads, which stay legal under
 // lockdown=confidentiality.
@@ -190,7 +190,7 @@ int BPF_PROG(guard_kill, struct task_struct *p, struct kernel_siginfo *info, int
 	int kind = task_kind(p, c);
 	if (kind == NOT_PROTECTED)
 		return 0;
-	// A core dump of either process would contain the keyring secret.
+	// A core dump of either process would contain the login password.
 	if (core_signal(sig))
 		return denied(D_KILL);
 	if (kind == TESSD && !current_is_init())

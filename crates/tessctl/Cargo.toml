@@ -1,6 +1,6 @@
 [package]
 name = "tessctl"
-description = "tess command line: enroll, status, PIN change, recovery, unenroll"
+description = "tess command line: set or change the PIN, face, status"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

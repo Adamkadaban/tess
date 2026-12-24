@@ -1,7 +1,7 @@
 //! Request handling. Every decision about who may do what lives here and is keyed off the peer uid
 //! the kernel reported for the socket, never off message contents.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use crate::face::{
 };
 use crate::keyring::{self, Outcome};
 use crate::store::{STATE_VERSION, Store, UserState};
-use crate::{recovery, shadow};
+use crate::{shadow, vault};
 
 pub const DEFAULT_PCRS: &[u8] = &[7];
 const MAX_FACE_FAILURES: u32 = 5;
@@ -28,8 +28,8 @@ const PIN_MAX: usize = 16;
 /// gnome-keyring-daemon starts a little after authentication succeeds.
 const UNLOCK_WINDOW: Duration = Duration::from_secs(90);
 
-/// A PIN or password sign-in this boot. The face-template key is derived from the keyring secret,
-/// so templates can only be decrypted after such a sign-in.
+/// A PIN or password sign-in this boot. Only such a sign-in gives the key that face templates are
+/// encrypted with.
 struct Session {
     face_key: Zeroizing<[u8; 32]>,
     signed_in: Duration,
@@ -119,8 +119,9 @@ pub struct Engine {
     /// Users who proved PIN or password since tessd started (i.e. this boot). Face is only
     /// accepted for them, so a cold boot always needs a knowledge factor that the TPM checks.
     established: HashMap<u32, Session>,
-    /// Users with a keyring unlock in flight, so repeated sign-ins do not stack retries.
-    unlocking: Arc<Mutex<HashSet<u32>>>,
+    /// Users with a keyring unlock in flight and the password of their latest sign-in, so repeated sign-ins
+    /// do not stack retries.
+    unlocking: Arc<Mutex<HashMap<u32, Secret>>>,
     /// Consecutive failed face attempts since the last PIN/password sign-in.
     face_failures: HashMap<u32, u32>,
     /// Attempts that are still running. Each may yet fail, so they count towards the limit.
@@ -147,15 +148,6 @@ fn auth_value(kind: &str, uid: u32, secret: &[u8]) -> Zeroizing<Vec<u8>> {
     mac.update(&uid.to_le_bytes());
     mac.update(secret);
     Zeroizing::new(mac.finalize().into_bytes().to_vec())
-}
-
-fn keyring_secret(key: &[u8]) -> Secret {
-    let mut s = Zeroizing::new(String::with_capacity(key.len() * 2));
-    for b in key {
-        s.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
-        s.push(char::from(b"0123456789abcdef"[usize::from(b & 15)]));
-    }
-    s
 }
 
 /// Digits only: a mistyped password (almost never all digits) is then never sent to the TPM as a
@@ -196,11 +188,11 @@ fn map_tpm(e: TpmError) -> Response {
         ),
         TpmError::BootStateChanged => deny(
             DenyReason::BootStateChanged,
-            "boot state changed since enrollment; run `tessctl recover`",
+            "the PIN stopped working because the computer starts differently now; set a new PIN",
         ),
         TpmError::PrimaryMismatch => deny(
             DenyReason::TpmMismatch,
-            "TPM identity changed since enrollment",
+            "the PIN stopped working because the TPM was reset or replaced; set a new PIN",
         ),
         other => error(other),
     }
@@ -214,7 +206,7 @@ impl Engine {
             face_policy: None,
             face: None,
             established: HashMap::new(),
-            unlocking: Arc::new(Mutex::new(HashSet::new())),
+            unlocking: Arc::new(Mutex::new(HashMap::new())),
             face_failures: HashMap::new(),
             face_running: HashMap::new(),
         }
@@ -247,7 +239,7 @@ impl Engine {
         result.map_err(map_tpm)
     }
 
-    /// Whether the right PIN or password would still open `blob`. Costs no attempt.
+    /// Whether the right PIN would still open `blob`. Costs no attempt.
     fn can_unseal(&mut self, blob: &tess_tpm::SealedBlob) -> Result<bool, Response> {
         Ok(self.tpm_call(|t| t.primary_name())? == blob.primary_name
             && self.tpm_call(|t| t.pcr_digest(&blob.pcrs))? == blob.pcr_digest)
@@ -358,68 +350,20 @@ impl Engine {
             Request::Face { .. } | Request::FaceEnroll { .. } => {
                 Err(error("face requests are scheduled by begin()"))
             }
-            Request::Enroll {
+            Request::SetPin {
                 user,
                 password,
                 pin,
                 pcrs,
-                keyring_password,
-                no_keyring,
             } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                let keyring_password = keyring_password
-                    .as_deref()
-                    .map(String::as_str)
-                    .unwrap_or(&password);
-                self.enroll(
-                    uid,
-                    &user,
-                    &password,
-                    keyring_password,
-                    &pin,
-                    pcrs,
-                    no_keyring,
-                )
+                self.set_pin(uid, &user, &password, &pin, pcrs)
             }
-            Request::ChangePin {
-                user,
-                old_pin,
-                new_pin,
-            } => {
+            Request::TurnOff { user } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.change_pin(uid, &old_pin, &new_pin)
-            }
-            Request::Recover {
-                user,
-                recovery_code,
-                password,
-                new_pin,
-            } => {
-                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.recover(uid, &user, &recovery_code, &password, &new_pin)
-            }
-            Request::Unenroll {
-                user,
-                password,
-                no_keyring,
-                pin,
-            } => {
-                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.unenroll(
-                    uid,
-                    &user,
-                    &password,
-                    no_keyring,
-                    pin.as_deref().map(String::as_str),
-                )
-            }
-            Request::StartOver {
-                user,
-                password,
-                give_up_passwords,
-            } => {
-                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.start_over(uid, &user, &password, give_up_passwords)
+                self.store.remove(uid).map_err(error)?;
+                self.established.remove(&uid);
+                Ok(Response::Ok)
             }
             Request::FaceRemove { user } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
@@ -481,7 +425,7 @@ impl Engine {
         self.store
             .load(uid)
             .map_err(error)?
-            .ok_or_else(|| deny(DenyReason::NotEnrolled, "user is not enrolled"))
+            .ok_or_else(|| deny(DenyReason::NotEnrolled, "no PIN is set up"))
     }
 
     fn save(&self, state: &UserState) -> Result<(), Response> {
@@ -490,10 +434,26 @@ impl Engine {
 
     fn status(&mut self, uid: u32, service: Option<&str>) -> Result<Status, Response> {
         let state = self.store.load(uid).map_err(error)?;
-        let lockout = self.tpm_call(|t| t.lockout_state())?;
-        let (boot_state_ok, pcrs) = match &state {
-            Some(s) => (self.can_unseal(&s.pin)?, s.pcrs.clone()),
-            None => (true, Vec::new()),
+        let pcrs = state.as_ref().map_or_else(Vec::new, |s| s.pcrs.clone());
+        let tpm = self.tpm_call(|t| t.lockout_state()).and_then(|lockout| {
+            let same = match &state {
+                Some(s) => self.can_unseal(&s.pin)?,
+                None => true,
+            };
+            Ok((lockout, same))
+        });
+        let (lockout, boot_state_ok) = match tpm {
+            // With a PIN set up, a broken TPM must not get in the way of the password.
+            Err(_) if state.is_some() => (
+                tess_tpm::LockoutState {
+                    counter: 1,
+                    max_auth_fail: 1,
+                    interval_secs: 0,
+                    recovery_secs: 0,
+                },
+                false,
+            ),
+            other => other?,
         };
         let face_enrolled = state.as_ref().is_some_and(|s| s.face.is_some());
         let face_note = if face_enrolled {
@@ -506,7 +466,6 @@ impl Engine {
         };
         Ok(Status {
             enrolled: state.is_some(),
-            committed: state.as_ref().is_some_and(|s| s.committed),
             pcrs,
             boot_state_ok,
             tpm_failures: lockout.counter,
@@ -525,10 +484,13 @@ impl Engine {
     fn authenticate(&mut self, uid: u32, user: &str, token: &str) -> Result<Response, Response> {
         let state = self.require_state(uid)?;
         if shadow::verify(user, token.as_bytes()) {
-            let blob = self.password_binding(&state, user)?;
-            let auth = auth_value("password", uid, token.as_bytes());
-            let key = self.tpm_call(|t| t.unseal(blob, &auth))?;
-            self.signed_in(uid, &key);
+            // Nothing opens if root changed the password. It is still the right one, and the PIN keeps
+            // working too.
+            if let Some(key) = vault::unlock_key(token, uid, &state.key).map_err(error)? {
+                self.established.insert(uid, Session::new(&key, uid));
+                self.face_failures.remove(&uid);
+            }
+            self.open_keyring(uid, Zeroizing::new(token.to_string()));
             return Ok(Response::Authenticated {
                 method: Method::Password,
             });
@@ -548,40 +510,45 @@ impl Engine {
         }
         let auth = auth_value("pin", uid, token.as_bytes());
         let key = self.tpm_call(|t| t.unseal(&state.pin, &auth))?;
-        self.signed_in(uid, &key);
+        self.established.insert(uid, Session::new(&key, uid));
+        self.face_failures.remove(&uid);
+        let password = vault::unlock_password(&key, uid, &state.password).map_err(error)?;
+        self.open_keyring(uid, password);
         Ok(Response::Authenticated {
             method: Method::Pin,
         })
     }
 
-    /// Record the sign-in and hand the keyring secret to the user's own gnome-keyring-daemon in the
-    /// background. The secret leaves tessd only towards that verified daemon.
-    fn signed_in(&mut self, uid: u32, key: &[u8]) {
-        self.established.insert(uid, Session::new(key, uid));
-        self.face_failures.remove(&uid);
+    /// Hand the login password to the user's own gnome-keyring-daemon in the background. It leaves tessd
+    /// only towards that verified daemon.
+    fn open_keyring(&mut self, uid: u32, password: Secret) {
         let Some(gid) = user_gid(uid) else { return };
-        if !self
+        let running = self
             .unlocking
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(uid)
-        {
+            .insert(uid, password)
+            .is_some();
+        if running {
             return;
         }
-        let secret = keyring_secret(key);
         let unlocking = Arc::clone(&self.unlocking);
         std::thread::spawn(move || {
             let deadline = Instant::now() + UNLOCK_WINDOW;
             loop {
-                match keyring::unlock(uid, gid, &secret) {
+                let password = unlocking
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&uid)
+                    .cloned()
+                    .unwrap_or_default();
+                match keyring::unlock(uid, gid, &password) {
                     Outcome::Ok => {
                         eprintln!("tessd: uid={uid} login keyring unlocked");
                         break;
                     }
                     Outcome::Denied => {
-                        eprintln!(
-                            "tessd: uid={uid} keyring refused the secret (rekeyed outside tess?)"
-                        );
+                        eprintln!("tessd: uid={uid} the login keyring has another password");
                         break;
                     }
                     Outcome::Impostor(m) => {
@@ -602,8 +569,8 @@ impl Engine {
         });
     }
 
-    /// Runs after pam_unix updated shadow, so `new` must already verify and the binding's recorded
-    /// hash is the *previous* one. `old` is then known-good for the binding without a TPM guess.
+    /// Runs after pam_unix updated shadow, so `new` must already verify. pam_gnome_keyring re-encrypts the
+    /// keyring itself.
     fn password_changed(
         &mut self,
         uid: u32,
@@ -618,66 +585,28 @@ impl Engine {
                 "new password does not match shadow",
             ));
         }
-        let blob = state
-            .password
-            .clone()
-            .ok_or_else(|| deny(DenyReason::NotEnrolled, "no password binding"))?;
-        if !shadow::hash_matches(&state.password_hash, old.as_bytes()) {
-            return Err(deny(
-                DenyReason::WrongCredential,
-                "old password does not match the bound password; run `tessctl recover`",
-            ));
-        }
-        let key =
-            self.tpm_call(|t| t.unseal(&blob, &auth_value("password", uid, old.as_bytes())))?;
-        let new_auth = auth_value("password", uid, new.as_bytes());
-        let pcrs = state.pcrs.clone();
-        state.password = Some(self.tpm_call(|t| t.seal(&key, &new_auth, &pcrs))?);
-        state.password_hash = current_hash(user)?;
+        let key = vault::unlock_key(old, uid, &state.key)
+            .map_err(error)?
+            .ok_or_else(|| {
+                deny(
+                    DenyReason::WrongCredential,
+                    "the PIN still belongs to an older password; set a new PIN in Tess",
+                )
+            })?;
+        state.password = vault::lock_password(&key, uid, new).map_err(error)?;
+        state.key = vault::lock_key(new, uid, &key).map_err(error)?;
         self.save(&state)?;
         Ok(Response::Ok)
     }
 
-    fn password_binding<'a>(
-        &self,
-        state: &'a UserState,
-        user: &str,
-    ) -> Result<&'a tess_tpm::SealedBlob, Response> {
-        let blob = state.password.as_ref().ok_or_else(|| {
-            deny(
-                DenyReason::NotEnrolled,
-                "no password binding; run `tessctl recover`",
-            )
-        })?;
-        if current_hash(user)? != state.password_hash {
-            return Err(deny(
-                DenyReason::NotEnrolled,
-                "password changed outside tess; run `tessctl recover` to rebind it, or \
-                 `tessctl unenroll --with-pin`",
-            ));
-        }
-        Ok(blob)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn enroll(
+    fn set_pin(
         &mut self,
         uid: u32,
         user: &str,
         password: &str,
-        keyring_password: &str,
         pin: &str,
         pcrs: Option<Vec<u8>>,
-        no_keyring: bool,
     ) -> Result<Response, Response> {
-        if let Some(existing) = self.store.load(uid).map_err(error)? {
-            if existing.committed {
-                return Err(deny(
-                    DenyReason::NotPermitted,
-                    "already enrolled; unenroll first",
-                ));
-            }
-        }
         if !shadow::verify(user, password.as_bytes()) {
             return Err(deny(
                 DenyReason::WrongCredential,
@@ -685,207 +614,53 @@ impl Engine {
             ));
         }
         check_new_pin(pin)?;
-        let pcrs = pcrs.unwrap_or_else(|| DEFAULT_PCRS.to_vec());
+        let before = self.store.load(uid).map_err(error)?;
+        let pcrs = pcrs
+            .or_else(|| before.as_ref().map(|s| s.pcrs.clone()))
+            .unwrap_or_else(|| DEFAULT_PCRS.to_vec());
         if pcrs.iter().any(|&p| p > 23) {
             return Err(deny(DenyReason::BadRequest, "PCR index out of range"));
         }
-        let key = self.tpm_call(|t| t.random_key())?;
-        let pin_auth = auth_value("pin", uid, pin.as_bytes());
-        let pw_auth = auth_value("password", uid, password.as_bytes());
-        let pin_blob = self.tpm_call(|t| t.seal(&key, &pin_auth, &pcrs))?;
-        let pw_blob = self.tpm_call(|t| t.seal(&key, &pw_auth, &pcrs))?;
-        // Prove both bindings before anything depends on them. The password path cannot cost a DA
-        // attempt here because shadow already confirmed the password.
-        let check = self.tpm_call(|t| t.unseal(&pw_blob, &pw_auth))?;
-        if check.as_slice() != key.as_slice() {
-            return Err(error("sealed secret did not round-trip"));
+        // Keeping the key keeps the face. It is gone if root changed the password.
+        let kept = match &before {
+            Some(s) => vault::unlock_key(password, uid, &s.key).map_err(error)?,
+            None => None,
+        };
+        if let (Some(s), None) = (&before, &kept) {
+            // Root changed the password, so what is stored may be the last copy of the one that the keyring
+            // still has. Do not replace it while the PIN can get at it.
+            if self.can_unseal(&s.pin).unwrap_or(false) {
+                return Err(deny(
+                    DenyReason::NotPermitted,
+                    "an administrator changed your password, and only your current PIN still opens your saved \
+                     passwords. Keep using it, or turn PIN sign-in off first to start afresh",
+                ));
+            }
         }
-        let (code, raw_code) = recovery::new_code().map_err(error)?;
-        let recovery = recovery::seal(&raw_code, &key, uid).map_err(error)?;
-        let mut state = UserState {
+        let face = before.filter(|_| kept.is_some());
+        let key = match kept {
+            Some(key) => key,
+            None => self.tpm_call(|t| t.random_key())?,
+        };
+        let auth = auth_value("pin", uid, pin.as_bytes());
+        let sealed = self.tpm_call(|t| t.seal(&key, &auth, &pcrs))?;
+        if self.tpm_call(|t| t.unseal(&sealed, &auth))?.as_slice() != key.as_slice() {
+            return Err(error("sealed key did not round-trip"));
+        }
+        self.save(&UserState {
             version: STATE_VERSION,
             uid,
             user: user.to_string(),
-            committed: false,
-            pcrs: pin_blob.pcrs.clone(),
-            pin: pin_blob,
-            password: Some(pw_blob),
-            password_hash: current_hash(user)?,
-            recovery,
-            face: None,
-            face_in_color: false,
-            face_always_turn: false,
-        };
-        // Saved before the keyring is rekeyed: if tessd dies in between, the secret is still
-        // recoverable with the PIN, password, or recovery code.
-        self.save(&state)?;
-        let gid = user_gid(uid).ok_or_else(|| error("cannot resolve the user's group"))?;
-        match keyring::change(uid, gid, keyring_password, &keyring_secret(&key)) {
-            Outcome::Ok => {}
-            Outcome::NoDaemon if no_keyring => {}
-            failure => {
-                self.store.remove(uid).map_err(error)?;
-                return Err(match failure {
-                    Outcome::Denied => deny(
-                        DenyReason::WrongCredential,
-                        "the login keyring did not accept that password; nothing was changed",
-                    ),
-                    Outcome::NoDaemon | Outcome::NotReady => deny(
-                        DenyReason::BadRequest,
-                        "gnome-keyring is not running for this user; sign in to the desktop first \
-                         (or use --no-keyring); nothing was changed",
-                    ),
-                    Outcome::Failed(m) | Outcome::Impostor(m) => {
-                        error(format!("keyring rekey failed, nothing was changed: {m}"))
-                    }
-                    Outcome::Ok => unreachable!("handled above"),
-                });
-            }
-        }
-        state.committed = true;
-        self.save(&state)?;
+            pcrs: sealed.pcrs.clone(),
+            pin: sealed,
+            password: vault::lock_password(&key, uid, password).map_err(error)?,
+            key: vault::lock_key(password, uid, &key).map_err(error)?,
+            face_in_color: face.as_ref().is_some_and(|s| s.face_in_color),
+            face_always_turn: face.as_ref().is_some_and(|s| s.face_always_turn),
+            face: face.and_then(|s| s.face),
+        })?;
         self.established.insert(uid, Session::new(&key, uid));
-        Ok(Response::Enrolled {
-            recovery_code: code,
-        })
-    }
-
-    fn unseal_with_pin(
-        &mut self,
-        uid: u32,
-        state: &UserState,
-        pin: &str,
-    ) -> Result<Zeroizing<Vec<u8>>, Response> {
-        if !valid_pin(pin) {
-            return Err(deny(DenyReason::WrongCredential, "incorrect PIN"));
-        }
-        let lockout = self.tpm_call(|t| t.lockout_state())?;
-        if !pin_attempt_allowed(&lockout) {
-            return Err(deny(
-                DenyReason::PinThrottled,
-                "too many failed PIN attempts; try later or recover",
-            ));
-        }
-        self.tpm_call(|t| t.unseal(&state.pin, &auth_value("pin", uid, pin.as_bytes())))
-    }
-
-    fn change_pin(&mut self, uid: u32, old_pin: &str, new_pin: &str) -> Result<Response, Response> {
-        let mut state = self.require_state(uid)?;
-        check_new_pin(new_pin)?;
-        let key = self.unseal_with_pin(uid, &state, old_pin)?;
-        let pcrs = state.pcrs.clone();
-        let new_auth = auth_value("pin", uid, new_pin.as_bytes());
-        state.pin = self.tpm_call(|t| t.seal(&key, &new_auth, &pcrs))?;
-        self.save(&state)?;
-        Ok(Response::Ok)
-    }
-
-    /// Re-seals both bindings to the *current* boot state, which is how a legitimate firmware or
-    /// Secure Boot change is accepted.
-    fn recover(
-        &mut self,
-        uid: u32,
-        user: &str,
-        code: &str,
-        password: &str,
-        new_pin: &str,
-    ) -> Result<Response, Response> {
-        let mut state = self.require_state(uid)?;
-        if !shadow::verify(user, password.as_bytes()) {
-            return Err(deny(
-                DenyReason::WrongCredential,
-                "login password is incorrect",
-            ));
-        }
-        check_new_pin(new_pin)?;
-        let key = recovery::open(&state.recovery, code, uid)
-            .map_err(error)?
-            .ok_or_else(|| deny(DenyReason::WrongCredential, "recovery code is incorrect"))?;
-        let pcrs = state.pcrs.clone();
-        let pin_auth = auth_value("pin", uid, new_pin.as_bytes());
-        let pw_auth = auth_value("password", uid, password.as_bytes());
-        state.pin = self.tpm_call(|t| t.seal(&key, &pin_auth, &pcrs))?;
-        state.password = Some(self.tpm_call(|t| t.seal(&key, &pw_auth, &pcrs))?);
-        state.password_hash = current_hash(user)?;
-        state.committed = true;
-        self.save(&state)?;
-        Ok(Response::Ok)
-    }
-
-    fn unenroll(
-        &mut self,
-        uid: u32,
-        user: &str,
-        password: &str,
-        no_keyring: bool,
-        pin: Option<&str>,
-    ) -> Result<Response, Response> {
-        let state = self.require_state(uid)?;
-        if !shadow::verify(user, password.as_bytes()) {
-            return Err(deny(
-                DenyReason::WrongCredential,
-                "login password is incorrect",
-            ));
-        }
-        let key = match pin {
-            Some(pin) => self.unseal_with_pin(uid, &state, pin)?,
-            None => {
-                let blob = self.password_binding(&state, user)?.clone();
-                let auth = auth_value("password", uid, password.as_bytes());
-                self.tpm_call(|t| t.unseal(&blob, &auth))?
-            }
-        };
-        let gid = user_gid(uid).ok_or_else(|| error("cannot resolve the user's group"))?;
-        match keyring::change(uid, gid, &keyring_secret(&key), password) {
-            Outcome::Ok => {}
-            Outcome::NoDaemon if no_keyring => {}
-            Outcome::Denied => {
-                return Err(deny(
-                    DenyReason::WrongCredential,
-                    "the login keyring did not accept the tess secret; tess left enrolled",
-                ));
-            }
-            Outcome::NoDaemon | Outcome::NotReady => {
-                return Err(deny(
-                    DenyReason::BadRequest,
-                    "gnome-keyring is not running for this user; sign in to the desktop first \
-                     (or use --no-keyring); tess left enrolled",
-                ));
-            }
-            Outcome::Failed(m) | Outcome::Impostor(m) => {
-                return Err(error(format!(
-                    "keyring rekey failed; tess left enrolled: {m}"
-                )));
-            }
-        }
-        self.store.remove(uid).map_err(error)?;
-        self.established.remove(&uid);
-        Ok(Response::Ok)
-    }
-
-    fn start_over(
-        &mut self,
-        uid: u32,
-        user: &str,
-        password: &str,
-        give_up_passwords: bool,
-    ) -> Result<Response, Response> {
-        let state = self.require_state(uid)?;
-        if !shadow::verify(user, password.as_bytes()) {
-            return Err(deny(
-                DenyReason::WrongCredential,
-                "login password is incorrect",
-            ));
-        }
-        if !give_up_passwords && self.can_unseal(&state.pin)? {
-            return Err(deny(
-                DenyReason::BadRequest,
-                "your PIN can still open your saved passwords; turn PIN sign-in off instead. If you \
-                 have lost the PIN and the recovery code, `tessctl start-over --give-up-passwords`",
-            ));
-        }
-        self.store.remove(uid).map_err(error)?;
-        self.established.remove(&uid);
+        self.face_failures.remove(&uid);
         Ok(Response::Ok)
     }
 
@@ -905,6 +680,12 @@ impl Engine {
     ) -> Result<FaceJob, Response> {
         let face = self.face_engine()?;
         self.authenticate(uid, user, token)?;
+        if !self.established.contains_key(&uid) {
+            return Err(deny(
+                DenyReason::FaceNotEstablished,
+                "your password was changed by an administrator; use your PIN, or set a new one first",
+            ));
+        }
         Ok(FaceJob {
             face,
             uid,
@@ -989,12 +770,6 @@ fn user_gid(uid: u32) -> Option<u32> {
         .map(|u| u.gid.as_raw())
 }
 
-fn current_hash(user: &str) -> Result<String, Response> {
-    shadow::shadow_hash(user)
-        .map(|h| h.to_string())
-        .ok_or_else(|| error("cannot read the user's shadow entry"))
-}
-
 fn face_response(e: FaceError) -> Response {
     match e {
         FaceError::NoMatch(m) => deny(DenyReason::FaceNoMatch, m),
@@ -1005,8 +780,8 @@ fn face_response(e: FaceError) -> Response {
     }
 }
 
-/// Keep at least one TPM authorization in reserve so the (shadow-verified, never wrong) password
-/// path can always still release the keyring secret.
+/// Never use the last attempt: the lockout is shared with everything else on this computer that uses the
+/// TPM, such as Windows and disk encryption.
 fn pin_attempt_allowed(l: &tess_tpm::LockoutState) -> bool {
     l.max_auth_fail == 0 || l.counter + 1 < l.max_auth_fail
 }
@@ -1061,10 +836,5 @@ mod tests {
         assert!(pin_attempt_allowed(&l(1, 3)));
         assert!(!pin_attempt_allowed(&l(2, 3)));
         assert!(pin_attempt_allowed(&l(5, 0)));
-    }
-
-    #[test]
-    fn keyring_secret_is_lower_hex() {
-        assert_eq!(keyring_secret(&[0x00, 0xab, 0xff]).as_str(), "00abff");
     }
 }

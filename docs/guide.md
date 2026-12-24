@@ -5,26 +5,25 @@ The Tess app does the everyday things. `tessctl` does the same in a terminal, an
 ## Commands
 
 ```sh
-tessctl enroll        # set up a PIN
-tessctl status        # what is set up, and whether it works right now
-tessctl change-pin
-tessctl recover       # new PIN, using the recovery code
-tessctl unenroll      # turn tess off and give the keyring back to your password
+tessctl set-pin       # set up a PIN, or replace it
+tessctl status
+tessctl turn-off      # forget the PIN and the face
 tessctl face remove
 ```
 
 A PIN has 4 to 16 digits. Easy ones like 1234 are refused.
 
-## Recovery
+## If something goes wrong
 
-- **Forgot the PIN:** sign in with your password, then use the recovery code to set a new PIN.
-- **Secure Boot changed or the TPM was cleared:** use the recovery code. Your password still signs you in, but
-  your saved passwords stay locked until then.
-- **You changed your password:** nothing to do.
-- **An administrator changed your password:** use the recovery code, or run `tessctl unenroll --with-pin`.
-- **Lost the recovery code while the PIN works:** turn PIN sign-in off and set it up again to get a new one.
-- **Lost the code and nothing else works:** `tessctl start-over` turns tess off and gives you an empty keyring.
-  The old saved passwords are gone.
+Your password always signs you in and opens your saved passwords.
+
+- **You forgot the PIN:** choose **Change PIN** in Tess. It asks for your password, not the old PIN.
+- **The PIN stopped working after an update:** set a new one the same way. This happens when an update changes the Secure
+  Boot keys, or when the TPM was cleared.
+- **You changed your password:** the PIN keeps working.
+- **An administrator changed your password:** the PIN keeps working too. If you sign in with the new password, GNOME asks
+  for the old one to open your saved passwords, as it always does. Do not turn the PIN off if you forgot the old
+  password: only the PIN still opens them. After a restart, face waits for the PIN.
 
 ## Face
 
@@ -68,7 +67,7 @@ It needs the `bpf` security module, which Debian 13 turns on.
 
 1. Add `lockdown=confidentiality` to the kernel command line and restart.
 2. Run `sudo systemctl enable tess-guard` and restart again.
-3. Stop the system from storing core dumps, which could contain the keyring secret. Put this in
+3. Stop the system from storing core dumps, which could contain your password. Put this in
    `/etc/systemd/coredump.conf.d/tess.conf`:
 
    ```ini
@@ -81,5 +80,4 @@ While the guard is on, nothing can be installed or updated. To update, run
 
 ## Uninstall
 
-Everyone with a PIN turns it off first, in Tess or with `tessctl unenroll`. The package refuses to go until then,
-because their saved passwords would stay locked. Then run `sudo apt remove tess`.
+Run `sudo apt remove tess`. Your password and saved passwords stay as they are.

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/tess-tpm", "crates/tess-proto", "crates/tessd", "crates/pam-tess", "crates/tessctl", "crates/tess-guard", "crates/tess-face"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.85"
@@ -22,6 +22,7 @@ sha2 = "0.10"
 hkdf = "0.12"
 hmac = "0.12"
 chacha20poly1305 = "0.10"
+argon2 = { version = "0.5", features = ["zeroize"] }
 getrandom = { version = "0.3", features = ["std"] }
 subtle = "2.6"
 nix = { version = "0.30", features = ["socket", "user", "mman", "process", "resource", "fs", "uio", "time"] }

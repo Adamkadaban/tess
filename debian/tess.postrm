@@ -1,8 +1,6 @@
 #!/bin/sh
 set -e
 
-# prerm does not run for a package that was unpacked but never configured, so nothing here may assume that
-# nobody is enrolled any more.
 case "$1" in
   remove)
     # Drops profiles whose file is gone.
@@ -13,18 +11,7 @@ case "$1" in
     rmdir --ignore-fail-on-non-empty /usr/share/tess 2>/dev/null || true
     ;;
   purge)
-    keep=""
-    for state in /var/lib/tess/users/*.json; do
-      [ -e "$state" ] || continue
-      if getent passwd "$(basename "$state" .json)" >/dev/null; then
-        keep=yes
-      fi
-    done
-    if [ -n "$keep" ]; then
-      echo "tess: keeping /var/lib/tess, which someone's saved passwords still depend on." >&2
-    else
-      rm -rf /var/lib/tess
-    fi
+    rm -rf /var/lib/tess
     ;;
 esac
 

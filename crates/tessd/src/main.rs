@@ -7,10 +7,10 @@ mod engine;
 mod face;
 mod harden;
 mod keyring;
-mod recovery;
 mod seat;
 mod shadow;
 mod store;
+mod vault;
 
 use std::fs;
 use std::io::Write as _;
@@ -206,11 +206,8 @@ fn op_name(r: &Request) -> &'static str {
         Request::Authenticate { .. } => "authenticate",
         Request::PasswordChanged { .. } => "password_changed",
         Request::Face { .. } => "face",
-        Request::Enroll { .. } => "enroll",
-        Request::ChangePin { .. } => "change_pin",
-        Request::Recover { .. } => "recover",
-        Request::StartOver { .. } => "start_over",
-        Request::Unenroll { .. } => "unenroll",
+        Request::SetPin { .. } => "set_pin",
+        Request::TurnOff { .. } => "turn_off",
         Request::FaceEnroll { .. } => "face_enroll",
         Request::FaceRemove { .. } => "face_remove",
         Request::FaceSettings { .. } => "face_settings",
@@ -224,7 +221,6 @@ fn outcome(r: &Response) -> String {
         Response::Status(_) => "status".into(),
         Response::Progress(_) => "progress".into(),
         Response::Authenticated { method, .. } => format!("authenticated via {method:?}"),
-        Response::Enrolled { .. } => "enrolled".into(),
         Response::Ok => "ok".into(),
         Response::Denied { reason, .. } => format!("denied ({reason:?})"),
         Response::Error { message } => format!("error ({message})"),

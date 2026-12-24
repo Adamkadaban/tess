@@ -1,4 +1,4 @@
-//! Process hardening for the only process that ever holds the unsealed keyring secret.
+//! Process hardening for the only process that ever holds a password released by a PIN.
 
 use nix::sys::mman::{MlockAllFlags, mlockall};
 use nix::sys::prctl;

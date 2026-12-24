@@ -15,8 +15,8 @@ Sign in to Linux with a PIN. Unlock the screen with your face.
 - **PIN.** Works at the login screen, the lock screen, `sudo` and password dialogs. Your TPM checks it and
   limits guessing.
 - **Face.** Look at an infrared camera to unlock the GNOME lock screen, or start typing to use your PIN.
-- **Saved passwords.** Either your PIN or your password opens the GNOME keyring.
-- **Fallback.** Your password keeps working.
+- **Saved passwords.** Your PIN also opens the GNOME keyring, where browsers and apps keep theirs.
+- **Your password always works**, even if the PIN, the TPM or tess itself breaks.
 
 ## Install
 
@@ -29,12 +29,7 @@ Download the `.deb` from [Releases](https://github.com/Adamkadaban/tess/releases
 sudo apt install ./tess_*_amd64.deb
 ```
 
-Sign out and back in, open **Tess**, and choose **Set Up PIN**. The guide covers
-[recovery](docs/guide.md#recovery) and [uninstalling](docs/guide.md#uninstall).
-
-> [!IMPORTANT]
-> Write down the recovery code. A firmware or Windows update that changes Secure Boot locks your saved
-> passwords until you enter it.
+Sign out and back in, open **Tess**, and choose **Set Up PIN**. To uninstall, run `sudo apt remove tess`.
 
 <div align="center">
 <img src="docs/images/settings.png" width="460" alt="Tess with a PIN and face set up">
@@ -48,7 +43,8 @@ are untested.
 
 ## How safe is it?
 
-The PIN only works on this computer, and its TPM blocks repeated guesses.
+The PIN only works on this computer, and its TPM blocks repeated guesses. tess does not replace disk encryption: use
+LUKS if someone could steal the computer.
 
 Face is weaker. In simulated tests, 3 of about 1.1 million attempts by strangers got in, but someone with a
 good infrared picture of you may be able to fool it. It is off until you set it up, never works right after a

@@ -15,8 +15,8 @@ Depends: ${shlibs:Depends}, ${misc:Depends}, curl, gir1.2-adw-1 (>= 1.6), gir1.2
 Enhances: gnome-shell
 Description: sign in with a PIN checked by the TPM, unlock with your face
  Tess signs you in with a short PIN. The security chip of the computer (TPM
- 2.0) checks it, blocks guessing, and releases the secret that unlocks the
- GNOME login keyring. The password keeps working everywhere.
+ 2.0) checks it, blocks guessing, and then unlocks the GNOME login keyring too.
+ The password keeps working everywhere.
  .
  With an infrared camera, such as the Logitech Brio, the GNOME 48 lock screen
  can also be unlocked by looking at it.

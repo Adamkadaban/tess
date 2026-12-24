@@ -1,4 +1,4 @@
-//! Hands the keyring secret to the user's genuine `gnome-keyring-daemon` over its control socket,
+//! Hands the login password to the user's genuine `gnome-keyring-daemon` over its control socket,
 //! so it never passes through PAM, `tessctl`, or any other process.
 //!
 //! The daemon only accepts control connections from its own uid, so the operation runs in a
@@ -40,7 +40,6 @@ const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(4);
 
 const OP_UNLOCK: u32 = 1;
-const OP_CHANGE: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -67,24 +66,13 @@ pub fn control_socket(uid: u32) -> String {
     format!("/run/user/{uid}/keyring/control")
 }
 
-pub fn unlock(uid: u32, gid: u32, secret: &str) -> Outcome {
+/// Open the login keyring, as pam_gnome_keyring does after a password sign-in.
+pub fn unlock(uid: u32, gid: u32, password: &str) -> Outcome {
     run(
         uid,
         gid,
         OP_UNLOCK,
-        vec![Zeroizing::new(secret.to_string())],
-    )
-}
-
-pub fn change(uid: u32, gid: u32, old: &str, new: &str) -> Outcome {
-    run(
-        uid,
-        gid,
-        OP_CHANGE,
-        vec![
-            Zeroizing::new(old.to_string()),
-            Zeroizing::new(new.to_string()),
-        ],
+        vec![Zeroizing::new(password.to_string())],
     )
 }
 
@@ -396,17 +384,12 @@ mod tests {
 
     #[test]
     fn packet_matches_gnome_keyring_control_format() {
-        let p = encode(
-            OP_CHANGE,
-            &[Zeroizing::new("old".into()), Zeroizing::new("new1".into())],
-        );
+        let p = encode(OP_UNLOCK, &[Zeroizing::new("pass1".into())]);
         let expect: Vec<u8> = [
-            &23u32.to_be_bytes()[..],
-            &2u32.to_be_bytes(),
-            &3u32.to_be_bytes(),
-            b"old",
-            &4u32.to_be_bytes(),
-            b"new1",
+            &17u32.to_be_bytes()[..],
+            &1u32.to_be_bytes(),
+            &5u32.to_be_bytes(),
+            b"pass1",
         ]
         .concat();
         assert_eq!(p.as_slice(), expect.as_slice());

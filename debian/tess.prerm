@@ -12,20 +12,6 @@ guard_check() {
 case "$1" in
   remove|deconfigure)
     guard_check
-    users=""
-    for state in /var/lib/tess/users/*.json; do
-      [ -e "$state" ] || continue
-      uid="$(basename "$state" .json)"
-      name="$(getent passwd "$uid" | cut -d: -f1)"
-      # An account that no longer exists has nothing left to unlock.
-      [ -z "$name" ] || users="$users $name"
-    done
-    if [ -n "$users" ]; then
-      echo "tess: a PIN is still set up for:$users" >&2
-      echo "tess: without tess, their saved passwords could not be unlocked any more. Each of them first" >&2
-      echo "tess: chooses 'Turn Off PIN Sign-In' in the Tess app, or runs 'tessctl unenroll'." >&2
-      exit 1
-    fi
     if [ "$1" = remove ]; then
       pam-auth-update --package --remove tess
     fi

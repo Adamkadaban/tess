@@ -67,8 +67,8 @@ in_session gsettings set org.gnome.shell welcome-dialog-last-shown-version 999
 desk key esc
 
 say "set up a PIN and a face in a real session"
-printf '%s\n%s\n%s\n' "$PW" "$PIN" "$PIN" | in_session tessctl --stdin enroll >/dev/null
-check "PIN is set up and the real keyring took the new secret" status_has '"committed": true'
+printf '%s\n%s\n%s\n' "$PW" "$PIN" "$PIN" | in_session tessctl --stdin set-pin >/dev/null
+check "PIN is set up" status_has '"enrolled": true'
 echo "$PIN" | in_session tessctl --stdin face enroll
 check "face is set up, in color too" status_has '"face_in_color": true'
 in_session gnome-extensions enable "$EXT"

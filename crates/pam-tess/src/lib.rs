@@ -1,7 +1,6 @@
-//! `pam_tess.so`. In the `auth` stack it asks tessd to check what the user typed (PIN or login
-//! password) against the TPM; tessd then unlocks the login keyring itself, so the keyring secret
-//! never enters the PAM stack. In the `password` stack it tells tessd the login password changed
-//! so the TPM password binding follows it.
+//! `pam_tess.so`. In the `auth` stack it asks tessd to check what the user typed, a PIN or the login
+//! password. tessd then opens the login keyring itself, so nothing secret comes back into the PAM stack. In
+//! the `password` stack it tells tessd that the login password changed, so that the PIN follows.
 //!
 //! It never blocks login: every daemon call has a hard timeout, and any failure returns
 //! `PAM_IGNORE` (or `PAM_AUTH_ERR` for a definitively wrong credential) so `pam_unix` still runs.
@@ -153,6 +152,9 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
         }
     }
 
+    if !status.boot_state_ok && !silent {
+        pam.info("Your PIN stopped working. Use your password, then set a new PIN in Tess.");
+    }
     let prompt = if status.pin_available && status.boot_state_ok {
         "PIN or password: "
     } else {
@@ -163,7 +165,7 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
     };
     let request = Request::Authenticate { user, token };
     match call_at(&opts.socket, &request, opts.auth_timeout) {
-        // tessd unlocks the keyring itself; the keyring secret never comes through PAM. A PIN is
+        // tessd unlocks the keyring itself; the password never comes back through PAM. A PIN is
         // not a password, so it must not be handed to later modules (pam_gnome_keyring would
         // otherwise try it as the keyring password).
         Ok(Response::Authenticated { method }) => {
@@ -203,11 +205,9 @@ fn chauthtok(pam: &Pam, opts: &Options, flags: c_int) -> c_int {
             ..
         }) => {}
         Ok(Response::Denied { message, .. }) | Ok(Response::Error { message }) => {
-            pam.error(&format!(
-                "tess: TPM password binding not updated: {message}"
-            ));
+            pam.error(&format!("tess: {message}"));
         }
-        _ => pam.error("tess: TPM password binding not updated (tessd unavailable)"),
+        _ => pam.error("tess: not running, so set a new PIN in Tess after this"),
     }
     // A password change must never be blocked by tess.
     PAM_IGNORE
