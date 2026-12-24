@@ -1,4 +1,4 @@
-Name: tess: TPM-backed PIN, face, and keyring unlock
+Name: tess: sign in with a PIN, unlock with your face
 Default: yes
 Priority: 384
 Auth-Type: Primary

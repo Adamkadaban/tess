@@ -15,8 +15,7 @@ Sign in to Linux with a PIN. Unlock the screen with your face.
 - **PIN.** Works at the login screen, the lock screen, `sudo` and password dialogs. Your TPM checks it and
   limits guessing.
 - **Face.** Look at an infrared camera to unlock the GNOME lock screen, or start typing to use your PIN.
-- **Saved passwords.** Your PIN also opens the GNOME keyring, where browsers and apps keep theirs.
-- **Your password always works**, even if the PIN, the TPM or tess itself breaks.
+- **Your password always works**, even if the PIN, the TPM or tess itself breaks. tess does not store it.
 
 ## Install
 
@@ -30,6 +29,10 @@ sudo apt install ./tess_*_amd64.deb
 ```
 
 Sign out and back in, open **Tess**, and choose **Set Up PIN**. To uninstall, run `sudo apt remove tess`.
+
+GNOME unlocks your saved passwords only with your login password. If you sign in with the PIN, it asks for the password
+when an app first needs one of them. To avoid that, type your password once after a restart and use the PIN or your face
+from then on.
 
 <div align="center">
 <img src="docs/images/settings.png" width="460" alt="Tess with a PIN and face set up">

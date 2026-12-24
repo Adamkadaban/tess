@@ -23,7 +23,7 @@ const SHADOW: &str = "/etc/shadow";
 /// What `/etc/shadow` says about an account.
 pub enum Account {
     /// Has a password that can be checked.
-    Usable(Zeroizing<String>),
+    Usable,
     /// An administrator locked it.
     Locked,
     /// Has no password here, for example because it comes from a server.
@@ -33,7 +33,7 @@ pub enum Account {
 pub fn account(user: &str) -> Account {
     match shadow_hash(user) {
         Some(h) if h.starts_with(['!', '*']) => Account::Locked,
-        Some(h) if !h.is_empty() => Account::Usable(h),
+        Some(h) if !h.is_empty() => Account::Usable,
         _ => Account::Elsewhere,
     }
 }

@@ -1,5 +1,4 @@
-//! What tess keeps for a user, in `/var/lib/tess/users/<uid>.json`, readable only by root. None of it is
-//! needed to open the keyring: that stays encrypted with the login password, as GNOME left it.
+//! What tess keeps for a user, in `/var/lib/tess/users/<uid>.json`, readable only by root.
 
 use std::fs;
 use std::io::Write;
@@ -12,7 +11,7 @@ use tess_tpm::SealedBlob;
 use crate::face::SealedTemplate;
 use crate::vault::Locked;
 
-pub const STATE_VERSION: u32 = 2;
+pub const STATE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserState {
@@ -20,14 +19,9 @@ pub struct UserState {
     pub uid: u32,
     /// User IDs are given to new accounts once the old one is deleted, so the name has to match too.
     pub user: String,
-    /// Fingerprint of the shadow entry that `password` belongs to.
-    #[serde(default)]
-    pub shadow: String,
     pub pcrs: Vec<u8>,
     /// A random key, sealed in the TPM under the PIN.
     pub pin: SealedBlob,
-    /// The login password, encrypted with that key.
-    pub password: Locked,
     /// That key, encrypted with the login password.
     pub key: Locked,
     /// Encrypted with another key derived from it, so it is unreadable without a PIN or password sign-in.
@@ -51,7 +45,31 @@ impl Store {
             .recursive(true)
             .mode(0o700)
             .create(&dir)?;
-        Ok(Self { dir })
+        let store = Self { dir };
+        for file in fs::read_dir(&store.dir)? {
+            let path = file?.path();
+            if let Err(e) = store.forget_password(&path) {
+                eprintln!("tessd: cannot clean up {}: {e:#}", path.display());
+            }
+        }
+        Ok(store)
+    }
+
+    /// Up to 0.3 the login password was kept too, encrypted with the user's key. Everything else still counts.
+    fn forget_password(&self, path: &Path) -> anyhow::Result<()> {
+        if path.extension().is_none_or(|e| e != "json") {
+            // Left over from a crash, or set aside because it was damaged.
+            return remove_if_there(path);
+        }
+        if let Ok(serde_json::Value::Object(mut state)) = serde_json::from_slice(&fs::read(path)?)
+            && state.get("version") == Some(&2.into())
+        {
+            state.remove("password");
+            state.remove("shadow");
+            state.insert("version".into(), STATE_VERSION.into());
+            self.write(path, &serde_json::to_vec_pretty(&state)?)?;
+        }
+        Ok(())
     }
 
     fn path(&self, uid: u32) -> PathBuf {
@@ -72,13 +90,15 @@ impl Store {
     fn read(&self, uid: u32) -> anyhow::Result<Option<UserState>> {
         match fs::read(self.path(uid)) {
             Ok(bytes) => {
-                let state: UserState = serde_json::from_slice(&bytes)?;
+                let mut state: UserState = serde_json::from_slice(&bytes)?;
+                // Version 2 only has more in it, and is still here if it could not be cleaned up.
                 anyhow::ensure!(
-                    state.version == STATE_VERSION,
+                    matches!(state.version, 2 | STATE_VERSION),
                     "unsupported state version {}",
                     state.version
                 );
                 anyhow::ensure!(state.uid == uid, "state file uid mismatch");
+                state.version = STATE_VERSION;
                 Ok(Some(state))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -86,9 +106,12 @@ impl Store {
         }
     }
 
-    /// Write-to-temp, fsync, rename, fsync dir: a crash leaves either the old or the new state.
     pub fn save(&self, state: &UserState) -> anyhow::Result<()> {
-        let path = self.path(state.uid);
+        self.write(&self.path(state.uid), &serde_json::to_vec_pretty(state)?)
+    }
+
+    /// Write-to-temp, fsync, rename, fsync dir: a crash leaves either the old or the new state.
+    fn write(&self, path: &Path, state: &[u8]) -> anyhow::Result<()> {
         let tmp = path.with_extension("json.tmp");
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -96,25 +119,22 @@ impl Store {
             .truncate(true)
             .mode(0o600)
             .open(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(state)?)?;
+        f.write_all(state)?;
         f.sync_all()?;
-        fs::rename(&tmp, &path)?;
+        fs::rename(&tmp, path)?;
         fs::File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
 
-    /// A file that cannot be read is kept aside, because it may hold the only copy of an old password.
     pub fn remove(&self, uid: u32) -> anyhow::Result<()> {
-        let path = self.path(uid);
-        if self.read(uid).is_err() && path.exists() {
-            fs::rename(&path, path.with_extension("json.unreadable"))?;
-            return Ok(());
-        }
-        match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        remove_if_there(&self.path(uid))
+    }
+}
+
+fn remove_if_there(path: &Path) -> anyhow::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }
 
@@ -124,12 +144,11 @@ mod tests {
     use crate::vault;
 
     fn state(uid: u32, user: &str) -> UserState {
-        let locked = vault::lock_password(&[1; 32], uid, "x").unwrap();
+        let locked = vault::lock_key("x", uid, &[1; 32]).unwrap();
         UserState {
             version: STATE_VERSION,
             uid,
             user: user.into(),
-            shadow: String::new(),
             pcrs: vec![7],
             pin: SealedBlob {
                 public: vec![],
@@ -138,7 +157,6 @@ mod tests {
                 pcrs: vec![7],
                 pcr_digest: vec![],
             },
-            password: locked.clone(),
             key: locked,
             face: None,
             face_in_color: false,
@@ -158,7 +176,32 @@ mod tests {
         assert!(store.load(1001, "alice").is_err());
         store.remove(1001).unwrap();
         assert!(store.load(1001, "alice").unwrap().is_none());
-        assert!(store.path(1001).with_extension("json.unreadable").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_forgets_the_password_and_keeps_the_rest() {
+        let dir = std::env::temp_dir().join(format!("tess-upgrade-{}", std::process::id()));
+        let store = Store::new(&dir).unwrap();
+        let mut old = serde_json::to_value(state(1001, "alice")).unwrap();
+        old["version"] = 2.into();
+        old["password"] = old["key"].clone();
+        old["face_always_turn"] = true.into();
+        fs::write(store.path(1001), old.to_string()).unwrap();
+        assert!(store.load(1001, "alice").unwrap().is_some());
+        fs::write(store.path(1001).with_extension("json.tmp"), b"{").unwrap();
+        fs::write(store.path(1002), b"{").unwrap();
+        fs::write(store.path(1003).with_extension("json.unreadable"), b"{").unwrap();
+
+        let store = Store::new(&dir).unwrap();
+        assert!(
+            !fs::read_to_string(store.path(1001))
+                .unwrap()
+                .contains("password")
+        );
+        assert!(store.load(1001, "alice").unwrap().unwrap().face_always_turn);
+        assert!(store.load(1002, "bob").is_err());
+        assert_eq!(fs::read_dir(&store.dir).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 }

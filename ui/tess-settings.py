@@ -171,6 +171,10 @@ class Form(Adw.Dialog):
             self.check()
             self.problem.set_css_classes(["bad"])
             text = sentence(answer["message"])
+            if answer.get("reason") == "wrong_credential":
+                first = next(iter(self.fields.values()))
+                first.grab_focus()
+                text = f"That is not your {'login password' if first.get_title() == 'Login Password' else 'PIN or password'}."
             self.problem.set_label(text)
             self.announce(text, Gtk.AccessibleAnnouncementPriority.HIGH)
             return
@@ -372,26 +376,25 @@ class Window(Adw.ApplicationWindow):
         if not s["enrolled"]:
             text = "Quicker to type than your password, and it only works on this computer: its security chip checks the PIN and " \
                    "blocks guessing."
-            if s["face_available"] or s["face_models_missing"]:
-                text += "\n\nAfter that, you can also set up your face to unlock the screen."
             title = "Sign in with a PIN"
             if home_needs_password():
                 title = "Unlock your screen with a PIN"
                 text = "Your files may be locked with your password. To be safe, keep using the password at the login screen, and " \
                        "the PIN to unlock the screen afterwards.\n\n" + text
+            else:
+                text += "\n\nAfter you sign in with the PIN, GNOME may ask you to unlock the “login keyring”, where apps save " \
+                        "passwords. Type your password there, not the PIN."
+            if s["face_available"] or s["face_models_missing"]:
+                text += "\n\nOnce the PIN is set up, you can also unlock the screen with your face."
             self.begin(title, text, "Set Up PIN", self.set_up_pin)
             self.banner.set_revealed(False)
             return
         self.stack.set_visible_child_name("settings")
         works = s["boot_state_ok"]
-        stale = s["password_changed"]
         problem = button = None
-        if stale:
-            problem = "Your login password was changed outside Tess, for example by an administrator. The PIN still belongs to the " \
-                      "old one. If you no longer know that, the PIN may be the only way to open your saved passwords, so keep it."
-        elif not works:
-            problem = "Your PIN stopped working, probably because an update changed how this computer starts. Your password and " \
-                      "saved passwords are fine."
+        if not works:
+            problem = "Your PIN stopped working, probably because an update changed how this computer starts. Your password " \
+                      "still works."
             button = "Set New PIN"
         elif not connected():
             problem = "Your PIN is not used, because the sign-in settings were edited by hand. Keep using your password. An " \
@@ -405,22 +408,13 @@ class Window(Adw.ApplicationWindow):
             pin = "Paused after too many wrong tries. Use your password; the security chip allows the PIN again after a while."
         elif not connected():
             pin = "Set up, but not used."
-        elif stale:
-            pin = "On, with your old password."
         elif home_needs_password():
             pin = "On. Use it to unlock the screen. At the login screen, use your password, or your files may stay locked."
         else:
-            pin = "On. Signs you in, unlocks the screen and opens your saved passwords."
+            pin = "On. Signs you in and unlocks the screen. If GNOME asks to unlock the “login keyring”, type your password."
         self.pin.set_description(pin)
         self.pin_row.set_title("Change PIN" if works else "Set New PIN")
-        self.pin_row.set_sensitive(not stale)
-        if stale:
-            how = "First turn PIN sign-in off, then set it up again."
-        elif works:
-            how = "Forgot it? You only need your login password."
-        else:
-            how = ""
-        self.pin_row.set_subtitle(how)
+        self.pin_row.set_subtitle("Forgot it? Use your login password." if works else "")
         self.face_row.set_sensitive(not self.downloading)
         self.face.set_visible(s["face_available"] or s["face_models_missing"] or s["face_enrolled"])
         enrolled = s["face_enrolled"]
@@ -463,12 +457,13 @@ class Window(Adw.ApplicationWindow):
 
     # Actions
 
-    def pin_form(self, title, text, button, done):
-        Form(title, text, (("password", "Login Password", "password"), ("new_pin", "New PIN", "pin"), ("again", "Repeat PIN", "pin")),
-             button, lambda v: {"op": "set_pin", "user": USER, "password": v["password"], "pin": v["new_pin"]}, done).present(self)
+    def pin_form(self, title, text, button, done, first="Login Password"):
+        Form(title, text, (("token", first, "password"), ("new_pin", "New PIN", "pin"), ("again", "Repeat New PIN", "pin")),
+             button, lambda v: {"op": "set_pin", "user": USER, "token": v["token"], "pin": v["new_pin"]}, done).present(self)
 
     def set_up_pin(self):
-        self.pin_form("Set Up PIN", f"Choose a PIN of {PIN_MIN} to {PIN_MAX} digits. Your password keeps working.", "Create PIN",
+        self.pin_form("Set Up PIN", f"Choose a PIN of {PIN_MIN} to {PIN_MAX} digits. Your password is only needed to "
+                      "check that it is you. Tess does not keep it.", "Create PIN",
                       lambda _: self.refresh(self.offer_face))
 
     def offer_face(self):
@@ -488,9 +483,10 @@ class Window(Adw.ApplicationWindow):
 
     def change_pin(self):
         if self.status["boot_state_ok"]:
-            self.pin_form("Change PIN", "You do not need the old PIN.", "Change", lambda _: self.toast("PIN changed"))
+            self.pin_form("Change PIN", "Type your current PIN, or your login password if you forgot it.", "Change",
+                          lambda _: self.toast("PIN changed"), "Current PIN or Password")
         else:
-            self.pin_form("Set New PIN", "The old PIN no longer works.", "Set PIN", lambda _: self.toast("Your PIN works again"))
+            self.pin_form("Set New PIN", "The old PIN no longer works. Your password is needed to check that it is you.", "Set PIN", lambda _: self.toast("Your PIN works again"))
 
     def confirm(self, heading, body, button, request, done):
         ask = Adw.AlertDialog(heading=heading, body=body, default_response="cancel", close_response="cancel")
@@ -508,11 +504,8 @@ class Window(Adw.ApplicationWindow):
         Call({"op": "turn_off", "user": USER}, lambda _: self.refresh())
 
     def turn_off(self):
-        text = "Your PIN and face are removed. You sign in with your password again."
-        if self.status["password_changed"]:
-            text += "\n\nDo you still know your old password? If not, choose Cancel. The PIN may be the only way to open your " \
-                    "saved passwords."
-        self.confirm("Turn Off PIN Sign-In?", text, "Turn Off", "turn_off", "PIN sign-in is off")
+        self.confirm("Turn Off PIN Sign-In?", "Your PIN and face are removed. You sign in with your password again.", "Turn Off",
+                     "turn_off", "PIN sign-in is off")
 
     def set_up_face(self):
         if self.status.get("face_models_missing"):

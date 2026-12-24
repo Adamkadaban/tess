@@ -46,15 +46,15 @@ pub enum Request {
         user: String,
         service: String,
     },
-    /// Set up a PIN, or replace the one there is.
+    /// Set up a PIN, or replace the one there is. `token` is the login password, or the current PIN.
     SetPin {
         user: String,
-        password: Secret,
+        token: Secret,
         pin: Secret,
         #[serde(default)]
         pcrs: Option<Vec<u8>>,
     },
-    /// Forget the PIN and the face. The login password and the keyring stay as they are.
+    /// Forget the PIN and the face.
     TurnOff {
         user: String,
     },
@@ -100,8 +100,6 @@ pub enum Response {
     Status(Status),
     /// Not the answer yet.
     Progress(Progress),
-    /// The login password never travels back over this socket: after a PIN, tessd hands it to the user's
-    /// gnome-keyring-daemon directly.
     Authenticated {
         method: Method,
     },
@@ -180,10 +178,6 @@ pub struct Status {
     pub tpm_failures: u32,
     pub tpm_max_failures: u32,
     pub pin_available: bool,
-    /// The login password was changed without tess noticing, usually by root. The PIN still releases the
-    /// older one.
-    #[serde(default)]
-    pub password_changed: bool,
     pub face_enrolled: bool,
     /// Face can be used now by the asking service: enrolled, and the user signed in with PIN or
     /// password recently enough this boot.

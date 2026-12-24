@@ -5,14 +5,17 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
-use tess_proto::{Progress, Request, Response, Secret};
+use tess_proto::{Progress, Request, Response, Secret, Status};
 use zeroize::Zeroizing;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const FACE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Parser)]
-#[command(name = "tessctl", about = "TPM-backed PIN login and keyring unlock")]
+#[command(
+    name = "tessctl",
+    about = "Sign in with a PIN that the TPM checks, and unlock with your face"
+)]
 struct Cli {
     /// Read secrets from stdin, one per line, instead of prompting (for automation).
     #[arg(long, global = true)]
@@ -37,7 +40,7 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         pcrs: Option<Vec<u8>>,
     },
-    /// Forget the PIN and the face. Your password and saved passwords stay as they are.
+    /// Forget the PIN and the face. Your password stays as it is.
     TurnOff,
     /// Biometric re-authentication.
     Face {
@@ -121,12 +124,17 @@ fn main() -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Status { json } => status(&user, json),
         Cmd::SetPin { pcrs } => {
-            let password = input.secret("Login password: ")?;
+            let now = sign_in_status(&user)?;
+            let token = input.secret(if now.enrolled && now.boot_state_ok {
+                "Current PIN or login password: "
+            } else {
+                "Login password: "
+            })?;
             let pin = input.new_pin()?;
             expect_ok(call(
                 &Request::SetPin {
                     user,
-                    password,
+                    token,
                     pin,
                     pcrs,
                 },
@@ -137,7 +145,7 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::TurnOff => {
             expect_ok(call(&Request::TurnOff { user }, TIMEOUT)?)?;
-            println!("PIN sign-in is off. Your password and saved passwords are unchanged.");
+            println!("PIN sign-in is off. Your password is unchanged.");
             Ok(())
         }
         Cmd::Face {
@@ -201,6 +209,18 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+/// What a sign-in is told, which leaves the cameras alone.
+fn sign_in_status(user: &str) -> anyhow::Result<Status> {
+    let request = Request::Status {
+        user: user.into(),
+        service: Some("tessctl".into()),
+    };
+    match call(&request, TIMEOUT)? {
+        Response::Status(s) => Ok(s),
+        other => bail!("unexpected response: {other:?}"),
+    }
+}
+
 fn status(user: &str, json: bool) -> anyhow::Result<()> {
     let Response::Status(s) = call(
         &Request::Status {
@@ -234,11 +254,6 @@ fn status(user: &str, json: bool) -> anyhow::Result<()> {
                 (None, true) => "on",
             }
         );
-        if s.password_changed {
-            println!(
-                "Password:      changed without tess; the PIN still opens what the old one opened"
-            );
-        }
         println!("Bound to PCRs: {:?}", s.pcrs);
     }
     println!("TPM failures:  {}/{}", s.tpm_failures, s.tpm_max_failures);

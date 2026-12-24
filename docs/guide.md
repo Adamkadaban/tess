@@ -17,17 +17,19 @@ A PIN has 4 to 16 digits. Easy ones like 1234 are refused.
 
 Your password always signs you in and opens your saved passwords.
 
+- **GNOME asks for your password after you signed in with the PIN:** it needs that to open your saved passwords. Type it
+  once, or sign in with the password after a restart.
 - **Your home folder is encrypted with your password** (fscrypt, eCryptfs or pam_mount): use the password at the login
   screen, because a PIN cannot unlock those files. The PIN is fine for the lock screen and `sudo`.
 - **Tess says that your account has no password on this computer:** accounts from a company server (LDAP, SSSD) and
   systemd-homed are not supported.
-- **You forgot the PIN:** choose **Change PIN** in Tess. It asks for your password, not the old PIN.
-- **The PIN stopped working after an update:** set a new one the same way. This happens when an update changes the Secure
-  Boot keys, or when the TPM was cleared.
+- **You forgot the PIN:** choose **Change PIN** in Tess and use your password instead of the old PIN.
+- **The PIN stopped working after an update:** set a new one with your password. This happens when an update
+  changes the Secure Boot keys, or when the TPM was cleared.
 - **You changed your password:** the PIN keeps working.
-- **An administrator changed your password:** the PIN keeps working too. If you sign in with the new password, GNOME asks
-  for the old one to open your saved passwords, as it always does. Do not turn the PIN off if you forgot the old
-  password: only the PIN still opens them. After a restart, face waits for the PIN.
+- **An administrator changed your password:** the PIN keeps working too, but after a restart, face waits for the PIN and
+  not for the password. To fix that, change the PIN with your new password and set up your face again. GNOME asks for
+  the old password to open your saved passwords, as it does without tess.
 
 ## Face
 
@@ -56,37 +58,14 @@ toolchain and saves scores, but no pictures.
 
 On KDE Plasma 6.3 (Debian 13, SDDM):
 
-- Works: setting up a PIN in Tess, the login screen, `sudo`, and opening the GNOME keyring.
+- Works: setting up a PIN in Tess, the login screen and `sudo`.
 - **The lock screen takes only your password.** KDE checks it without root rights, and tess accepts sign-in
   requests only from root.
-- **KWallet stays locked after a PIN sign-in**, because it needs your real password.
+- **KWallet stays locked after a PIN sign-in**, because it needs your password.
 - No face unlock. It relies on an extension for the GNOME lock screen.
 
 There is only a Debian package. tess connects to sign-in through `pam-auth-update`, which only Debian and its
 relatives have, so an `.rpm` would install without doing anything.
-
-## Runtime guard
-
-Optional, experimental, and not in the app. The guard is a set of kernel rules that keep even root away from the TPM, the
-memory of tess and the keyring, and everything under `/usr`, until the next restart. The
-[threat model](threat-model.md) lists what it stops and what it does not.
-
-It needs the `bpf` security module, which Debian 13 turns on, and does not work on Btrfs.
-
-1. Add `lockdown=confidentiality` to the kernel command line and restart.
-2. Run `sudo systemctl enable tess-guard` and restart again.
-3. Stop the system from storing core dumps, which could contain your password. Put this in
-   `/etc/systemd/coredump.conf.d/tess.conf`:
-
-   ```ini
-   [Coredump]
-   Storage=none
-   ```
-
-While the guard is on, nothing can be installed or updated, USB drives cannot be formatted, encrypted external drives
-cannot be unlocked, folders cannot be shared over NFS, drives cannot be resized with LVM, and tools that read a disk's
-health with raw commands fail. To update, run `sudo systemctl disable tess-guard`, restart, update, enable it again and
-restart.
 
 ## Uninstall
 

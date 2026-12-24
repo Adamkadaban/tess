@@ -6,7 +6,6 @@
 mod engine;
 mod face;
 mod harden;
-mod keyring;
 mod seat;
 mod shadow;
 mod store;
@@ -36,9 +35,6 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const STATE_DIR: &str = "/var/lib/tess";
 
 fn main() -> anyhow::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some(keyring::HELPER_FLAG) {
-        keyring::helper_main();
-    }
     harden::apply();
     let store = Store::new(Path::new(STATE_DIR)).context("open state directory")?;
     let engine = Arc::new(Mutex::new(Engine::new(store)));

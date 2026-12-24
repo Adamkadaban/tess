@@ -2,6 +2,14 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.4.0 (2026-12-24)
+
+- tess no longer stores your login password, not even encrypted. Upgrading removes the copy that 0.3 kept. Your PIN and
+  face stay.
+- So a PIN sign-in no longer opens your saved passwords. GNOME asks for your password when an app first needs one.
+- Changing the PIN takes the current PIN. Your password works too, for example if you forgot the PIN.
+- The runtime guard is gone. Its main purpose was to protect the stored password.
+
 ## 0.3.1 (2026-12-24)
 
 Fixes from security and reliability reviews.

@@ -1,6 +1,5 @@
 //! `pam_tess.so`. In the `auth` stack it asks tessd to check what the user typed, a PIN or the login
-//! password. tessd then opens the login keyring itself, so nothing secret comes back into the PAM stack. In
-//! the `password` stack it tells tessd that the login password changed, so that the PIN follows.
+//! password. In the `password` stack it tells tessd that the login password changed.
 //!
 //! It never blocks login: every daemon call has a hard timeout, and any failure returns
 //! `PAM_IGNORE` (or `PAM_AUTH_ERR` for a definitively wrong credential) so `pam_unix` still runs.
@@ -167,9 +166,8 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
     };
     let request = Request::Authenticate { user, token };
     match call_at(&opts.socket, &request, opts.auth_timeout) {
-        // tessd unlocks the keyring itself; the password never comes back through PAM. A PIN is
-        // not a password, so it must not be handed to later modules (pam_gnome_keyring would
-        // otherwise try it as the keyring password).
+        // A PIN must not be handed to later modules: pam_gnome_keyring would try it as the password of the
+        // keyring, or create a new one with it. A password is left for it, and opens the keyring as usual.
         Ok(Response::Authenticated { method }) => {
             if method == Method::Pin {
                 pam.clear_authtok();
@@ -199,18 +197,12 @@ fn chauthtok(pam: &Pam, opts: &Options, flags: c_int) -> c_int {
     else {
         return PAM_IGNORE;
     };
-    let request = Request::PasswordChanged { user, old, new };
-    match call_at(&opts.socket, &request, opts.auth_timeout) {
-        Ok(Response::Ok)
-        | Ok(Response::Denied {
-            reason: DenyReason::NotEnrolled,
-            ..
-        }) => {}
-        Ok(Response::Denied { message, .. }) | Ok(Response::Error { message }) => {
-            pam.error(&format!("tess: {message}"));
-        }
-        _ => pam.error("tess: not running, so set a new PIN in Tess after this"),
-    }
+    // If this fails, the PIN still works, and face asks for it after a restart. Not worth alarming anyone.
+    let _ = call_at(
+        &opts.socket,
+        &Request::PasswordChanged { user, old, new },
+        opts.auth_timeout,
+    );
     // A password change must never be blocked by tess.
     PAM_IGNORE
 }

@@ -78,8 +78,12 @@ sudo loginctl terminate-user "$U"; sleep 3; sudo systemctl restart tessd; wait_f
 cam me_still; T=$(date +%s)
 must greet "$PIN"
 ok "PIN signs in at the greeter"
-check "the login keyring is unlocked" keyring_unlocked
+check "the login keyring stays locked" keyring_locked
 check "face was not tried at the greeter" bash -c "! sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face '"
+shot signed-in-with-pin
+sudo loginctl terminate-user "$U"; sleep 3; sudo systemctl restart tessd; wait_face
+must greet "$PW"
+check "a password sign-in opens the keyring" keyring_unlocked
 
 say "face at the lock screen"
 lock; desk key space; sleep 0.4; shot looking

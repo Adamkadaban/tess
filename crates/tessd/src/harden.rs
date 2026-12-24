@@ -1,4 +1,4 @@
-//! Process hardening for the only process that ever holds a password released by a PIN.
+//! Process hardening. tessd holds typed PINs and passwords for a moment, and the keys of face templates.
 
 use nix::sys::mman::{MlockAllFlags, mlockall};
 use nix::sys::prctl;

@@ -1,3 +1,9 @@
+tess (0.4.0) unstable; urgency=medium
+
+  * tess no longer stores the login password. See CHANGELOG.md.
+
+ -- Adam Hassan <adamkadaban@gmail.com>  Thu, 24 Dec 2026 05:00:00 -0800
+
 tess (0.3.1) unstable; urgency=medium
 
   * Fixes from security and reliability reviews. See CHANGELOG.md.

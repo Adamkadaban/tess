@@ -5,20 +5,32 @@ set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
 t_pin_login() {
-  say "PIN login: tessd unlocks the keyring itself"
+  say "PIN login"
   start_keyring_locked
   check "keyring locked before login" keyring_locked
   check "pamtester PIN login succeeds" pam_login "$PIN"
-  check "keyring unlocked after PIN login" keyring_unlocked
-  check "all items readable after PIN login" items_readable
+  sleep 1
+  check "the keyring stays locked, because it needs the password" keyring_locked
 }
 
 t_password_login() {
-  say "password login also unlocks keyring"
+  say "password login opens the keyring, as without tess"
   start_keyring_locked
   check "pamtester password login succeeds" pam_login "$PW"
-  check "keyring unlocked after password login" keyring_unlocked
   check "items readable after password login" items_readable
+}
+
+t_no_keyring_yet() {
+  say "a PIN does not become the password of a new keyring"
+  stop_keyring
+  sudo mv "/home/$U/.local/share/keyrings" /tmp/tess-keyrings
+  as_user setsid gnome-keyring-daemon --foreground --components=secrets </dev/null >/dev/null 2>&1 &
+  wait_keyring
+  check "the PIN signs in" pam_login "$PIN"
+  sleep 1
+  check "no keyring was made" not sudo test -e "/home/$U/.local/share/keyrings/login.keyring"
+  stop_keyring
+  sudo rm -rf "/home/$U/.local/share/keyrings"; sudo mv /tmp/tess-keyrings "/home/$U/.local/share/keyrings"
 }
 
 t_wrong_pin() {
@@ -62,15 +74,30 @@ t_reserve() {
   da_clear
 }
 
+t_change_pin() {
+  say "changing the PIN"
+  local before
+  da_clear
+  check "with the current PIN" set_pin "$PIN" "$PIN2"
+  check "the new one signs in" pam_login "$PIN2"
+  before="$(da_counter)"
+  check "the old one does not" not pam_login "$PIN" "$PIN"
+  check "nor does it change the PIN" not set_pin "$PIN" "$PIN"
+  check "and the TPM counts both ($before)" test "$(da_counter)" -gt "$before"
+  da_clear
+  check "with the password" set_pin "$PW" "$PIN"
+  check "which signs in" pam_login "$PIN"
+}
+
 t_password_change() {
   say "password change through PAM"
   check "passwd as user" user_passwd "$PW" "$PW2"
   start_keyring_locked
-  check "new password unlocks keyring" pam_login "$PW2"
+  check "new password signs in" pam_login "$PW2"
   check "items readable after password change" items_readable
-  start_keyring_locked
   check "PIN still works after password change" pam_login "$PIN"
-  check "keyring unlocked by PIN after password change" keyring_unlocked
+  check "the new password changes the PIN" set_pin "$PW2" "$PIN2"
+  check "and the PIN changes it back" set_pin "$PIN2" "$PIN"
 }
 
 t_root_reset() {
@@ -79,25 +106,18 @@ t_root_reset() {
   da_clear
   before="$(da_counter)"
   echo "$U:$PW" | sudo chpasswd
-  start_keyring_locked
   check "the new password signs in" pam_login "$PW"
   check "no TPM attempt is spent on it" test "$(da_counter)" -eq "$before"
-  start_keyring_locked
   check "the PIN signs in" pam_login "$PIN"
-  check "and still opens the keyring, which has the old password" items_readable
-  check "a new PIN is refused, because it would discard the old password" not set_pin "$PW" "$PIN2"
-  start_keyring_locked
-  check "so the PIN still opens the keyring" pam_login "$PIN"
-  check "with every item" items_readable
-  check "tess notices" status_has '"password_changed": true'
+  check "the new password sets a new PIN" set_pin "$PW" "$PIN2"
+  check "which signs in" pam_login "$PIN2"
+  check "back to the first PIN" set_pin "$PIN2" "$PIN"
+  # The keyring still has the older password, with or without tess.
+  start_keyring_with "$PW2"
   echo "$U:$PW2" | sudo chpasswd
-  start_keyring_locked
-  check "with the old password back, it signs in" pam_login "$PW2"
-  check "and tess notices that it is the same" status_has '"password_changed": false'
-  check "a new PIN is fine again" set_pin "$PW2" "$PIN"
   check "passwd as user" user_passwd "$PW2" "$PW"
   start_keyring_locked
-  check "PIN and keyring follow" pam_login "$PIN"
+  check "password and keyring agree again" pam_login "$PW"
   check "items readable" items_readable
 }
 
@@ -116,11 +136,11 @@ t_boot_state() {
   check "the password signs in" pam_login "$PW"
   check "and opens the keyring" items_readable
   check "a new PIN needs the right password" not set_pin wrong "$PIN"
+  check "the current PIN is no help" not set_pin "$PIN" "$PIN2"
   check "setting a new PIN works" set_pin "$PW" "$PIN2"
   start_keyring_locked
   check "the old PIN is gone" not pam_login "$PIN" "$PIN"
   check "the new one signs in" pam_login "$PIN2"
-  check "and opens the keyring" items_readable
   sudo tpm2_pcrreset 16
   da_clear
   check "back to the first PIN" set_pin "$PW" "$PIN"
@@ -175,15 +195,6 @@ t_daemon_hung() {
   sudo kill -CONT "$pid"
 }
 
-t_keyring_crash() {
-  say "saved passwords survive the keyring daemon crashing"
-  sudo pkill -ABRT -u "$U" -f gnome-keyring-daemon
-  sleep 0.5
-  start_keyring_locked
-  check "PIN sign-in after the crash" pam_login "$PIN"
-  check "every item is still there" items_readable
-}
-
 t_starts_at_once() {
   say "PIN sign-in does not wait for the face models"
   sudo systemctl restart tessd
@@ -192,7 +203,7 @@ t_starts_at_once() {
 }
 
 t_unprivileged() {
-  say "nobody gets the password out of tess"
+  say "only root can sign anyone in, and tess keeps no password"
   local reply
   reply="$(user_socket_call "$U" "{\"op\":\"authenticate\",\"user\":\"$U\",\"token\":\"$PIN\"}")"
   echo "$reply"
@@ -202,7 +213,11 @@ t_unprivileged() {
   check "root sign-in succeeds" grep -q '"result":"authenticated"' <<<"$reply"
   check "the answer has no password in it" bash -c "! grep -qF '$PW' <<<'$reply'"
   check "nor has the stored state" bash -c "! sudo grep -rqF '$PW' /var/lib/tess"
+  check "not even encrypted" bash -c "! sudo grep -rq '\"password\"' /var/lib/tess"
   check "which only root can read" not sudo -u "$U" ls /var/lib/tess/users
+  reply="$(user_socket_call "$U" "{\"op\":\"set_pin\",\"user\":\"$U\",\"token\":\"\",\"pin\":\"$PIN2\"}")"
+  echo "$reply"
+  check "a program of the user cannot choose a PIN" grep -q wrong_credential <<<"$reply"
   reply="$(user_socket_call nobody "{\"op\":\"turn_off\",\"user\":\"$U\"}")"
   echo "$reply"
   check "another user cannot turn it off" grep -q not_permitted <<<"$reply"
@@ -238,8 +253,8 @@ t_damaged_state() {
   check "the password signs in" pam_login "$PW"
   check "the reason is given" bash -c "sudo -u $U tessctl status 2>&1 | grep -q StateUnreadable"
   check "starting over works" sudo -u "$U" tessctl turn-off
-  check "the damaged file is kept" sudo test -e "$file.unreadable"
-  sudo rm -f "$file.unreadable"; sudo mv /tmp/tess-state "$file"
+  check "the damaged file is gone" not sudo test -e "$file"
+  sudo mv /tmp/tess-state "$file"
   check "a restored file works again" pam_login "$PIN"
 }
 
@@ -271,6 +286,21 @@ t_nobody_waits_for_the_tpm() {
   check "tessd does not pull in the TPM" bash -c "! systemctl show -p Wants --value tessd | grep -q tpm2"
 }
 
+t_upgrade() {
+  say "upgrading from 0.3 forgets the stored password"
+  local file
+  file="/var/lib/tess/users/$(id -u "$U").json"
+  sudo systemctl stop tessd
+  sudo python3 -c "
+import json, sys
+s = json.load(open(sys.argv[1]))
+s.update(version=2, password=s['key'], shadow='00')
+json.dump(s, open(sys.argv[1], 'w'))" "$file"
+  sudo systemctl start tessd; sleep 0.5
+  check "it is gone from the disk" bash -c "! sudo grep -qE '\"(password|shadow)\"' '$file'"
+  check "the PIN works as before" pam_login "$PIN"
+}
+
 t_state_lost() {
   say "losing everything tess stored costs nothing"
   sudo systemctl stop tessd
@@ -279,6 +309,7 @@ t_state_lost() {
   start_keyring_locked
   check "the password signs in" pam_login "$PW"
   check "and opens the keyring" items_readable
+  check "a first PIN needs the password" not set_pin "$PIN" "$PIN"
   check "a PIN can be set up again" set_pin "$PW" "$PIN"
 }
 
@@ -295,9 +326,10 @@ t_turn_off() {
 
 setup
 t_enroll
-t_keyring_crash
 t_pin_login
 t_password_login
+t_no_keyring_yet
+t_change_pin
 t_wrong_pin
 t_typo_password
 t_reserve
@@ -315,6 +347,7 @@ t_locked_account
 t_user_id_reused
 t_damaged_state
 t_flood
+t_upgrade
 t_state_lost
 t_turn_off
 

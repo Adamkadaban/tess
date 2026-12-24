@@ -5,7 +5,7 @@ PW='Correct-Horse-9'
 PW2='Battery-Staple-7'
 PIN=482913
 PIN2=739164
-# tessd delivers the password to /run/user/<uid>/keyring/control, as in a real session.
+# Where the keyring daemon of the test user listens, as in a real session.
 RUN="/run/user/$(id -u "$U" 2>/dev/null || echo 0)"
 SERVICE=tess-e2e
 PASS=0
@@ -52,7 +52,6 @@ keyring_locked() {
   as_user busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login \
     org.freedesktop.Secret.Collection Locked 2>/dev/null | grep -q true
 }
-# tessd unlocks asynchronously after a sign-in, so allow it a few seconds.
 keyring_unlocked() {
   for _ in $(seq 40); do
     as_user busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login \
@@ -67,8 +66,6 @@ items_readable() {
     [[ "$(as_user timeout 5 secret-tool lookup app tess-e2e item "$i" 2>/dev/null)" == "secret-$i" ]] || return 1
   done
 }
-
-items_readable_or_after_sign_in() { items_readable || { pam_login "$PIN" && items_readable; }; }
 
 pam_login() { printf '%s\n' "$@" | sudo env XDG_RUNTIME_DIR="$RUN" timeout 40 pamtester "$SERVICE" "$U" authenticate open_session >/dev/null 2>&1; }
 # Real passwd in the user's session (under a pty), so pam_unix collects the old password like a person would.

@@ -148,7 +148,7 @@ export default class TessFaceExtension extends Extension {
         override('_beginVerification', begin => function () {
             begin.call(this);
             this._tessRound = 0;
-            // Only to unlock a running session. Signing in needs the PIN, which opens the keyring.
+            // Only to unlock a running session. Signing in needs the PIN or password.
             // The first digit may have woken the screen, and is then already there.
             this._tessLooking = this._reauthOnly && !!this._userName && this.tessTyped?.() === false;
             if (this._tessLooking)

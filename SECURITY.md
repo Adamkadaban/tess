@@ -19,10 +19,10 @@ Only the latest release gets fixes.
 
 `docs/threat-model.md` lists what tess protects and what it does not. Particularly interesting:
 
-- signing in, unlocking the screen, or getting the login password without the PIN, the password, or the face
+- signing in, unlocking the screen, or using `sudo` without the PIN, the password, or the face
 - guessing PINs faster than the TPM allows, or using up someone's attempts from another account
 - one user reading or changing what belongs to another
 - face accepting something that `docs/face-evaluation.md` says it refuses
 
-Already known: face can be fooled by a prepared attacker with a photo of you, and root can do more than tess can
-prevent. The runtime guard is experimental, and new ways around it are worth reporting.
+Already known: face can be fooled by a prepared attacker with a photo of you, and tess does not
+defend against root.

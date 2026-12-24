@@ -8,7 +8,7 @@
   <description>
     <p>
       Tess lets you sign in with a short PIN instead of your password. The security chip of your computer (TPM)
-      checks the PIN, blocks guessing, and unlocks your saved passwords.
+      checks the PIN and blocks guessing.
     </p>
     <p>
       With an infrared camera, such as the Logitech Brio, you can also unlock the screen by looking at it. Your PIN
@@ -32,6 +32,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.4.0" date="2026-12-24">
+      <description>
+        <p>Tess no longer stores your password. GNOME asks for it when an app first needs a saved password.</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-24">
       <description>
         <p>Fixes from security and reliability reviews.</p>
