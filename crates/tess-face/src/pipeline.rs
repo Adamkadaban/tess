@@ -154,7 +154,7 @@ fn d_services() -> Vec<String> {
     vec!["gdm-tess-face".into()]
 }
 fn d_color_threshold() -> f32 {
-    3.5
+    4.0
 }
 fn d_reauth() -> u64 {
     72 * 3600
@@ -271,6 +271,8 @@ pub enum Look {
     /// Nothing can be said, because there is no color sensor or too little light.
     Blind(&'static str),
     Doubtful(&'static str),
+    /// Clearly somebody else.
+    Stranger,
 }
 
 /// The enrolled person as one recognizer sees them in one [`View`].
@@ -652,6 +654,20 @@ struct Recognized {
     face: Detection,
 }
 
+impl FaceConfig {
+    pub fn model_files(&self) -> Vec<PathBuf> {
+        let recognizers = self.recognizers.iter().map(|r| &r.path);
+        let others = [Some(&self.detector), self.pad_model.as_ref()];
+        recognizers
+            .chain(others.into_iter().flatten())
+            .cloned()
+            .collect()
+    }
+}
+
+/// Color variation and one embedding per recognizer that knows color.
+pub type ColorPhoto = (Option<f32>, Vec<(String, Vec<f32>)>);
+
 impl Pipeline {
     pub fn load(config: FaceConfig) -> Result<Self> {
         if config.recognizers.is_empty() {
@@ -840,6 +856,7 @@ impl Pipeline {
             };
             match self.look(camera, template, color, &recognized.face, ask, trace, watch) {
                 Look::Convincing if !always_turn => return Ok(Verdict::Match),
+                Look::Stranger => return Ok(Verdict::NoMatch),
                 Look::Doubtful(reason) if always_turn => {
                     return Ok(Verdict::Suspicious {
                         reason: reason.into(),
@@ -909,18 +926,25 @@ impl Pipeline {
                     (Some(v), _) if v < color::MIN_VARIATION => {
                         Look::Doubtful("the face has no natural color")
                     }
+                    // Only a picture good enough to judge may refuse someone.
+                    (_, Some(s)) if s < color::STRANGER => Look::Stranger,
                     (_, Some(s)) if s >= self.config.color_threshold => Look::Convincing,
                     _ => Look::Doubtful("not recognized in color"),
                 }
             }
         };
-        *self
-            .too_dark_since
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = matches!(look, Look::Blind(_)).then(Instant::now);
+        // A look that was cut short says nothing about the light.
+        if (ask.halt)() == Halt::Continue {
+            *self
+                .too_dark_since
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) =
+                matches!(look, Look::Blind(_)).then(Instant::now);
+        }
         out.problem = match look {
             Look::Convincing => None,
             Look::Blind(why) | Look::Doubtful(why) => Some(why),
+            Look::Stranger => Some("someone else in color"),
         };
         out.seconds = started.elapsed().as_secs_f32();
         trace.color = Some(out);
@@ -996,6 +1020,18 @@ impl Pipeline {
         }))
     }
 
+    /// What the look in color measures on one photo: the color variation and the embeddings.
+    pub fn color_photo(&self, photo: &Rgb) -> Result<Option<ColorPhoto>> {
+        let Some(face) = self.primary_face(&photo.gray())? else {
+            return Ok(None);
+        };
+        let aligned = align_rgb(photo, &face.landmarks);
+        Ok(Some((
+            color::color_variation(&aligned),
+            self.embed_color(&aligned)?,
+        )))
+    }
+
     fn embed_color(&self, picture: &Rgb) -> Result<Vec<(String, Vec<f32>)>> {
         self.config
             .recognizers
@@ -1006,7 +1042,7 @@ impl Pipeline {
             .collect()
     }
 
-    fn color_strangers(&self) -> Vec<(f32, f32)> {
+    pub fn color_strangers(&self) -> Vec<(f32, f32)> {
         self.config
             .recognizers
             .iter()

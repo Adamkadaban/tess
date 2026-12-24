@@ -27,8 +27,8 @@ pad_threshold = 0.5
 # docs/face-evaluation.md before lowering either.
 threshold = 3.6
 part_threshold = 1.5
-# How much you must look like yourself in color to skip the head turn.
-color_threshold = 3.5
+# How much you must look like yourself in color to skip the head turn. Below 2.0 you are refused.
+color_threshold = 4.0
 
 # The cosine similarity between different people: whole face, then with the forehead, eyes, and mouth
 # hidden.

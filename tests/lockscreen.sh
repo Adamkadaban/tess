@@ -5,7 +5,8 @@
 #
 # SCENES_DIR holds sessions with a color sensor, made with tools/mockir/{flash,color}.py: enroll, me and
 # me_still (the same person, turning their head or not), other (someone else), gray_print and
-# gray_print_still (the same person in infrared, but gray in color).
+# gray_print_still (the same person in infrared, but gray in color), someone_in_color (the same person in
+# infrared, turning their head, but someone else in color).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -101,6 +102,11 @@ sleep 20 # tess remembers for a while that it was dark
 cam gray_print_still; lock; desk key space
 check "a perfect infrared print that is gray in color stays locked" stays_locked 9
 shot print
+pin_unlock
+
+sleep 20
+cam someone_in_color; lock; desk key space
+check "someone else in color stays locked out, even with a head turn" stays_locked 9
 pin_unlock
 
 say "always ask for a head turn"

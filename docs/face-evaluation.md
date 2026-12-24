@@ -37,7 +37,8 @@ near-infrared), a phone screen (emits almost no near-infrared), plus 40 empty sc
 **A mislabelled pair.** Identities 19 and 101 are almost certainly one volunteer photographed on two
 occasions: every model matches them as strongly as it matches a person to themselves, and the
 pictures agree. They are left out of the stranger counts below. If they are twins after all, tess
-cannot tell them apart (98 of 108 attempts accepted), as Windows Hello also warns about twins.
+cannot tell them apart (11 of 12 attempts accepted in the last rendering), as Windows Hello also warns
+about twins. `face-eval sessions` counts them separately.
 
 ## How a face is compared
 
@@ -62,16 +63,18 @@ renderings, and measured once on three more, with different photos, distances, n
 - the right person accepted on the first try: **95.5%**, about 1.2 seconds after the camera starts
 - enrollments that failed: 1 of 197 people
 
-A later rendering, used to check guided enrolling (one view per direction), was less kind. With the same
-recordings:
+Two more renderings were made later. The first had one stranger accepted in about 205,800 attempts. The
+second, made for version 0.2.0 with the code as released, had **0 of 228,132**, accepted the right person
+on the first try in 95.7% of cases, and failed to enroll 3 of 197 people. Over all of them that is 3 in
+about 1.1 million, or 1 in 375,000 (95% confidence: below 1 in 128,000).
 
-- before: 5 of 230,496 strangers accepted, the right person on the first try 94.0%
-- guided: 6 of 229,320 strangers accepted, the right person on the first try 95.8%
+One more rendering compared enrolling with one view per direction, as tess does now, with the old way. It
+accepted no strangers, and the right person on the first try in 95.8% of cases against 94.0%. Its attempts
+are not in the total.
 
-All of these are one pair of people who look alike to all three recognizers. Taking the four
-renderings together, about 1 in 115,000 attempts by strangers succeeds, but not evenly: for most pairs
-it practically never does, and for a rare lookalike most attempts do. A look in color, which these
-infrared-only data cannot test, has to agree as well unless the head turn is used.
+These data are infrared only. In practice the color sensor has a say as well: anyone it sees well enough and
+scores below 2.0 is refused outright, whatever infrared says and however they turn their head. An attacker can
+avoid that by darkening the room or covering the color lens, which leaves infrared and the head turn.
 
 On nine older renderings the whole-face score alone reached 3.6 for 2 of 2,071,236 stranger attempts.
 The extra checks can only lower that.
@@ -159,8 +162,11 @@ costs a second, not access.
   below it, between 1.1% and 2.8% in each of its seven groups, so skin tone hardly matters. Simulated
   from the same photos: gray prints, also in warm or uneven light, and evenly tinted ones passed 0% of the
   time; prints with a different tint for dark and bright parts 2.7%.
-- *Same person in color.* Two of the recognizers also know color. On LFW (13,233 photos, 5,749 people)
-  the limit accepts 1 in 9,500 strangers and 99.0% of photos of the same person taken years apart.
+- *Same person in color.* Two of the recognizers also know color. Measured with `face-eval color` on LFW
+  (13,233 press photos, often years apart), one photo against one other, everyone counted equally: the
+  limit of 4.0 accepts 177 of 15,459,580 pairs of strangers (1 in 87,000) and 96.7% of pairs of the same
+  person. Below 2.0 tess refuses instead of asking for a head turn. That stops 98.7% of strangers and hits
+  1.8% of pairs of the same person. Enrolling keeps three fresh views, so real use should do better.
 - *What it does not stop.* Color toner is nearly invisible in infrared and black toner is not, so one
   sheet can carry an infrared picture and a color picture of you at once. We have not tried it, but expect
   it to pass. So may two prints swapped at the right moment. This check is about as strong as asking for a

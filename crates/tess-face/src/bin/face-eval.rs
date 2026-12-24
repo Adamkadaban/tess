@@ -4,6 +4,7 @@
 //! face-eval sessions --config CFG --mock DIR [--dump FILE]
 //! face-eval verify   --config CFG --mock DIR --kind KIND
 //! face-eval stats    --detector D --mock DIR
+//! face-eval color    --config CFG --photos DIR      (DIR/PERSON/*.ppm, for example LFW)
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -13,11 +14,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 use tess_face::camera::{FrameStream, MOCK_FPS, session_frames};
 use tess_face::camera_id::CameraId;
-use tess_face::image::Gray;
+use tess_face::color::{MIN_VARIATION, STRANGER};
+use tess_face::image::{Gray, Rgb};
 use tess_face::models::{Detector, PixelNorm, Recognizer};
 use tess_face::pipeline::{Embeddings, Pipeline, Template, best_similarity, similarities};
 
 const ENROLL_SAMPLES: usize = 5;
+/// Identities in the CBSR data that are one volunteer photographed twice. Counted on their own, or they
+/// would look like strangers who are always accepted. See docs/face-evaluation.md.
+const SAME_VOLUNTEER: (u32, u32) = (19, 101);
 
 type StatRow = (f32, f32, usize, Option<f32>, Option<f32>, f32);
 type CueRow = (Option<f32>, Option<f32>, Option<f32>);
@@ -94,6 +99,7 @@ fn main() -> anyhow::Result<()> {
         Some("sessions") => sessions(&args),
         Some("verify") => verify(&args),
         Some("stats") => stats(&args),
+        Some("color") => color(&args),
         Some("pad-stats") => pad_stats(&args),
         _ => bail!("usage: face-eval recog|sessions|stats ..."),
     }
@@ -345,7 +351,9 @@ fn sessions(args: &[String]) -> anyhow::Result<()> {
         let picture = scan?;
         for (person, template) in &templates {
             let own = pid_of(dir) == *person;
+            let pair = (pid_of(dir).min(*person), pid_of(dir).max(*person));
             let label = match (*kind, own) {
+                ("genuine", false) if pair == SAME_VOLUNTEER => "same volunteer, listed twice",
                 ("genuine", false) => "impostor",
                 ("genuine" | "empty", _) | (_, true) => kind,
                 (_, false) => continue,
@@ -389,6 +397,82 @@ fn sessions(args: &[String]) -> anyhow::Result<()> {
             }),
         );
     }
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+/// The likeness in color between photos of the same person and between different people, one photo of
+/// each. Photos too gray to judge are left out, as they are when unlocking.
+fn color(args: &[String]) -> anyhow::Result<()> {
+    let pipeline = Pipeline::load(tess_face::load_config(Path::new(&req(args, "--config")?))?)?;
+    let people = list(&PathBuf::from(req(args, "--photos")?));
+    let seen = par_map(&people, |dir| -> anyhow::Result<Vec<Vec<Vec<f32>>>> {
+        let mut photos: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "ppm"))
+            .collect();
+        photos.sort();
+        let mut usable = Vec::new();
+        for p in photos {
+            if let Some((Some(v), e)) = pipeline.color_photo(&Rgb::read_ppm(&p)?)?
+                && v >= MIN_VARIATION
+            {
+                usable.push(e.into_iter().map(|(_, e)| e).collect());
+            }
+        }
+        Ok(usable)
+    });
+    let seen: Vec<_> = seen.into_iter().collect::<Result<_, _>>()?;
+    let strangers = pipeline.color_strangers();
+    let score = |a: &[Vec<f32>], b: &[Vec<f32>]| {
+        let z = a.iter().zip(b).zip(&strangers);
+        z.map(|((a, b), (mean, spread))| {
+            (best_similarity(a, std::slice::from_ref(b)) - mean) / spread
+        })
+        .sum::<f32>()
+            / strangers.len() as f32
+    };
+    // Per person: a few of them have hundreds of photos and would drown out the rest.
+    let same: Vec<Vec<f32>> = par_map(&seen, |photos| {
+        let pairs = photos.iter().enumerate();
+        pairs
+            .flat_map(|(i, a)| photos[i + 1..].iter().map(move |b| (a, b)))
+            .map(|(a, b)| score(a, b))
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .filter(|scores| !scores.is_empty())
+    .collect();
+    let first: Vec<_> = seen.iter().filter_map(|p| p.first()).collect();
+    let rows: Vec<usize> = (0..first.len()).collect();
+    let limits = [STRANGER, 3.5, pipeline.config.color_threshold];
+    let above = par_map(&rows, |&i| {
+        let mut n = [0usize; 3];
+        for b in &first[i + 1..] {
+            let s = score(first[i], b);
+            for (n, limit) in n.iter_mut().zip(limits) {
+                *n += usize::from(s >= limit);
+            }
+        }
+        n
+    });
+    let pairs = first.len() * first.len().saturating_sub(1) / 2;
+    let limits: Vec<_> = limits
+        .iter()
+        .enumerate()
+        .map(|(k, &limit)| {
+            let n: usize = above.iter().map(|a| a[k]).sum();
+            serde_json::json!({
+                "limit": limit,
+                "strangers_at_or_above": n,
+                "stranger_rate": n as f64 / pairs.max(1) as f64,
+                "same_person_rate": same.iter().map(|s| rate(s, limit)).sum::<f64>() / same.len().max(1) as f64,
+            })
+        })
+        .collect();
+    let out = serde_json::json!({
+        "people": first.len(), "stranger_pairs": pairs, "people_with_several_photos": same.len(), "limits": limits,
+    });
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }

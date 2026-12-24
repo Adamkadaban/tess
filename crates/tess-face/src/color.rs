@@ -16,6 +16,10 @@ use crate::pipeline::best_similarity;
 /// Least [`color_variation`] of a face. Measured on 8,993 photos of people of all skin tones: 2% of
 /// faces have less, and so do all gray or evenly tinted prints. See docs/face-evaluation.md.
 pub const MIN_VARIATION: f32 = 0.0325;
+/// Below this likeness in color, it is not the enrolled person, whatever infrared says and however they
+/// turn their head. On LFW, 1.3% of strangers score higher and 1.8% of the right people lower, comparing
+/// one old photo with another; enrolling keeps three fresh views.
+pub const STRANGER: f32 = 2.0;
 /// Aligned faces darker than this on average are too dark to judge.
 pub const MIN_BRIGHTNESS: f32 = 35.0;
 /// How far from the expected place, in face widths, the face may be. People move a little between the

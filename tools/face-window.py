@@ -36,7 +36,7 @@ METERS = (("Whole face", 8.0), ("Forehead hidden", 8.0), ("Eyes hidden", 8.0), (
 REASONS = {
     "the face has no natural color": "The colors look like a print, not like skin.",
     "no face there in color": "Infrared saw a face, but the color camera did not.",
-    "not recognized in color": "The face did not match in color.",
+    "not recognized in color": "The face did not match well enough in color.",
     "not recognized": "The face did not match.",
     "turn your head a little": "Recognized, but the head turn was too small or too short.",
     "lost sight of your face": "Recognized, but the face left the picture during the turn.",
