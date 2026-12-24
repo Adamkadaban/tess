@@ -24,8 +24,8 @@
     <category>Settings</category>
     <category>Security</category>
   </categories>
-  <url type="homepage">https://github.com/Adamkadaban/LinuxTPMKeyring-v2</url>
-  <url type="bugtracker">https://github.com/Adamkadaban/LinuxTPMKeyring-v2/issues</url>
+  <url type="homepage">https://github.com/Adamkadaban/tess</url>
+  <url type="bugtracker">https://github.com/Adamkadaban/tess/issues</url>
   <provides>
     <binary>tess-settings</binary>
     <binary>tessctl</binary>

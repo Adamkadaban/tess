@@ -28,7 +28,7 @@ VM_NAME="${TESS_VM_NAME:-tess2}"
 VM_SIZE="${TESS_VM_SIZE:-Standard_B4ms}"
 ADMIN_USER="${TESS_ADMIN_USER:-tess}"
 SSH_PUBKEY="${TESS_SSH_PUBKEY:-${HOME}/.ssh/id_ed25519.pub}"
-PROJECT_TAG="LinuxTPMKeyring-v2"
+PROJECT_TAG="tess"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BICEP_FILE="${SCRIPT_DIR}/main.bicep"

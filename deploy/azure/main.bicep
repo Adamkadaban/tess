@@ -3,7 +3,7 @@
 // COST WARNING: deploying this template starts billing a VM. Deallocate when idle
 // (deploy/azure/deallocate.sh) and delete at wind-down (deploy/azure/teardown.sh).
 //
-// Every resource is tagged project=LinuxTPMKeyring so teardown can find and remove it.
+// Every resource is tagged project=tess so teardown can find and remove it.
 
 @description('Azure region for all resources.')
 param location string = resourceGroup().location
@@ -22,7 +22,7 @@ param adminUsername string = 'tess'
 param sshPublicKey string
 
 @description('Resource tag applied to every resource so teardown can target the project.')
-param projectTag string = 'LinuxTPMKeyring'
+param projectTag string = 'tess'
 
 @description('Source address/CIDR allowed to reach SSH (port 22). Defaults to "*" (any); provision.sh narrows this to the caller IP when it can.')
 param allowedSshSource string = '*'

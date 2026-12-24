@@ -2,7 +2,7 @@
 #
 # teardown.sh — delete the tess Azure dev VM and everything in its resource group.
 #
-# Deletes the WHOLE resource group (which holds only project=LinuxTPMKeyring resources
+# Deletes the WHOLE resource group (which holds only project=tess resources
 # created by provision.sh). It first LISTS what will be deleted, then requires explicit
 # confirmation before doing anything irreversible.
 #
@@ -16,7 +16,7 @@
 set -euo pipefail
 
 RG="${TESS_RG:-tess2-rg}"
-PROJECT_TAG="LinuxTPMKeyring-v2"
+PROJECT_TAG="tess"
 CONFIRM="${TESS_CONFIRM:-}"
 
 for arg in "$@"; do
@@ -45,7 +45,7 @@ if [[ "${RG_EXISTS}" != "true" ]]; then
 fi
 
 # Safety guard: refuse to delete a resource group that isn't ours. If TESS_RG is
-# mispointed at an unrelated group, the project=LinuxTPMKeyring tag check stops us
+# mispointed at an unrelated group, the project=tess tag check stops us
 # from nuking it.
 GROUP_TAG="$(az group show --name "${RG}" --query "tags.project" --output tsv 2>/dev/null || true)"
 if [[ "${GROUP_TAG}" != "${PROJECT_TAG}" ]]; then

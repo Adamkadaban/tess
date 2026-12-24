@@ -1,6 +1,6 @@
 [Unit]
 Description=tess TPM credential daemon
-Documentation=https://github.com/Adamkadaban/LinuxTPMKeyring-v2
+Documentation=https://github.com/Adamkadaban/tess
 After=tpm2.target
 Wants=tpm2.target
 

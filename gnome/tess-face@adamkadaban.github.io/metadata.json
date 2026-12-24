@@ -2,7 +2,7 @@
   "uuid": "tess-face@adamkadaban.github.io",
   "name": "tess face unlock",
   "description": "Unlock the screen with your face while the PIN field stays usable. Installed and set up by tess.",
-  "url": "https://github.com/Adamkadaban/LinuxTPMKeyring-v2",
+  "url": "https://github.com/Adamkadaban/tess",
   "shell-version": ["48"],
   "session-modes": ["user", "unlock-dialog"]
 }
