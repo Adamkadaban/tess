@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: tess
-Source: https://github.com/Adamkadaban/LinuxTPMKeyring-v2
+Source: https://github.com/Adamkadaban/tess
 
 Files: *
 Copyright: 2026 Adam Hassan

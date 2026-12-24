@@ -118,11 +118,13 @@ pub struct TessFace {
 }
 
 impl FacePolicy {
-    /// Whether this computer can use face: the models are installed and there is an infrared camera, or
-    /// a recording to stand in for one.
-    pub fn usable_here(&self) -> bool {
+    pub fn models_here(&self) -> bool {
         self.models.iter().all(|m| m.exists())
-            && (!self.camera.starts_with("v4l2:") || tess_face::v4l2::find_grey_node().is_some())
+    }
+
+    /// An infrared camera, or a recording to stand in for one.
+    pub fn camera_here(&self) -> bool {
+        !self.camera.starts_with("v4l2:") || tess_face::v4l2::find_grey_node().is_some()
     }
 }
 

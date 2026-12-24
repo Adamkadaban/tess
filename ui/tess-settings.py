@@ -16,7 +16,8 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 from tess_widgets import NOT_RUNNING, Call, Guide, Mirror, add_css, enroll_error, label, sentence  # noqa: E402
 
 APP = "io.github.adamkadaban.Tess"
-WEBSITE = "https://github.com/Adamkadaban/LinuxTPMKeyring-v2"
+WEBSITE = "https://github.com/Adamkadaban/tess"
+FETCH_MODELS = "/usr/libexec/tess/fetch-models"
 USER = GLib.get_user_name()
 EXTENSION = "tess-face@adamkadaban.github.io"
 PIN_MIN, PIN_MAX = 4, 16
@@ -318,6 +319,7 @@ class Window(Adw.ApplicationWindow):
         self.stack.add_named(self.build_start(), "start")
         self.stack.add_named(self.build_settings(), "settings")
         self.status = {}
+        self.downloading = False
         self.refresh()
         self.connect("notify::is-active", lambda *_: self.is_active() and self.refresh())
 
@@ -381,7 +383,7 @@ class Window(Adw.ApplicationWindow):
         if not s["enrolled"]:
             text = "Quicker to type than your password, and it only works on this computer: its security chip checks the PIN and " \
                    "blocks guessing."
-            if s["face_available"]:
+            if s["face_available"] or s["face_models_missing"]:
                 text += "\n\nAfter that, you can also set up your face to unlock the screen."
             self.begin("Sign in with a PIN", text, "Set Up PIN", self.set_up_pin)
             self.banner.set_revealed(False)
@@ -400,12 +402,19 @@ class Window(Adw.ApplicationWindow):
         self.pin_row.set_sensitive(s["boot_state_ok"] and s["pin_available"])
         self.lost.set_visible(not s["boot_state_ok"])
         self.off.set_sensitive(s["boot_state_ok"])
-        self.face_row.set_sensitive(s["boot_state_ok"])
-        self.face.set_visible(s["face_available"] or s["face_enrolled"])
+        self.face_row.set_sensitive(s["boot_state_ok"] and not self.downloading)
+        self.face.set_visible(s["face_available"] or s["face_models_missing"] or s["face_enrolled"])
         enrolled = s["face_enrolled"]
         self.face_row.set_title("Set Up Face Again" if enrolled else "Set Up Face")
-        self.face_row.set_subtitle("" if s["face_in_color"] or not enrolled else
-                                   "It was too dark for color last time, so face always asks for a head turn")
+        if self.downloading:
+            about = "Downloading"
+        elif s["face_models_missing"]:
+            about = "Downloads the recognition models first (68 MB)"
+        elif enrolled and not s["face_in_color"]:
+            about = "It was too dark for color last time, so face always asks for a head turn"
+        else:
+            about = ""
+        self.face_row.set_subtitle(about)
         lock_screen = lock_screen_uses_face() if enrolled else None
         if not enrolled:
             face = "Not set up. Unlocks the screen when you look at the camera."
@@ -445,9 +454,13 @@ class Window(Adw.ApplicationWindow):
              enrolled).present(self)
 
     def offer_face(self):
-        if not self.status.get("face_available") or self.status.get("face_enrolled"):
+        s = self.status
+        if not (s.get("face_available") or s.get("face_models_missing")) or s.get("face_enrolled"):
             return
-        ask = Adw.AlertDialog(heading="Unlock With Your Face Too?", body="It takes about ten seconds. Your PIN keeps working.",
+        body = "It takes about ten seconds. Your PIN keeps working."
+        if s.get("face_models_missing"):
+            body += " Tess first downloads the recognition models (68 MB)."
+        ask = Adw.AlertDialog(heading="Unlock With Your Face Too?", body=body,
                               default_response="yes", close_response="no")
         ask.add_response("no", "Not Now")
         ask.add_response("yes", "Set Up Face")
@@ -492,7 +505,38 @@ class Window(Adw.ApplicationWindow):
              lambda _: self.toast("PIN sign-in is off"), destructive=True).present(self)
 
     def set_up_face(self):
-        FaceForm(self, self.refresh).present(self)
+        if self.status.get("face_models_missing"):
+            self.download_models()
+        else:
+            FaceForm(self, self.refresh).present(self)
+
+    def download_models(self):
+        """Not part of the package, because not all of them may be passed on freely. See docs/models.md."""
+        def downloaded():
+            if self.status.get("face_available"):
+                self.set_up_face()
+            else:
+                self.toast("The models are here, but face is still not available")
+
+        def finished(process, result):
+            self.downloading = False
+            _, _, errors = process.communicate_utf8_finish(result)
+            if process.get_if_exited() and process.get_exit_status() == 0:
+                self.refresh(downloaded)
+            elif process.get_if_exited() and process.get_exit_status() in (126, 127):
+                self.toast("Nothing was downloaded, because that needs an administrator")
+            else:
+                self.toast((errors.strip().splitlines() or ["The download failed"])[-1])
+        if self.downloading:
+            return
+        try:
+            process = Gio.Subprocess.new(["pkexec", FETCH_MODELS], Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE)
+        except GLib.Error as e:
+            self.toast(e.message)
+            return
+        self.downloading = True
+        process.communicate_utf8_async(None, None, finished)
+        self.refresh()
 
     def remove_face(self):
         ask = Adw.AlertDialog(heading="Remove Face?", body="To unlock with your face again, you will need to set it up again.",

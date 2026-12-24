@@ -9,6 +9,8 @@ case "$1" in
     if [ -x /usr/sbin/pam-auth-update ]; then
       pam-auth-update --package
     fi
+    rm -rf /usr/share/tess/models
+    rmdir --ignore-fail-on-non-empty /usr/share/tess 2>/dev/null || true
     ;;
   purge)
     keep=""

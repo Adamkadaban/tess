@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build tess from source and install it as Debian packages. Run as a normal user with sudo.
+# Build tess from source and install the Debian package. Run as a normal user with sudo.
 #   deploy/install.sh               build and install
 #   deploy/install.sh --hardened    also arm the BPF-LSM guard at every boot (needs the bpf LSM active)
 #   deploy/install.sh --uninstall
@@ -8,7 +8,6 @@ cd "$(dirname "$0")/.."
 
 if [[ "${1:-}" == "--uninstall" ]]; then
   sudo apt-get remove tess
-  sudo apt-get remove tess-face-models
   sudo rm -f /etc/systemd/coredump.conf.d/tess.conf
   exit 0
 fi

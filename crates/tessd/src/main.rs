@@ -140,7 +140,10 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
     let response = match step {
         // Outside the engine lock: a wedged camera must not hold up anyone's sign-in.
         Step::Done(Response::Status(mut status)) if asks_for_camera => {
-            status.face_available = face_policy.is_some_and(|p| p.usable_here());
+            let camera = face_policy.as_ref().is_some_and(|p| p.camera_here());
+            let models = face_policy.as_ref().is_some_and(|p| p.models_here());
+            status.face_available = camera && models;
+            status.face_models_missing = camera && !models;
             Response::Status(status)
         }
         Step::Done(r) => r,

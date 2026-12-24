@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
-# Download the face models tessd uses and verify their checksums.
-#   sudo tools/fetch-models.sh /usr/share/tess/models
+# Download the face models tessd uses and verify their checksums. Tess runs this when face is set up.
+# docs/models.md says where they come from and what their licenses allow.
+#   sudo tools/fetch-models.sh [DIR]      default: /usr/share/tess/models
 set -euo pipefail
+umask 022
+# Whoever approves the dialog of the Tess app approves only the usual place.
+[[ -z "${PKEXEC_UID:-}" ]] || set --
 DEST="${1:-/usr/share/tess/models}"
 mkdir -p "$DEST"
 
 fetch() {
   local name="$1" url="$2" sha="$3"
   local tmp
-  tmp="$(mktemp)"
-  curl -fsSL --retry 3 -o "$tmp" "$url"
+  echo "$sha  $DEST/$name" | sha256sum -c --status - 2>/dev/null && return
+  # Next to its destination, so that it appears there complete or not at all.
+  tmp="$(mktemp "$DEST/.download.XXXXXX")"
+  curl -fsSL --retry 3 --connect-timeout 20 --speed-limit 1000 --speed-time 30 -o "$tmp" "$url" || { rm -f "$tmp"; echo "could not download $name" >&2; exit 1; }
   echo "$sha  $tmp" | sha256sum -c --quiet - || { rm -f "$tmp"; echo "checksum mismatch for $name" >&2; exit 1; }
-  install -m 0644 "$tmp" "$DEST/$name"
-  rm -f "$tmp"
+  chmod 0644 "$tmp"
+  mv "$tmp" "$DEST/$name"
   echo "installed $DEST/$name"
 }
 
@@ -20,7 +26,7 @@ fetch() {
 fetch yunet.onnx \
   https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx \
   8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4
-# EdgeFace-S face recognizer (BSD-3-Clause), ONNX export by yakhyo/edgeface-onnx.
+# EdgeFace-S face recognizer (weights CC BY-NC-SA 4.0), ONNX export by yakhyo/edgeface-onnx.
 fetch edgeface_s.onnx \
   https://github.com/yakhyo/edgeface-onnx/releases/download/weights/edgeface_s_gamma_05.onnx \
   b850767cf791bda585600b5c4c7d7432b2f998ccd862caae34ef1afa967d2e54

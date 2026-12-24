@@ -516,6 +516,7 @@ impl Engine {
             face_ready: face_note.is_none(),
             face_note,
             face_available: self.face_policy.is_some(),
+            face_models_missing: false,
             face_always_turn: state.as_ref().is_some_and(|s| s.face_always_turn),
             face_in_color: state.as_ref().is_some_and(|s| s.face_in_color),
         })

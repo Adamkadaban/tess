@@ -216,6 +216,9 @@ pub struct Status {
     /// This computer has what face needs. Looked up only without a `service`, because it opens cameras.
     #[serde(default)]
     pub face_available: bool,
+    /// There is a camera for face, but the recognition models still have to be downloaded.
+    #[serde(default)]
+    pub face_models_missing: bool,
     #[serde(default)]
     pub face_always_turn: bool,
     /// The enrolled face can be checked in color, so that the head turn can often be skipped.

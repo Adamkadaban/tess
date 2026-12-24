@@ -31,11 +31,11 @@ override_dh_auto_install:
 	ln -s ../share/tess/ui/tess-settings.py $(TESS)/usr/bin/tess-settings
 	install -D -m 0644 -t $(TESS)/usr/share/applications ui/*.desktop
 	install -D -m 0644 -t $(TESS)/usr/share/metainfo ui/*.metainfo.xml
+	install -D -m 0644 -t $(TESS)/usr/share/polkit-1/actions ui/*.policy
 	install -D -m 0644 -t $(TESS)/usr/share/icons/hicolor/scalable/apps ui/icons/io.github.adamkadaban.Tess.svg
 	install -D -m 0644 -t $(TESS)/usr/share/icons/hicolor/symbolic/apps ui/icons/io.github.adamkadaban.Tess-symbolic.svg
 	install -D -m 0644 -t $(TESS)/usr/share/gnome-shell/extensions/$(EXTENSION) gnome/$(EXTENSION)/*
-	install -D -m 0644 -t debian/tess-face-models/usr/share/tess/models models/yunet.onnx models/edgeface_s.onnx \
-		models/sface.onnx models/frir.onnx models/flir.onnx
+	install -D -m 0755 tools/fetch-models.sh $(TESS)/usr/libexec/tess/fetch-models
 
 override_dh_installsystemd:
 	dh_installsystemd -p tess tessd.service
