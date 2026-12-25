@@ -1,0 +1,9 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -458,5 +458,5 @@ impl Engine {
+             }
+             Request::TurnOff { user } => {
+-                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
++                let uid = self.authorize(0, &user, Access::SelfOrRoot)?;
+                 self.store.remove(uid).map_err(error)?;
+                 self.established.remove(&uid);

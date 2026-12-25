@@ -95,9 +95,17 @@ pub struct LockoutState {
     pub max_auth_fail: u32,
     pub interval_secs: u32,
     pub recovery_secs: u32,
+    /// Nobody set the TPM's lockout password. Whoever boots another system on this computer can then take the
+    /// limits above away, or set the counter back.
+    pub resettable: bool,
 }
 
 impl LockoutState {
+    /// Whether guessing got easier than it was `before`.
+    pub fn weaker_than(&self, before: &Self) -> bool {
+        self.max_auth_fail > before.max_auth_fail || self.interval_secs < before.interval_secs
+    }
+
     pub fn locked_out(&self) -> bool {
         self.max_auth_fail != 0 && self.counter >= self.max_auth_fail
     }
@@ -306,6 +314,8 @@ impl Tpm {
             max_auth_fail: self.property(PropertyTag::MaxAuthFail)?,
             interval_secs: self.property(PropertyTag::LockoutInterval)?,
             recovery_secs: self.property(PropertyTag::LockoutRecovery)?,
+            // TPMA_PERMANENT, lockoutAuthSet
+            resettable: self.property(PropertyTag::Permanent)? & 0b100 == 0,
         })
     }
 

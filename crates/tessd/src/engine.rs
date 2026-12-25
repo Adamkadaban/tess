@@ -9,15 +9,16 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tess_proto::{DenyReason, Method, Proof, Request, Response, Status};
-use tess_tpm::{Error as TpmError, LockoutState, Tpm};
+use tess_tpm::{Error as TpmError, LockoutState};
 use zeroize::Zeroizing;
 
 use crate::face::{
-    Client, FaceEngine, FaceError, FacePolicy, FaceTemplate, open_template, seal_template,
+    Client, FaceEngine, FaceError, FacePolicy, FaceTemplate, Strict, open_template, seal_template,
     template_key,
 };
-use crate::shadow::{self, Account};
+use crate::shadow::Account;
 use crate::store::{STATE_VERSION, Store, UserState};
+use crate::system::{Sealer, System};
 use crate::ticket::Tickets;
 use crate::vault::{self, PasswordKey};
 
@@ -43,40 +44,24 @@ struct Session {
     signed_in: Duration,
 }
 
-impl Session {
-    fn new(key: Zeroizing<Vec<u8>>) -> Self {
-        Self {
-            key,
-            signed_in: since_boot(),
-        }
-    }
-}
-
-/// Time since boot including suspend, which `Instant` leaves out.
-fn since_boot() -> Duration {
-    nix::time::clock_gettime(nix::time::ClockId::CLOCK_BOOTTIME)
-        .map(Duration::from)
-        .expect("CLOCK_BOOTTIME exists on every supported kernel")
-}
-
 pub type SharedFace = Arc<Mutex<Box<dyn FaceEngine>>>;
 
 /// Camera work runs outside the engine lock so a slow or wedged camera can never hold up PIN or
 /// password sign-in.
 pub struct FaceJob {
     pub face: SharedFace,
-    /// Set by [`Request::FaceCancel`].
+    /// Set by [`Request::FaceCancel`], and by [`Request::TurnOff`] when enrolling.
     pub cancelled: Arc<AtomicBool>,
     pub uid: u32,
     pub user: String,
-    pub started: Duration,
     pub kind: FaceJobKind,
+    system: Arc<dyn System>,
 }
 
 pub enum FaceJobKind {
     Verify {
         template: FaceTemplate,
-        always_turn: bool,
+        strict: Strict,
     },
     Enroll {
         samples: u32,
@@ -90,6 +75,16 @@ pub enum Step {
 }
 
 impl FaceJob {
+    /// Tells while the job runs whether the camera has to stop, whatever the client wants.
+    pub fn stopped(&self) -> impl Fn() -> bool + use<> {
+        let (cancelled, system, uid) = (
+            Arc::clone(&self.cancelled),
+            Arc::clone(&self.system),
+            self.uid,
+        );
+        move || cancelled.load(Ordering::Relaxed) || !system.is_active(uid)
+    }
+
     pub fn run(self, client: Client) -> Result<Option<FaceTemplate>, Response> {
         // An attempt that was just cancelled may need a moment to let go of the camera, and right after
         // starting the models are still loading.
@@ -105,11 +100,8 @@ impl FaceJob {
             }
         };
         match self.kind {
-            FaceJobKind::Verify {
-                template,
-                always_turn,
-            } => face
-                .verify(&template, always_turn, client)
+            FaceJobKind::Verify { template, strict } => face
+                .verify(&template, strict, client)
                 .map(|()| None)
                 .map_err(face_response),
             FaceJobKind::Enroll { samples, pictures } => face
@@ -120,24 +112,56 @@ impl FaceJob {
     }
 }
 
+/// Whose wrong PINs the TPM still counts, oldest first. It forgets one per interval.
+#[derive(Default)]
+struct WrongPins {
+    by: Vec<u32>,
+    /// When the last one was, by [`System::awake`]. A TPM may stand still while the computer sleeps.
+    last: Duration,
+}
+
+impl WrongPins {
+    fn counted(&self, tpm: &LockoutState, now: Duration) -> &[u32] {
+        let passed = now.saturating_sub(self.last).as_secs();
+        let forgotten = passed.checked_div(tpm.interval_secs.into()).unwrap_or(0);
+        // The TPM knows best, for example after someone cleared its counter.
+        let left = (self.by.len() as u64).saturating_sub(forgotten);
+        let left = left.min(tpm.counter.into()) as usize;
+        &self.by[self.by.len() - left..]
+    }
+
+    fn add(&mut self, uid: u32, tpm: &LockoutState, now: Duration) {
+        self.by = [self.counted(tpm, now), &[uid]].concat();
+        self.last = now;
+    }
+}
+
 pub struct Engine {
     store: Store,
-    tpm: Option<Tpm>,
+    system: Arc<dyn System>,
+    /// By [`System::awake`].
+    started: Duration,
+    tpm: Option<Box<dyn Sealer>>,
     face: Option<SharedFace>,
     face_policy: Option<FacePolicy>,
     /// Users who proved PIN or password since tessd started (i.e. this boot). Face is only
     /// accepted for them, so a cold boot always needs a knowledge factor that the TPM checks.
     established: HashMap<u32, Session>,
+    /// When a user last typed their PIN or password.
+    typed: HashMap<u32, Duration>,
     /// Consecutive failed face attempts since the last PIN/password sign-in.
     face_failures: HashMap<u32, u32>,
     /// Attempts that are still running. Each may yet fail, so they count towards the limit.
     face_running: HashMap<u32, Vec<Arc<AtomicBool>>>,
-    /// When a user last started typing at the lock screen.
-    typing: HashMap<u32, Instant>,
-    /// When a user without a PIN said that they will authenticate to set one up.
-    prepared: HashMap<u32, Instant>,
-    typed_for_polkit: HashMap<u32, Instant>,
+    /// New faces that the camera is still looking at.
+    enrolling: HashMap<u32, Vec<Arc<AtomicBool>>>,
+    /// When a user last started typing at the lock screen, by [`System::awake`].
+    typing: HashMap<u32, Duration>,
+    /// When a user without a PIN said that they will authenticate to set one up, by [`System::awake`].
+    prepared: HashMap<u32, Duration>,
+    typed_for_polkit: HashMap<u32, Duration>,
     tickets: Tickets,
+    wrong_pins: WrongPins,
     /// Made from a correct password that did not open the user's key, until that is known.
     passwords: HashMap<u32, PasswordKey>,
 }
@@ -173,7 +197,7 @@ pub fn valid_pin(pin: &str) -> bool {
 /// The first PINs anyone would try: 0000, 1234, 9876, 2468.
 fn obvious_pin(pin: &str) -> bool {
     let step = |w: &[u8]| (10 + w[1] - w[0]) % 10;
-    let digits: Vec<u8> = pin.bytes().map(|b| b.wrapping_sub(b'0')).collect();
+    let digits = pin.as_bytes();
     digits.windows(2).all(|w| step(w) == step(&digits[..2]))
 }
 
@@ -213,19 +237,24 @@ fn map_tpm(e: TpmError) -> Response {
 }
 
 impl Engine {
-    pub fn new(store: Store) -> Self {
+    pub fn new(store: Store, system: Arc<dyn System>) -> Self {
         Self {
             store,
+            started: system.awake(),
+            system,
             tpm: None,
             face_policy: None,
             face: None,
             established: HashMap::new(),
+            typed: HashMap::new(),
             face_failures: HashMap::new(),
             face_running: HashMap::new(),
+            enrolling: HashMap::new(),
             typing: HashMap::new(),
             prepared: HashMap::new(),
             typed_for_polkit: HashMap::new(),
             tickets: Tickets::default(),
+            wrong_pins: WrongPins::default(),
             passwords: HashMap::new(),
         }
     }
@@ -235,25 +264,26 @@ impl Engine {
         self.face_policy = Some(face.policy());
         let face: SharedFace = Arc::new(Mutex::new(face));
         self.face = Some(Arc::clone(&face));
-        self.store.anyone_uses_face().then_some(face)
+        self.store.users().any(|s| s.face.is_some()).then_some(face)
     }
 
     /// Opening the TPM can take seconds, so that is done once before anyone waits for it.
-    pub fn use_tpm(&mut self, tpm: Tpm) {
+    pub fn use_tpm(&mut self, tpm: Box<dyn Sealer>) {
         self.tpm.get_or_insert(tpm);
     }
 
-    fn tpm(&mut self) -> Result<&mut Tpm, Response> {
+    fn tpm(&mut self) -> Result<&mut dyn Sealer, Response> {
         if self.tpm.is_none() {
-            self.tpm = Some(Tpm::open().map_err(|e| error(format!("cannot open TPM: {e}")))?);
+            let tpm = self.system.open_tpm();
+            self.tpm = Some(tpm.map_err(|e| error(format!("cannot open TPM: {e}")))?);
         }
-        Ok(self.tpm.as_mut().expect("just opened"))
+        Ok(self.tpm.as_deref_mut().expect("just opened"))
     }
 
     /// Drop the connection after a non-policy TPM fault so the next request reconnects cleanly.
     fn tpm_call<T>(
         &mut self,
-        f: impl FnOnce(&mut Tpm) -> tess_tpm::Result<T>,
+        f: impl FnOnce(&mut dyn Sealer) -> tess_tpm::Result<T>,
     ) -> Result<T, Response> {
         let result = f(self.tpm()?);
         if let Err(TpmError::Tpm { .. }) = &result {
@@ -285,13 +315,7 @@ impl Engine {
             } => self
                 .authorize(peer, &user, Access::SelfOrRoot)
                 .and_then(|uid| {
-                    // Someone signed in from elsewhere must not see whoever sits here.
-                    if peer != 0 && !crate::seat::is_active(uid) {
-                        return Err(deny(
-                            DenyReason::NotPermitted,
-                            "sit at the computer to set up your face",
-                        ));
-                    }
+                    self.in_front(uid)?;
                     self.face_enroll_job(uid, &user, &proof, samples, pictures)
                 }),
             other => {
@@ -310,25 +334,29 @@ impl Engine {
         &mut self,
         job_uid: u32,
         user: &str,
-        started: Duration,
         cancelled: &Arc<AtomicBool>,
         result: Result<Option<FaceTemplate>, Response>,
     ) -> Response {
-        if let Some(running) = self.face_running.get_mut(&job_uid) {
-            running.retain(|c| !Arc::ptr_eq(c, cancelled));
+        for running in [&mut self.face_running, &mut self.enrolling] {
+            if let Some(running) = running.get_mut(&job_uid) {
+                running.retain(|c| !Arc::ptr_eq(c, cancelled));
+            }
         }
-        let signed_in_since = self
-            .established
-            .get(&job_uid)
-            .is_some_and(|s| s.signed_in > started);
-        // Typing may have come while the last comparison was already under way.
-        let result = match result {
-            Ok(None) if cancelled.load(Ordering::Relaxed) => Err(deny(
-                DenyReason::FaceNotSeen,
-                "stopped, because you are typing",
-            )),
-            other => other,
-        };
+        // All of this may have changed while the camera was looking, or during the last comparison.
+        let result = result.and_then(|done| {
+            if cancelled.load(Ordering::Relaxed) {
+                let why = match done {
+                    None => "stopped, because you are typing",
+                    Some(_) => "stopped, because Tess was turned off",
+                };
+                return Err(deny(DenyReason::FaceNotSeen, why));
+            }
+            self.usable(user)?;
+            if done.is_none() {
+                self.recent_session(job_uid)?;
+            }
+            Ok(done)
+        });
         match &result {
             Ok(None) => {
                 self.face_failures.remove(&job_uid);
@@ -336,7 +364,7 @@ impl Engine {
             Err(Response::Denied {
                 reason: DenyReason::FaceNoMatch | DenyReason::FaceNotTurned,
                 ..
-            }) if !signed_in_since => {
+            }) => {
                 *self.face_failures.entry(job_uid).or_default() += 1;
             }
             _ => {}
@@ -378,9 +406,12 @@ impl Engine {
                 service,
             } => {
                 let uid = self.authorize(peer, &user, Access::RootOnly)?;
+                // The check may take long, and the typing was before it.
+                let typed = self.system.since_boot();
                 let answer = self.authenticate(uid, &user, &token)?;
-                if service.as_deref() == Some(POLKIT) {
-                    self.typed_for_polkit.insert(uid, Instant::now());
+                // Only for the app, not for whatever else asked for this just now.
+                if service.as_deref() == Some(POLKIT) && self.is_prepared(uid) {
+                    self.typed_for_polkit.insert(uid, typed);
                 }
                 Ok(answer)
             }
@@ -393,23 +424,24 @@ impl Engine {
             }
             Request::Prepare { user } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.prepared.insert(uid, Instant::now());
+                self.prepared.insert(uid, self.system.awake());
                 Ok(Response::Ok)
             }
             Request::Authorize { user } => {
                 let uid = self.authorize(peer, &user, Access::RootOnly)?;
-                usable(&user)?;
+                self.usable(&user)?;
                 self.prepared.remove(&uid);
                 // polkit may also be content with a fingerprint, a face or nothing, and that must not be enough
                 // to choose a PIN.
+                let now = self.system.since_boot();
                 let typed = self.typed_for_polkit.remove(&uid);
-                if typed.is_none_or(|at| at.elapsed() >= TYPED) {
+                if typed.is_none_or(|at| now.saturating_sub(at) >= TYPED) {
                     return Err(deny(
                         DenyReason::NotAuthorized,
                         "this needs your PIN or password, typed in the authentication window",
                     ));
                 }
-                let ticket = self.tickets.issue(uid, since_boot()).map_err(error)?;
+                let ticket = self.tickets.issue(uid, now).map_err(error)?;
                 Ok(Response::Ticket { ticket })
             }
             Request::SetPin {
@@ -426,6 +458,12 @@ impl Engine {
                 self.store.remove(uid).map_err(error)?;
                 self.established.remove(&uid);
                 self.passwords.remove(&uid);
+                // Earned with the PIN that is gone. The next one is a first PIN, and needs the password.
+                self.tickets.revoke(uid);
+                self.typed_for_polkit.remove(&uid);
+                for cancelled in self.enrolling.get(&uid).into_iter().flatten() {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
                 Ok(Response::Ok)
             }
             Request::FaceRemove { user } => {
@@ -438,27 +476,36 @@ impl Engine {
             }
             Request::FaceCancel { user } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.typing.insert(uid, Instant::now());
+                self.typing.insert(uid, self.system.awake());
                 for cancelled in self.face_running.get(&uid).into_iter().flatten() {
                     cancelled.store(true, Ordering::Relaxed);
                 }
                 Ok(Response::Ok)
             }
+            Request::FaceResume { user } => {
+                let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
+                self.typing.remove(&uid);
+                Ok(Response::Ok)
+            }
             Request::FaceSettings {
                 user,
                 always_turn,
+                color_only,
                 proof,
             } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
                 let mut state = self.require_state(uid, &user)?;
                 // An unlocked session alone must not be enough to make face easier to fool.
-                if state.face_always_turn && !always_turn {
+                let weaker = state.face_always_turn && always_turn == Some(false)
+                    || state.face_color_only && color_only == Some(false);
+                if weaker {
                     let proof = proof
                         .ok_or_else(|| deny(DenyReason::NotAuthorized, "PIN or password needed"))?;
                     self.prove(uid, &user, &proof)?;
                     state = self.require_state(uid, &user)?; // Proving may have linked the password.
                 }
-                state.face_always_turn = always_turn;
+                state.face_always_turn = always_turn.unwrap_or(state.face_always_turn);
+                state.face_color_only = color_only.unwrap_or(state.face_color_only);
                 self.save(&state)?;
                 Ok(Response::Ok)
             }
@@ -466,10 +513,9 @@ impl Engine {
     }
 
     fn authorize(&self, peer: u32, user: &str, access: Access) -> Result<u32, Response> {
-        let uid = nix::unistd::User::from_name(user)
-            .ok()
-            .flatten()
-            .map(|u| u.uid.as_raw())
+        let uid = self
+            .system
+            .uid(user)
             .ok_or_else(|| deny(DenyReason::BadRequest, "unknown user"))?;
         let allowed = match access {
             Access::RootOnly => peer == 0,
@@ -506,7 +552,7 @@ impl Engine {
     fn tpm_state(&mut self, state: Option<&UserState>) -> Result<(LockoutState, bool), Response> {
         let lockout = self.tpm_call(|t| t.lockout_state())?;
         let same = match state {
-            Some(s) => self.can_unseal(&s.pin)?,
+            Some(s) => self.can_unseal(&s.pin)? && !lockout.weaker_than(&s.limits),
             None => true,
         };
         Ok((lockout, same))
@@ -522,7 +568,7 @@ impl Engine {
                 ..Status::default()
             });
         }
-        let account = shadow::account(user);
+        let account = self.system.account(user);
         // Every sign-in of everyone asks this first. Whoever has no PIN must not wait for the TPM.
         if service.is_some() && (state.is_none() || !matches!(account, Account::Usable)) {
             return Ok(Status::default());
@@ -540,6 +586,7 @@ impl Engine {
                     max_auth_fail: 1,
                     interval_secs: 0,
                     recovery_secs: 0,
+                    resettable: false,
                 },
                 false,
             ),
@@ -560,28 +607,61 @@ impl Engine {
             boot_state_ok,
             tpm_failures: lockout.counter,
             tpm_max_failures: lockout.max_auth_fail,
-            pin_available: pin_attempt_allowed(&lockout),
+            pin_available: pin_attempt_allowed(&lockout) && !self.used_their_share(uid, &lockout),
+            tpm_resettable: lockout.resettable,
+            pin_length: match &state {
+                Some(s) if self.system.is_active(uid) => s.pin_length,
+                _ => 0,
+            },
             face_enrolled,
             face_ready: face_note.is_none(),
             face_note,
             face_available: self.face_policy.is_some(),
             face_models_missing: false,
             face_always_turn: state.as_ref().is_some_and(|s| s.face_always_turn),
+            face_color_only: state.as_ref().is_some_and(|s| s.face_color_only),
             face_in_color: state.as_ref().is_some_and(|s| s.face_in_color),
         })
     }
 
     fn is_prepared(&self, uid: u32) -> bool {
+        let now = self.system.awake();
         self.prepared
             .get(&uid)
-            .is_some_and(|at| at.elapsed() < PREPARED)
+            .is_some_and(|at| now.saturating_sub(*at) < PREPARED)
+    }
+
+    /// Why tess must not let the account in, if so: a lock has to stop the PIN and the face too.
+    fn usable(&self, user: &str) -> Result<(), Response> {
+        match self.system.account(user) {
+            Account::Usable => Ok(()),
+            Account::Locked => Err(deny(DenyReason::NotPermitted, "this account is locked")),
+            Account::Elsewhere => Err(deny(
+                DenyReason::NotPermitted,
+                "this account has no password on this computer, for example because it comes from a server; \
+                 Tess cannot be used with it",
+            )),
+        }
+    }
+
+    /// Someone signed in from elsewhere must not see whoever sits here.
+    fn in_front(&self, uid: u32) -> Result<(), Response> {
+        if self.system.is_active(uid) {
+            return Ok(());
+        }
+        Err(deny(
+            DenyReason::NotPermitted,
+            "the camera is only for whoever sits at the computer",
+        ))
     }
 
     fn prove(&mut self, uid: u32, user: &str, proof: &Proof) -> Result<(), Response> {
-        usable(user)?;
+        self.usable(user)?;
         match proof {
             Proof::Typed(token) => self.authenticate(uid, user, token).map(drop),
-            Proof::Ticket(ticket) if self.tickets.valid(uid, ticket, since_boot()) => Ok(()),
+            Proof::Ticket(ticket) if self.tickets.valid(uid, ticket, self.system.since_boot()) => {
+                Ok(())
+            }
             Proof::Ticket(_) => Err(deny(
                 DenyReason::NotAuthorized,
                 "authentication is needed again",
@@ -594,8 +674,9 @@ impl Engine {
         if state.is_none() && !self.is_prepared(uid) {
             return Err(deny(DenyReason::NotEnrolled, "no PIN is set up"));
         }
-        usable(user)?;
-        let is_password = shadow::verify(user, token.as_bytes());
+        self.usable(user)?;
+        let signed_in = self.system.since_boot();
+        let is_password = self.system.verify(user, token.as_bytes());
         let key = match &state {
             Some(s) if is_password => match &s.key {
                 Some(locked) => vault::unlock_key(token, uid, locked).map_err(error)?,
@@ -610,9 +691,12 @@ impl Engine {
                 ));
             }
         };
+        // All of that took a while, and nobody who locks an account waits for it.
+        self.usable(user)?;
+        self.typed.insert(uid, signed_in);
+        self.face_failures.remove(&uid);
         if let Some(key) = key {
-            self.established.insert(uid, Session::new(key));
-            self.face_failures.remove(&uid);
+            self.established.insert(uid, Session { key, signed_in });
         } else {
             // The first PIN is about to be set up, or the password was changed without tess.
             self.passwords
@@ -657,14 +741,42 @@ impl Engine {
             ));
         }
         let lockout = self.tpm_call(|t| t.lockout_state())?;
-        if !pin_attempt_allowed(&lockout) {
+        if !pin_attempt_allowed(&lockout) || self.used_their_share(uid, &lockout) {
             return Err(deny(
                 DenyReason::PinThrottled,
-                "too many failed PIN attempts; use your password",
+                "too many failed PIN attempts; use your password, or try again later",
+            ));
+        }
+        // Someone may have changed the TPM from another system, to guess faster.
+        if lockout.weaker_than(&state.limits) {
+            return Err(deny(
+                DenyReason::BootStateChanged,
+                "the PIN stopped working because the TPM allows more guesses now; set a new PIN",
             ));
         }
         let auth = auth_value("pin", uid, pin.as_bytes());
-        self.tpm_call(|t| t.unseal(&state.pin, &auth))
+        let key = self.tpm_call(|t| t.unseal(&state.pin, &auth));
+        let wrong = DenyReason::WrongCredential;
+        if matches!(&key, Err(Response::Denied { reason, .. }) if *reason == wrong) {
+            self.wrong_pins.add(uid, &lockout, self.system.awake());
+        }
+        key
+    }
+
+    /// Everyone shares the TPM's tries. When several users have a PIN, wrong ones of one user must not pause
+    /// the PINs of all. Signing in does not clear them, or it would be a way around this.
+    fn used_their_share(&self, uid: u32, tpm: &LockoutState) -> bool {
+        let share = (tpm.max_auth_fail / 2).max(2) as usize;
+        let counted = self.wrong_pins.counted(tpm, self.system.awake());
+        tpm.max_auth_fail != 0
+            && counted.iter().filter(|by| **by == uid).count() >= share
+            && self.pin_users() > 1
+    }
+
+    /// Files of deleted accounts do not count.
+    fn pin_users(&self) -> usize {
+        let exists = |s: &UserState| self.system.uid(&s.user) == Some(s.uid);
+        self.store.users().filter(exists).count()
     }
 
     /// Runs after pam_unix updated shadow, so `new` must already verify. Without this the PIN would still
@@ -677,8 +789,8 @@ impl Engine {
         new: &str,
     ) -> Result<Response, Response> {
         let mut state = self.require_state(uid, user)?;
-        usable(user)?;
-        if !shadow::verify(user, new.as_bytes()) {
+        self.usable(user)?;
+        if !self.system.verify(user, new.as_bytes()) {
             return Err(deny(
                 DenyReason::WrongCredential,
                 "new password does not match shadow",
@@ -712,13 +824,15 @@ impl Engine {
         pin: &str,
         pcrs: Option<Vec<u8>>,
     ) -> Result<Response, Response> {
-        usable(user)?;
+        self.usable(user)?;
         let before = self.load(uid, user)?;
         if before.is_none() && matches!(proof, Proof::Typed(_)) {
-            self.prepared.insert(uid, Instant::now());
+            self.prepared.insert(uid, self.system.awake());
         }
-        self.prove(uid, user, proof)?;
+        let proven = self.prove(uid, user, proof);
+        // Also after a wrong password, or this would pass for the app asking for a ticket.
         self.prepared.remove(&uid);
+        proven?;
         check_new_pin(pin)?;
         let pcrs = pcrs
             .or_else(|| before.as_ref().map(|s| s.pcrs.clone()))
@@ -738,27 +852,37 @@ impl Engine {
         };
         let auth = auth_value("pin", uid, pin.as_bytes());
         let sealed = self.tpm_call(|t| t.seal(&key, &auth, &pcrs))?;
-        if self.tpm_call(|t| t.unseal(&sealed, &auth))?.as_slice() != key.as_slice() {
+        // Not even the right PIN is worth the last try.
+        let lockout = self.tpm_call(|t| t.lockout_state())?;
+        if pin_attempt_allowed(&lockout)
+            && self.tpm_call(|t| t.unseal(&sealed, &auth))?.as_slice() != key.as_slice()
+        {
             return Err(error("sealed key did not round-trip"));
         }
         let by_password = match self.passwords.get(&uid) {
             Some(password) => Some(password.lock(uid, &key).map_err(error)?),
             None => before.as_ref().and_then(|s| s.key.clone()),
         };
+        self.usable(user)?;
         self.save(&UserState {
             version: STATE_VERSION,
             uid,
             user: user.to_string(),
             pcrs: sealed.pcrs.clone(),
             pin: sealed,
+            limits: lockout,
+            pin_length: pin.len(),
             key: by_password,
             face_in_color: before.as_ref().is_some_and(|s| s.face_in_color),
             face_always_turn: before.as_ref().is_some_and(|s| s.face_always_turn),
+            face_color_only: before.as_ref().is_some_and(|s| s.face_color_only),
             face: before.and_then(|s| s.face),
         })?;
         self.passwords.remove(&uid);
-        self.established.insert(uid, Session::new(key));
-        self.face_failures.remove(&uid);
+        // A ticket is no typing, so the time of that counts.
+        if let Some(&signed_in) = self.typed.get(&uid) {
+            self.established.insert(uid, Session { key, signed_in });
+        }
         Ok(Response::Ok)
     }
 
@@ -785,12 +909,17 @@ impl Engine {
                 "use your PIN once, for example to unlock the screen, and try again",
             ));
         }
+        let cancelled = Arc::<AtomicBool>::default();
+        self.enrolling
+            .entry(uid)
+            .or_default()
+            .push(Arc::clone(&cancelled));
         Ok(FaceJob {
             face,
             uid,
             user: user.to_string(),
-            cancelled: Arc::default(),
-            started: since_boot(),
+            cancelled,
+            system: Arc::clone(&self.system),
             kind: FaceJobKind::Enroll {
                 samples: samples.clamp(3, 20),
                 pictures,
@@ -798,35 +927,45 @@ impl Engine {
         })
     }
 
-    /// Whether face may be used now. `service` is `None` when only reporting status.
-    fn face_allowed(&self, uid: u32, service: Option<&str>) -> Result<&Session, Response> {
-        let policy = self
-            .face_policy
+    fn policy(&self) -> Result<&FacePolicy, Response> {
+        self.face_policy
             .as_ref()
-            .ok_or_else(|| deny(DenyReason::FaceUnavailable, "no face engine configured"))?;
-        if service.is_some_and(|s| !policy.services.iter().any(|allowed| allowed == s)) {
-            return Err(deny(
-                DenyReason::NotPermitted,
-                "face is not enabled for this service",
-            ));
-        }
+            .ok_or_else(|| deny(DenyReason::FaceUnavailable, "no face engine configured"))
+    }
+
+    /// The sign-in that face builds on.
+    fn recent_session(&self, uid: u32) -> Result<&Session, Response> {
         let session = self.established.get(&uid).ok_or_else(|| {
             deny(
                 DenyReason::FaceNotEstablished,
                 "PIN or password required after restart",
             )
         })?;
-        if since_boot().saturating_sub(session.signed_in) >= policy.reauth_after {
+        let age = self.system.since_boot().saturating_sub(session.signed_in);
+        if age >= self.policy()?.reauth_after {
             return Err(deny(
                 DenyReason::FaceNotEstablished,
-                "it has been a while; use your PIN or password",
+                "it has been a while. Use your PIN or password.",
             ));
         }
+        Ok(session)
+    }
+
+    /// Whether face may be used now. `service` is `None` when only reporting status.
+    fn face_allowed(&self, uid: u32, service: Option<&str>) -> Result<&Session, Response> {
+        let policy = self.policy()?;
+        if service.is_some_and(|s| !policy.services.iter().any(|allowed| allowed == s)) {
+            return Err(deny(
+                DenyReason::NotPermitted,
+                "face is not enabled for this service",
+            ));
+        }
+        let session = self.recent_session(uid)?;
         let running = self.face_running.get(&uid).map_or(0, Vec::len) as u32;
         if self.face_failures.get(&uid).copied().unwrap_or(0) + running >= MAX_FACE_FAILURES {
             return Err(deny(
                 DenyReason::FaceNotEstablished,
-                "too many face attempts; use your PIN",
+                "too many failed tries. Use your PIN.",
             ));
         }
         Ok(session)
@@ -839,8 +978,12 @@ impl Engine {
         service: &str,
     ) -> Result<FaceJob, Response> {
         let state = self.require_state(uid, user)?;
-        usable(user)?;
-        if self.typing.get(&uid).is_some_and(|t| t.elapsed() < TYPING) {
+        self.usable(user)?;
+        self.in_front(uid)?;
+        // Nobody knows what was typed just before tessd started.
+        let now = self.system.awake();
+        let quiet = |since: &Duration| now.saturating_sub(*since) >= TYPING;
+        if !self.typing.get(&uid).is_none_or(quiet) || !quiet(&self.started) {
             return Err(deny(
                 DenyReason::FaceNotSeen,
                 "stopped, because you are typing",
@@ -868,25 +1011,15 @@ impl Engine {
             uid,
             user: user.to_string(),
             cancelled,
-            started: since_boot(),
+            system: Arc::clone(&self.system),
             kind: FaceJobKind::Verify {
                 template,
-                always_turn: state.face_always_turn,
+                strict: Strict {
+                    always_turn: state.face_always_turn,
+                    color_only: state.face_color_only,
+                },
             },
         })
-    }
-}
-
-/// Why tess must not let the account in, if so: a lock has to stop the PIN and the face too.
-fn usable(user: &str) -> Result<(), Response> {
-    match shadow::account(user) {
-        Account::Usable => Ok(()),
-        Account::Locked => Err(deny(DenyReason::NotPermitted, "this account is locked")),
-        Account::Elsewhere => Err(deny(
-            DenyReason::NotPermitted,
-            "this account has no password on this computer, for example because it comes from a server; \
-             Tess cannot be used with it",
-        )),
     }
 }
 
@@ -895,15 +1028,16 @@ fn face_response(e: FaceError) -> Response {
         FaceError::NoMatch(m) => deny(DenyReason::FaceNoMatch, m),
         FaceError::NotTurned(m) => deny(DenyReason::FaceNotTurned, m),
         FaceError::NotSeen(m) => deny(DenyReason::FaceNotSeen, m),
+        FaceError::TooDark(m) => deny(DenyReason::FaceTooDark, m),
         FaceError::Outdated(m) => deny(DenyReason::FaceOutdated, m),
         FaceError::Unavailable(m) => deny(DenyReason::FaceUnavailable, m),
     }
 }
 
 /// Never use the last attempt: the lockout is shared with everything else on this computer that uses the
-/// TPM, such as Windows and disk encryption.
+/// TPM, such as Windows and disk encryption. A TPM that allows no failures is always locked.
 fn pin_attempt_allowed(l: &tess_tpm::LockoutState) -> bool {
-    l.max_auth_fail == 0 || l.counter + 1 < l.max_auth_fail
+    l.counter.saturating_add(1) < l.max_auth_fail
 }
 
 #[derive(Clone, Copy)]
@@ -911,6 +1045,12 @@ enum Access {
     RootOnly,
     SelfOrRoot,
 }
+
+#[cfg(kani)]
+pub mod proofs;
+
+#[cfg(test)]
+mod conformance;
 
 #[cfg(test)]
 mod tests {
@@ -951,10 +1091,72 @@ mod tests {
             max_auth_fail: max,
             interval_secs: 0,
             recovery_secs: 0,
+            resettable: false,
         };
         assert!(pin_attempt_allowed(&l(0, 3)));
         assert!(pin_attempt_allowed(&l(1, 3)));
         assert!(!pin_attempt_allowed(&l(2, 3)));
-        assert!(pin_attempt_allowed(&l(5, 0)));
+        assert!(!pin_attempt_allowed(&l(0, 0)));
+        assert!(!pin_attempt_allowed(&l(5, 0)));
+        assert!(!pin_attempt_allowed(&l(u32::MAX, u32::MAX)));
+    }
+
+    /// With `verify/tpm.sh`, which starts a software TPM that allows three failures.
+    #[test]
+    #[ignore = "needs a fresh software TPM in TESS_TCTI"]
+    fn the_last_try_stays_whatever_the_pin_is_for() {
+        assert!(std::env::var("TESS_TCTI").is_ok_and(|t| t.starts_with("swtpm:")));
+        let dir = std::env::temp_dir().join(format!("tess-last-try-{}", std::process::id()));
+        let mut engine = Engine::new(Store::new(&dir).unwrap(), Arc::new(crate::system::Computer));
+        let key = [7u8; 32];
+        let auth = auth_value("pin", 1000, b"4829");
+        let tpm = engine.tpm().unwrap();
+        let (limits, pin) = (
+            tpm.lockout_state().unwrap(),
+            tpm.seal(&key, &auth, &[7]).unwrap(),
+        );
+        let state = UserState {
+            version: STATE_VERSION,
+            uid: 1000,
+            user: "alice".into(),
+            pcrs: vec![7],
+            pin,
+            limits,
+            pin_length: 4,
+            key: None,
+            face: None,
+            face_in_color: false,
+            face_always_turn: false,
+            face_color_only: false,
+        };
+        let refused = |engine: &mut Engine, pin| match engine.key_from_pin(1000, &state, pin) {
+            Err(Response::Denied { reason, .. }) => {
+                let tries = engine.tpm().unwrap().lockout_state().unwrap().counter;
+                Some((reason, tries))
+            }
+            _ => None,
+        };
+        use DenyReason::{PinThrottled, WrongCredential};
+        assert_eq!(
+            engine
+                .key_from_pin(1000, &state, "4829")
+                .unwrap()
+                .as_slice(),
+            key
+        );
+        // Not a PIN, so it is not tried.
+        assert_eq!(refused(&mut engine, "hunter22"), Some((WrongCredential, 0)));
+        assert_eq!(refused(&mut engine, "1111"), Some((WrongCredential, 1)));
+        assert_eq!(
+            engine
+                .key_from_pin(1000, &state, "4829")
+                .unwrap()
+                .as_slice(),
+            key
+        );
+        assert_eq!(refused(&mut engine, "1111"), Some((WrongCredential, 2)));
+        assert_eq!(refused(&mut engine, "1111"), Some((PinThrottled, 2)));
+        assert_eq!(refused(&mut engine, "4829"), Some((PinThrottled, 2)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

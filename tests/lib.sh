@@ -25,12 +25,17 @@ status_has() { sudo -u "$U" tessctl status --json | grep -q "$1"; }
 da_counter() { printf '%d' "$(sudo tpm2_getcap properties-variable | awk '/TPM2_PT_LOCKOUT_COUNTER/{print $2}')"; }
 da_clear() { sudo tpm2_dictionarylockout --clear-lockout >/dev/null; }
 
-# Sign-in works as soon as tessd starts; face follows once its models are loaded.
+# tessd lets the camera look only for whoever is in front of a screen. This pretends to be one.
+SEAT=/run/systemd/seats/tess-e2e
+take_seat() { sudo mkdir -p "${SEAT%/*}"; echo "ACTIVE_UID=$(id -u "$U")" | sudo tee "$SEAT" >/dev/null; }
+leave_seat() { sudo rm -f "$SEAT"; }
+
+# Sign-in works as soon as tessd starts. Face follows once its models are loaded, and 4 seconds have passed.
 wait_face() {
   local pid
   pid="$(systemctl show -p MainPID --value tessd)"
   for _ in $(seq 150); do
-    sudo journalctl -b -u tessd "_PID=$pid" --no-pager | grep -q "face is ready" && return 0
+    sudo journalctl -b -u tessd "_PID=$pid" --no-pager | grep -q "face is ready" && sleep 4 && return 0
     sleep 0.2
   done
   return 1
@@ -88,6 +93,8 @@ setup() {
   sudo pkill -u "$U" 2>/dev/null; sleep 0.5
   id "$U" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$U"
   RUN="/run/user/$(id -u "$U")"
+  trap leave_seat EXIT
+  take_seat
   echo "$U:$PW" | sudo chpasswd
   sudo systemctl stop tessd
   sudo rm -rf /var/lib/tess/users

@@ -1,0 +1,9 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -844,5 +844,5 @@ impl Engine {
+         // Not even the right PIN is worth the last try.
+         let lockout = self.tpm_call(|t| t.lockout_state())?;
+-        if pin_attempt_allowed(&lockout)
++        if lockout.max_auth_fail > 0
+             && self.tpm_call(|t| t.unseal(&sealed, &auth))?.as_slice() != key.as_slice()
+         {

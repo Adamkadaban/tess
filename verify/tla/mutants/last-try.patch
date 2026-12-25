@@ -1,0 +1,9 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -1038,5 +1038,5 @@
+ /// TPM, such as Windows and disk encryption. A TPM that allows no failures is always locked.
+ fn pin_attempt_allowed(l: &tess_tpm::LockoutState) -> bool {
+-    l.counter.saturating_add(1) < l.max_auth_fail
++    l.counter < l.max_auth_fail
+ }
+ 

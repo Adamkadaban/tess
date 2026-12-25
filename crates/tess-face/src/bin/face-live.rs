@@ -149,6 +149,7 @@ impl Session {
         let halt = self.halt();
         let ask = Ask {
             always_turn: self.always_turn,
+            color_only: false,
             halt: &halt,
         };
         let mut trace = Trace::default();

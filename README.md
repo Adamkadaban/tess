@@ -8,13 +8,14 @@ Sign in to Linux with a PIN. Unlock the screen with your face.
 
 [Install](#install) · [Guide](docs/guide.md) · [Security](docs/threat-model.md) · [Contributing](CONTRIBUTING.md)
 
-<img src="docs/images/lock.png" width="720" alt="The GNOME lock screen with a field for the PIN or password, and below it: Looking for you">
+<img src="docs/images/lock.png" width="720" alt="The GNOME lock screen looking for a face, with buttons for face, PIN and password">
 
 </div>
 
 - **PIN.** Works at the login screen, the lock screen, `sudo` and password dialogs. Your TPM checks it and
   limits guessing.
-- **Face.** Look at an infrared camera to unlock the GNOME lock screen, or start typing to use your PIN.
+- **Face.** Look at an infrared camera to unlock the GNOME lock screen.
+- **Pick one.** Use face, PIN or password at the lock screen. No Enter needed for the PIN.
 - **Your password always works**, even if the PIN, the TPM or tess itself breaks. tess does not store it.
 
 ## Install

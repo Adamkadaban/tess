@@ -218,6 +218,10 @@ t_unprivileged() {
   echo "$reply"
   check "root sign-in succeeds" grep -q '"result":"authenticated"' <<<"$reply"
   check "the answer has no password in it" bash -c "! grep -qF '$PW' <<<'$reply'"
+  check "the length of the PIN is told at the computer" status_has '"pin_length": 6'
+  leave_seat
+  check "and only there" status_has '"pin_length": 0'
+  take_seat
   check "nor has the stored state" bash -c "! sudo grep -rqF '$PW' /var/lib/tess"
   check "not even encrypted" bash -c "! sudo grep -rq '\"password\"' /var/lib/tess"
   check "which only root can read" not sudo -u "$U" ls /var/lib/tess/users
@@ -292,21 +296,6 @@ t_nobody_waits_for_the_tpm() {
   check "tessd does not pull in the TPM" bash -c "! systemctl show -p Wants --value tessd | grep -q tpm2"
 }
 
-t_upgrade() {
-  say "upgrading from 0.3 forgets the stored password"
-  local file
-  file="/var/lib/tess/users/$(id -u "$U").json"
-  sudo systemctl stop tessd
-  sudo python3 -c "
-import json, sys
-s = json.load(open(sys.argv[1]))
-s.update(version=2, password=s['key'], shadow='00')
-json.dump(s, open(sys.argv[1], 'w'))" "$file"
-  sudo systemctl start tessd; sleep 0.5
-  check "it is gone from the disk" bash -c "! sudo grep -qE '\"(password|shadow)\"' '$file'"
-  check "the PIN works as before" pam_login "$PIN"
-}
-
 # Asks tessd as a user, with the ticket if there is one.
 set_pin_with() { user_socket_call "$1" "{\"op\":\"set_pin\",\"user\":\"$U\",\"proof\":{\"ticket\":\"$2\"},\"pin\":\"$3\"}"; }
 # What the desktop does when the app asks: its window runs the PAM service polkit-1, then pkexec the helper.
@@ -325,7 +314,9 @@ t_ticket() {
   check "nobody gets one without typing anything" not helper "$U"
   pam_login "$PIN"
   check "a sign-in elsewhere does not count" not helper "$U"
-  polkit_auth "$U" "$PIN"; sleep 11
+  polkit_auth "$U" "$PIN"
+  check "nor does typing it for another program" not helper "$U"
+  user_socket_call "$U" "{\"op\":\"prepare\",\"user\":\"$U\"}" >/dev/null; polkit_auth "$U" "$PIN"; sleep 11
   check "nor does one from a while ago" not helper "$U"
   old="$(authorize "$U" "$PIN")"
   check "one answer gives one ticket" not helper "$U"
@@ -345,7 +336,10 @@ t_ticket() {
 
 t_first_pin_by_ticket() {
   say "the first PIN with the authentication window"
+  local ticket
+  ticket="$(authorize "$U" "$PIN")"
   sudo -u "$U" tessctl turn-off >/dev/null
+  check "a ticket earned with the old PIN ends with it" grep -q not_authorized <<<"$(set_pin_with "$U" "$ticket" "$PIN2")"
   check "without a PIN, tess stays out of the way" bash -c "! printf '%s\n' '$PW' | sudo pamtester polkit-1 $U authenticate 2>&1 | grep -q '^PIN'"
   user_socket_call "$U" "{\"op\":\"prepare\",\"user\":\"$U\"}"
   check "sign-in elsewhere does not change" pam_login "$PW"
@@ -402,7 +396,6 @@ t_locked_account
 t_user_id_reused
 t_damaged_state
 t_flood
-t_upgrade
 t_ticket
 t_first_pin_by_ticket
 t_state_lost

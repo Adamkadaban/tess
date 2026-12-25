@@ -1,0 +1,9 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -438,5 +438,5 @@ impl Engine {
+                 // to choose a PIN.
+                 let now = self.system.since_boot();
+-                let typed = self.typed_for_polkit.remove(&uid);
++                let typed = self.typed_for_polkit.get(&uid).copied();
+                 if typed.is_none_or(|at| now.saturating_sub(at) >= TYPED) {
+                     return Err(deny(

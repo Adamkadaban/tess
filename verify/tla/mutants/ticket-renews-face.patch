@@ -1,0 +1,12 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -868,7 +868,6 @@ impl Engine {
+         self.passwords.remove(&uid);
+         // A ticket is no typing, so the time of that counts.
+-        if let Some(&signed_in) = self.typed.get(&uid) {
+-            self.established.insert(uid, Session { key, signed_in });
+-        }
++        let signed_in = self.system.since_boot();
++        self.established.insert(uid, Session { key, signed_in });
+         Ok(Response::Ok)
+     }

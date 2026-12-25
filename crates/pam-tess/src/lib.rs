@@ -6,17 +6,17 @@
 
 #![deny(unsafe_code)]
 
+mod decide;
 mod ffi;
+#[cfg(kani)]
+mod proofs;
 
 use std::ffi::{c_char, c_int};
 use std::panic::catch_unwind;
 use std::time::Duration;
 
-use ffi::{
-    PAM_AUTH_ERR, PAM_AUTHINFO_UNAVAIL, PAM_IGNORE, PAM_SILENT, PAM_SUCCESS, PAM_UPDATE_AUTHTOK,
-    Pam, PamHandle,
-};
-use tess_proto::{DenyReason, Method, Progress, Request, Response, Status, call_at, call_with};
+use ffi::{PAM_AUTHINFO_UNAVAIL, PAM_IGNORE, PAM_SILENT, PAM_UPDATE_AUTHTOK, Pam, PamHandle};
+use tess_proto::{Progress, Request, Status, call_at, call_with};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -61,8 +61,8 @@ impl Options {
     }
 }
 
-/// Try face. `Err` holds the PAM result for a service that offers nothing else.
-fn face(pam: &Pam, opts: &Options, user: &str, status: &Status, silent: bool) -> Result<(), c_int> {
+/// Try face. Returns the PAM result for a service that offers nothing else.
+fn face(pam: &Pam, opts: &Options, user: &str, status: &Status, silent: bool) -> c_int {
     let tell = |text: &str| {
         if !silent {
             pam.info(text);
@@ -77,7 +77,7 @@ fn face(pam: &Pam, opts: &Options, user: &str, status: &Status, silent: bool) ->
                     .unwrap_or("face is not available"),
             );
         }
-        return Err(PAM_AUTHINFO_UNAVAIL);
+        return PAM_AUTHINFO_UNAVAIL;
     };
     let request = Request::Face {
         user: user.into(),
@@ -93,34 +93,15 @@ fn face(pam: &Pam, opts: &Options, user: &str, status: &Status, silent: bool) ->
             _ => {}
         },
     );
-    match answer {
-        Ok(Response::Authenticated { .. }) => Ok(()),
-        Ok(Response::Denied { reason, .. }) => {
-            tell(match reason {
-                DenyReason::FaceNoMatch => "Face not recognized",
-                DenyReason::FaceNotTurned => "Head turn not seen",
-                DenyReason::FaceNotSeen => "No face found",
-                DenyReason::FaceOutdated => "Your face needs to be set up again",
-                _ => "The camera is not available",
-            });
-            Err(match reason {
-                DenyReason::FaceNoMatch | DenyReason::FaceNotTurned | DenyReason::FaceNotSeen => {
-                    PAM_AUTH_ERR
-                }
-                _ => PAM_AUTHINFO_UNAVAIL,
-            })
-        }
-        _ => Err(PAM_AUTHINFO_UNAVAIL),
+    let (text, result) = decide::face(&answer);
+    if let Some(text) = text {
+        tell(text);
     }
+    result
 }
 
 fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
-    // No other module follows in the face-only service, so there "ignore" could end up as success.
-    let skip = if opts.face_only {
-        PAM_AUTHINFO_UNAVAIL
-    } else {
-        PAM_IGNORE
-    };
+    let skip = decide::no_help(opts.face_only);
     let Some(user) = pam.user() else {
         return skip;
     };
@@ -133,23 +114,22 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
     {
         return skip;
     }
-    let status = match call_at(
+    let answer = call_at(
         &opts.socket,
         &Request::Status {
             user: user.clone(),
             service: pam.service(),
         },
         opts.status_timeout,
-    ) {
-        Ok(Response::Status(s)) if s.enrolled => s,
-        _ => return skip,
+    );
+    let Some(status) = decide::enrolled(answer) else {
+        return skip;
     };
 
     if opts.face || opts.face_only {
-        match face(pam, opts, &user, &status, silent) {
-            Ok(()) => return PAM_SUCCESS,
-            Err(result) if opts.face_only => return result,
-            Err(_) => {}
+        let result = face(pam, opts, &user, &status, silent);
+        if let Some(result) = decide::after_face(opts.face_only, result) {
+            return result;
         }
     }
 
@@ -169,27 +149,15 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
         token,
         service: pam.service(),
     };
-    match call_at(&opts.socket, &request, opts.auth_timeout) {
-        // A PIN must not be handed to later modules: pam_gnome_keyring would try it as the password of the
-        // keyring, or create a new one with it. A password is left for it, and opens the keyring as usual.
-        Ok(Response::Authenticated { method }) => {
-            if method == Method::Pin {
-                pam.clear_authtok();
-            }
-            PAM_SUCCESS
-        }
-        Ok(Response::Denied {
-            reason: DenyReason::WrongCredential,
-            ..
-        }) => PAM_AUTH_ERR,
-        Ok(Response::Denied { message, .. }) => {
-            if !silent {
-                pam.error(&format!("TPM unlock unavailable: {message}"));
-            }
-            PAM_IGNORE
-        }
-        _ => PAM_IGNORE,
+    let answer = call_at(&opts.socket, &request, opts.auth_timeout);
+    let typed = decide::typed(&answer);
+    if typed.forget {
+        pam.clear_authtok();
     }
+    if let Some(message) = typed.unavailable.filter(|_| !silent) {
+        pam.error(&format!("TPM unlock unavailable: {message}"));
+    }
+    typed.result
 }
 
 fn chauthtok(pam: &Pam, opts: &Options, flags: c_int) -> c_int {
@@ -211,23 +179,28 @@ fn chauthtok(pam: &Pam, opts: &Options, flags: c_int) -> c_int {
     PAM_IGNORE
 }
 
-/// Shared entry wrapper: never let a panic unwind into the host process (gdm, sudo, sshd).
+/// Shared entry wrapper: never let a panic unwind into the host process (gdm, sudo, sshd). It then counts as
+/// if tess was not there, except where nothing else follows that could refuse.
 fn entry(
     pamh: *mut PamHandle,
     argc: c_int,
     argv: *const *const c_char,
     f: impl FnOnce(&Pam, &Options) -> c_int,
 ) -> c_int {
-    catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let start = catch_unwind(|| {
         #[allow(unsafe_code)]
         // SAFETY: libpam passes a valid handle and argv for the duration of this call.
         let (pam, args) = unsafe { (Pam::from_raw(pamh), ffi::args(argc, argv)) };
-        match pam {
-            Some(pam) => f(&pam, &Options::parse(&args)),
-            None => PAM_IGNORE,
-        }
-    }))
-    .unwrap_or(PAM_IGNORE)
+        (pam, Options::parse(&args))
+    });
+    let Ok((pam, opts)) = start else {
+        return PAM_AUTHINFO_UNAVAIL;
+    };
+    let without = decide::no_help(opts.face_only);
+    let Some(pam) = pam else {
+        return without;
+    };
+    catch_unwind(std::panic::AssertUnwindSafe(|| f(&pam, &opts))).unwrap_or(without)
 }
 
 #[allow(unsafe_code)]
@@ -300,6 +273,15 @@ pub extern "C" fn pam_sm_close_session(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Instant;
+
+    use tess_proto::{DenyReason, Method, Response, read_message, write_message};
+
+    use super::ffi::fake::{Item, Libpam};
+    use super::ffi::{PAM_AUTH_ERR, PAM_SUCCESS};
     use super::*;
 
     #[test]
@@ -308,6 +290,369 @@ mod tests {
         assert!(o.face);
         assert_eq!(o.auth_timeout, Duration::from_secs(30));
         assert_eq!(o.socket, "/tmp/x");
-        assert!(!Options::parse(&[]).face && !o.face_only);
+        let other = Options::parse(&["debug".into()]);
+        assert!(!other.face && !other.face_only && !o.face_only);
+        let o = Options::parse(&[
+            "face_only".into(),
+            "face_timeout=0".into(),
+            "timeout=x".into(),
+        ]);
+        assert!(o.face_only && !o.face);
+        assert_eq!(o.face_timeout, Duration::from_secs(1));
+        assert_eq!(o.auth_timeout, Duration::from_secs(10));
+    }
+
+    type Entry = extern "C" fn(*mut PamHandle, c_int, c_int, *const *const c_char) -> c_int;
+
+    /// Calls the module like libpam does, with a tessd that treats every caller with `behave`.
+    fn module(
+        name: &str,
+        f: Entry,
+        flags: c_int,
+        libpam: &Libpam,
+        options: &str,
+        behave: impl Fn(UnixStream) + Send + Clone + 'static,
+    ) -> (c_int, Duration) {
+        let path = std::env::temp_dir().join(format!("tess-pam-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            for caller in listener.incoming().flatten() {
+                let behave = behave.clone();
+                std::thread::spawn(move || behave(caller));
+            }
+        });
+        let args = format!(
+            "socket={} timeout=1 face_timeout=1 {options}",
+            path.display()
+        );
+        let args: Vec<_> = args
+            .split_whitespace()
+            .map(|a| CString::new(a).unwrap())
+            .collect();
+        let argv: Vec<_> = args.iter().map(|a| a.as_ptr()).collect();
+        let started = Instant::now();
+        let result = f(libpam.handle(), flags, argv.len() as c_int, argv.as_ptr());
+        let took = started.elapsed();
+        std::fs::remove_file(path).unwrap();
+        (result, took)
+    }
+
+    /// Answers a request with what `answer` makes of it.
+    fn answers(
+        answer: impl Fn(&Request) -> Response + Send + Clone,
+    ) -> impl Fn(UnixStream) + Send + Clone {
+        move |mut caller| {
+            let request = read_message(&mut caller).unwrap();
+            write_message(&mut caller, &answer(&request)).unwrap();
+        }
+    }
+
+    fn ready() -> Response {
+        Response::Status(Status {
+            enrolled: true,
+            boot_state_ok: true,
+            pin_available: true,
+            face_enrolled: true,
+            face_ready: true,
+            ..Status::default()
+        })
+    }
+
+    fn at_the_screen(typed: &str) -> Libpam {
+        Libpam {
+            typed: typed.into(),
+            ..Libpam::with("alice", "gdm-password")
+        }
+    }
+
+    #[test]
+    fn a_pin_signs_in_and_is_forgotten_but_a_password_is_kept() {
+        for (name, method) in [("pin", Method::Pin), ("password", Method::Password)] {
+            let pam = at_the_screen("4829");
+            let (result, _) = module(
+                name,
+                pam_sm_authenticate,
+                0,
+                &pam,
+                "face",
+                answers(move |r| match r {
+                    Request::Status { .. } => ready(),
+                    Request::Face { user, service }
+                        if user == "alice" && service == "gdm-password" =>
+                    {
+                        Response::Denied {
+                            reason: DenyReason::FaceNoMatch,
+                            message: "".into(),
+                        }
+                    }
+                    Request::Authenticate { user, token, .. }
+                        if user == "alice" && **token == "4829" =>
+                    {
+                        Response::Authenticated { method }
+                    }
+                    _ => Response::Ok,
+                }),
+            );
+            assert_eq!(result, PAM_SUCCESS);
+            assert_eq!(pam.has(ffi::PAM_AUTHTOK), method == Method::Password);
+            assert_eq!(*pam.prompts.borrow(), ["PIN or password: "]);
+            assert_eq!(pam.messages.borrow().len(), 1);
+        }
+    }
+
+    #[test]
+    fn only_someone_at_this_computer_is_asked() {
+        let yes = answers(|r| match r {
+            Request::Status { .. } => ready(),
+            _ => Response::Authenticated {
+                method: Method::Password,
+            },
+        });
+        let ssh = |host| (Libpam::with("alice", "sshd"), host, false);
+        let gdm = |host, asked| (at_the_screen("4829"), host, asked);
+        for (pam, host, asked) in [
+            gdm("10.0.0.1", false),
+            gdm("localhost.example.com", false),
+            gdm("localhost", true),
+            gdm("::1", true),
+            gdm("127.0.0.1", true),
+            gdm("", true),
+            ssh("localhost"),
+        ] {
+            pam.items.borrow_mut().push((ffi::PAM_RHOST, host.into()));
+            let pam = Libpam {
+                typed: "4829".into(),
+                ..pam
+            };
+            let (result, _) = module("far", pam_sm_authenticate, 0, &pam, "", yes.clone());
+            assert_eq!(result == PAM_SUCCESS, asked, "{host}");
+            assert_eq!(pam.prompts.borrow().len(), usize::from(asked), "{host}");
+        }
+    }
+
+    #[test]
+    fn the_user_is_told_what_happens() {
+        let status = |boot_state_ok, face_ready, face_enrolled, note: Option<&str>| Status {
+            boot_state_ok,
+            face_ready,
+            face_enrolled,
+            face_note: note.map(String::from),
+            enrolled: true,
+            pin_available: true,
+            ..Status::default()
+        };
+        const STOPPED: &str =
+            "Your PIN stopped working. Use your password, then set a new PIN in Tess.";
+        const EITHER: Option<&str> = Some("PIN or password: ");
+        for (option, status, said, prompt) in [
+            (
+                "face_only",
+                status(true, true, true, None),
+                &[
+                    "Looking for you",
+                    "Recognized. Turn your head to one side and hold",
+                ][..],
+                None,
+            ),
+            (
+                "face_only",
+                status(true, false, true, Some("a while")),
+                &["a while"],
+                None,
+            ),
+            (
+                "face_only",
+                status(true, false, true, None),
+                &["face is not available"],
+                None,
+            ),
+            (
+                "face_only",
+                status(true, false, false, Some("a while")),
+                &[],
+                None,
+            ),
+            (
+                "face",
+                status(true, false, true, Some("a while")),
+                &[],
+                EITHER,
+            ),
+            (
+                "",
+                status(false, false, false, None),
+                &[STOPPED],
+                Some("Password: "),
+            ),
+        ] {
+            let pam = at_the_screen("4829");
+            module(
+                "told",
+                pam_sm_authenticate,
+                0,
+                &pam,
+                option,
+                move |mut caller| {
+                    let answers = match read_message(&mut caller).unwrap() {
+                        Request::Status { .. } => vec![Response::Status(status.clone())],
+                        Request::Face { .. } => vec![
+                            Response::Progress(Progress::Looking),
+                            Response::Progress(Progress::LookingInColor),
+                            Response::Progress(Progress::TurnHead),
+                            Response::Ok,
+                        ],
+                        _ => vec![Response::Ok],
+                    };
+                    for answer in answers {
+                        write_message(&mut caller, &answer).unwrap();
+                    }
+                },
+            );
+            let messages = pam.messages.borrow();
+            assert!(
+                messages.iter().map(|(_, text)| text).eq(said),
+                "{option}: {messages:?}"
+            );
+            assert!(pam.prompts.borrow().iter().eq(prompt), "{option}");
+        }
+    }
+
+    #[test]
+    fn a_silent_module_says_nothing() {
+        let pam = at_the_screen("4829");
+        let (result, _) = module(
+            "quiet",
+            pam_sm_authenticate,
+            PAM_SILENT,
+            &pam,
+            "face",
+            answers(|r| match r {
+                Request::Status { .. } => ready(),
+                _ => Response::Denied {
+                    reason: DenyReason::NotPermitted,
+                    message: "x".into(),
+                },
+            }),
+        );
+        assert_eq!(result, PAM_IGNORE);
+        assert!(pam.messages.borrow().is_empty());
+    }
+
+    /// P10 and P11 with everything in between, for daemons that answer the first question and then misbehave.
+    #[test]
+    fn a_hostile_tessd_neither_signs_anyone_in_nor_holds_them_up() {
+        type Behave = fn(UnixStream);
+        let behaviors: [(&str, Behave); 6] = [
+            ("silent", |caller| {
+                std::thread::sleep(Duration::from_secs(8));
+                drop(caller);
+            }),
+            ("drip", |mut caller| {
+                while caller.write_all(b" ").is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }),
+            ("progress", |mut caller| {
+                let looking = Response::Progress(Progress::Looking);
+                while write_message(&mut caller, &looking).is_ok() {}
+            }),
+            ("closes", drop),
+            ("half", |mut caller| {
+                let _ = caller.write_all(b"{\"result\":\"authenticated\",\"method\":\"pin\"}");
+            }),
+            (
+                "junk",
+                |mut caller| {
+                    while caller.write_all(&[0xff; 4096]).is_ok() {}
+                },
+            ),
+        ];
+        for (name, behave) in behaviors {
+            for (options, expected) in [("face", PAM_IGNORE), ("face_only", PAM_AUTHINFO_UNAVAIL)] {
+                let pam = at_the_screen("4829");
+                let (result, took) = module(
+                    name,
+                    pam_sm_authenticate,
+                    0,
+                    &pam,
+                    options,
+                    move |mut caller| match read_message(&mut caller) {
+                        Ok(Request::Status { .. }) => write_message(&mut caller, &ready()).unwrap(),
+                        _ => behave(caller),
+                    },
+                );
+                assert_eq!(result, expected, "{name} {options}");
+                // One second for face, and one for what was typed.
+                assert!(took < Duration::from_secs(5), "{name} {options}: {took:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_first_answer_nobody_is_asked() {
+        for (options, expected) in [("", PAM_IGNORE), ("face_only", PAM_AUTHINFO_UNAVAIL)] {
+            let pam = at_the_screen("4829");
+            let silent = |mut caller: UnixStream| {
+                let _ = caller.read_to_end(&mut Vec::new());
+            };
+            let (result, took) = module("status", pam_sm_authenticate, 0, &pam, options, silent);
+            assert_eq!(result, expected);
+            assert!((3..6).contains(&took.as_secs()), "{took:?}");
+            assert!(pam.prompts.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_password_change_is_reported_once_and_never_blocked() {
+        let pam = Libpam::with("alice", "passwd");
+        let tokens = [(ffi::PAM_OLDAUTHTOK, "old"), (ffi::PAM_AUTHTOK, "new")];
+        pam.items
+            .borrow_mut()
+            .extend(tokens.map(|(i, t)| (i, Item::from(t))));
+        let (told, hears) = std::sync::mpsc::channel();
+        let refuses = answers(move |r| {
+            told.send(matches!(r, Request::PasswordChanged { user, old, new }
+                if user == "alice" && **old == "old" && **new == "new"))
+                .unwrap();
+            Response::Error {
+                message: "no".into(),
+            }
+        });
+        for (flags, reports) in [(0x4000, 0), (PAM_UPDATE_AUTHTOK, 1)] {
+            let (result, _) = module("change", pam_sm_chauthtok, flags, &pam, "", refuses.clone());
+            assert_eq!(result, PAM_IGNORE);
+            assert_eq!(hears.try_iter().filter(|&right| right).count(), reports);
+        }
+    }
+
+    #[test]
+    fn a_crash_or_no_handle_counts_as_no_help() {
+        let pam = Libpam::default();
+        for (option, expected) in [(c"face", PAM_IGNORE), (c"face_only", PAM_AUTHINFO_UNAVAIL)] {
+            let argv = [option.as_ptr()];
+            let crash = entry(pam.handle(), 1, argv.as_ptr(), |_, _| panic!("on purpose"));
+            assert_eq!(crash, expected);
+            let without = entry(std::ptr::null_mut(), 1, argv.as_ptr(), |_, _| PAM_SUCCESS);
+            assert_eq!(without, expected);
+            assert_eq!(
+                entry(pam.handle(), 1, argv.as_ptr(), |_, _| PAM_AUTH_ERR),
+                PAM_AUTH_ERR
+            );
+        }
+    }
+
+    /// `pam_deny` or the password module decide about these, never tess.
+    #[test]
+    fn the_other_calls_do_nothing() {
+        let others: [Entry; 4] = [
+            pam_sm_setcred,
+            pam_sm_acct_mgmt,
+            pam_sm_open_session,
+            pam_sm_close_session,
+        ];
+        for f in others {
+            assert_eq!(f(std::ptr::null_mut(), 0, 0, std::ptr::null()), PAM_IGNORE);
+        }
     }
 }

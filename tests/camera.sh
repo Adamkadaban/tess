@@ -26,12 +26,12 @@ configure() {
     sudo tee /etc/tess/face.toml >/dev/null
   sudo systemctl restart tessd; wait_face
 }
-trap unplug EXIT
 
 say "emulated infrared USB camera"
 sudo modprobe -a vhci_hcd uvcvideo || exit 1
 configure v4l2:auto
 setup
+trap 'unplug; leave_seat' EXIT
 wait_face
 t_enroll
 check "PIN sign-in" pam_login "$PIN"

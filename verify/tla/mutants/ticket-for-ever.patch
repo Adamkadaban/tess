@@ -1,0 +1,9 @@
+--- a/crates/tessd/src/ticket.rs
++++ b/crates/tessd/src/ticket.rs
+@@ -41,5 +41,5 @@
+ 
+ fn good(known: &str, made: Duration, ticket: &str, now: Duration) -> bool {
+-    now.saturating_sub(made) < LIFETIME && known.as_bytes().ct_eq(ticket.as_bytes()).into()
++    now >= made && LIFETIME > Duration::ZERO && known.as_bytes().ct_eq(ticket.as_bytes()).into()
+ }
+ 

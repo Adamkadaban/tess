@@ -32,6 +32,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.6.0" date="2026-12-24">
+      <description>
+        <p>Pick face, PIN or password at the lock screen. No Enter needed for the PIN.</p>
+      </description>
+    </release>
     <release version="0.5.1" date="2026-12-24">
       <description>
         <p>Setting up a face shows the camera picture again.</p>

@@ -4,9 +4,9 @@
 #   tests/lockscreen.sh SCENES_DIR MODELS_DIR
 #
 # SCENES_DIR holds sessions with a color sensor, made with tools/mockir/{flash,color}.py: enroll, me and
-# me_still (the same person, turning their head or not), other (someone else), gray_print and
-# gray_print_still (the same person in infrared, but gray in color), someone_in_color (the same person in
-# infrared, turning their head, but someone else in color).
+# me_still (the same person, turning their head or not), me_dark and me_dark_still (the same without
+# light), other (someone else), gray_print_still (the same person in infrared, but gray in color),
+# someone_in_color (the same person in infrared, turning their head, but someone else in color).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -30,7 +30,7 @@ unlocks_within() { for _ in $(seq $(($1 * 10))); do [[ "$(hint)" == no ]] && ret
 stays_locked() { sleep "$1"; locked; }
 # Locking twice would take the keyboard away from a prompt that is already open.
 lock() { locked && return; sudo loginctl lock-session "$(session)"; for _ in $(seq 50); do locked && break; sleep 0.1; done; sleep 2; }
-pin_unlock() { locked || return 0; desk key esc; sleep 1; desk type "$PIN"$'\n'; unlocks_within 8; }
+pin_unlock() { locked || return 0; desk key esc; sleep 1; desk type "$PIN"; unlocks_within 8; }
 since() { sudo journalctl -u tessd --since "@$1" --no-pager; }
 # At the greeter with one user in the list, Enter picks that user.
 greet() {
@@ -91,21 +91,82 @@ check "looking at the camera unlocks, with nothing typed" unlocks_within 8
 cam other; lock; T=$(date +%s); desk key space
 check "someone else stays locked out" stays_locked 4
 shot someone-else
-desk type "$PIN"$'\n'
+desk type "$PIN"
 check "typing the PIN works while face keeps trying" unlocks_within 4
 
 cam me_dark_still; lock; T=$(date +%s); desk key space; sleep 4; desk key 4; sleep 1
 check "the first digit stops the camera" bash -c "sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face_cancel -> ok' && sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face -> denied'"
 cam me_still
 check "and face does not unlock behind a half typed PIN" stays_locked 6
-desk type "829"$'\n'
+desk type 829
 check "finishing the PIN does" unlocks_within 4
+
+cam me_dark_still; lock; T=$(date +%s); desk key space; sleep 3; desk key right; sleep 1
+check "choosing PIN stops the camera too" bash -c "sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face_cancel -> ok'"
+cam me_still
+check "and face does not unlock after that" stays_locked 6
+desk type "$PIN"
+check "but the PIN does" unlocks_within 5
+
+say "the PIN without Enter"
+check "tess knows its length" status_has '"pin_length": 4'
+cam me_dark_still; lock; desk key space; sleep 1; shot face
+desk type 482; sleep 1.5; shot pin
+check "three digits are not enough" locked
+desk type 9
+check "the last digit unlocks" unlocks_within 4
+
+lock; desk key space; sleep 1; desk type 1111; sleep 2.5; shot wrong-pin
+check "a wrong PIN stays locked" locked
+desk type "$PIN"
+check "the right one works right after it" unlocks_within 5
+
+say "a password that starts with digits"
+echo "$U:2024-Winter" | sudo chpasswd
+da_clear; before="$(da_counter)"
+lock; desk key space; sleep 1; desk type 2024-Winter; sleep 1; shot password
+check "waits for Enter" locked
+desk key enter
+check "and unlocks" unlocks_within 8
+check "without a try of the PIN" test "$(da_counter)" -eq "$before"
+echo "$U:$PW" | sudo chpasswd
+lock; desk key space; sleep 1; desk type 48; sleep 1; shot digits-after-password
+check "digits then go to the password, because that was used last" stays_locked 1
+desk key backspace backspace left; sleep 1; desk type "$PIN"
+check "the PIN can be chosen with an arrow key" unlocks_within 5
+
+say "too many wrong PINs"
+lock; desk key space; sleep 1; desk type 1111; sleep 3; desk type 2222; sleep 3; shot too-many-pins
+da_max="$(da_counter)"; desk type "$PIN"
+check "the PIN is off" stays_locked 3
+check "and was not tried" test "$(da_counter)" -eq "$da_max"
+desk key ctrl+a; desk type "$PW"$'\n'
+check "the password unlocks" unlocks_within 8
+da_clear
+lock; desk key space; sleep 1; desk type "$PIN"
+check "with tries left again, digits go to the PIN as before" unlocks_within 5
+
+say "three wrong PINs, with Escape before the answer"
+lock; desk key space; sleep 1
+for wrong in 1111 2222 3333; do desk type "$wrong"; sleep 1; desk key esc; sleep 4; da_clear; done
+desk key space; sleep 1; desk type "$PIN"; sleep 1; shot press-enter
+check "the PIN now waits for Enter" stays_locked 3
+desk key enter
+check "and unlocks with it" unlocks_within 5
+da_clear; lock; desk key space; sleep 1; desk type "$PIN"
+check "after that it needs no Enter again" unlocks_within 5
+
+say "asking the camera to look again"
+cam other; lock; desk key space; sleep 22; shot not-recognized
+check "it gave up" locked
+cam me_still; desk key enter
+check "Enter makes it look again" unlocks_within 8
 
 say "typing right away"
 cam me_still; lock; T=$(date +%s); desk key 4 8
 check "face does not unlock behind digits that woke the screen" stays_locked 7
 check "and was not even tried after them" bash -c "! sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face -> authenticated'"
-desk type "29"$'\n'
+desk type 29
 check "finishing the PIN unlocks" unlocks_within 5
 
 say "pictures"
@@ -129,6 +190,20 @@ cam me; lock; desk key space
 check "turning the head unlocks" unlocks_within 12
 check "switching it off with a wrong PIN is refused" not bash -c "echo 5555 | sudo -u $U tessctl --stdin face always-turn false >/dev/null 2>&1"
 check "and works with the right one" bash -c "echo $PIN | sudo -u $U tessctl --stdin face always-turn false >/dev/null"
+
+say "always check in color"
+cam me_dark; lock; desk key space
+check "in the dark, a head turn is enough" unlocks_within 25
+check "switched on" in_session tessctl face color-only true
+lock; desk key space; sleep 12; shot too-dark
+check "now it is not" stays_locked 14
+desk key enter
+check "not after trying again either" stays_locked 26
+cam me_still; desk key enter
+check "that did not use up the tries, so face unlocks in the light" unlocks_within 12
+check "switching it off needs the PIN" not bash -c "echo 5555 | sudo -u $U tessctl --stdin face color-only false >/dev/null 2>&1"
+da_clear
+check "and works with it" bash -c "echo $PIN | sudo -u $U tessctl --stdin face color-only false >/dev/null"
 
 say "waking the screen is enough"
 cam me_still

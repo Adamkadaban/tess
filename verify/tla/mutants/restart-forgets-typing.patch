@@ -1,0 +1,9 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -971,5 +971,5 @@ impl Engine {
+         let now = self.system.awake();
+         let quiet = |since: &Duration| now.saturating_sub(*since) >= TYPING;
+-        if !self.typing.get(&uid).is_none_or(quiet) || !quiet(&self.started) {
++        if !self.typing.get(&uid).is_none_or(quiet) {
+             return Err(deny(
+                 DenyReason::FaceNotSeen,

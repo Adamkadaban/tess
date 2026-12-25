@@ -19,6 +19,7 @@ tools/build-deb.sh      # writes dist/tess_*.deb
 - `crates/tess-face`: face recognition, and `face-eval` to measure it
 - `ui`: the Tess app
 - `gnome`: the lock screen extension
+- `verify`: what must always be true, and what checks it
 
 ## Test
 
@@ -28,6 +29,15 @@ These are safe anywhere:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+```
+
+So are these. They check that tess keeps the promises in `verify/PROPERTIES.md`. Run the one for what you changed:
+
+```sh
+verify/tla/run.sh       # what tessd decides, with TLA+
+verify/lean/run.sh      # the same, proven in Lean
+verify/kani.sh          # Rust code that decides or is unsafe, with Kani and Miri. Takes about an hour
+verify/lockscreen.sh    # the lock screen, with Node and Z3
 ```
 
 The rest changes users, PAM and the TPM. **Never run it on a computer you use.** `deploy/azure/provision.sh` creates a
@@ -74,7 +84,7 @@ Face stays a convenience:
 
 Code:
 
-- `unsafe` is allowed only in `pam-tess/src/ffi.rs`, `tessd/src/shadow.rs`, and
-  `tess-face/src/v4l2_sys.rs`.
+- `unsafe` is allowed only in `pam-tess/src/ffi.rs`, `tessd/src/shadow.rs` and `tess-face/src/v4l2_sys.rs`, and in
+  their fakes and the proofs, which are never shipped. After changing one of them, run `verify/kani.sh`.
 - Use [Conventional Commits](https://www.conventionalcommits.org).
 - A release changes the version in `Cargo.toml`, `debian/changelog`, `CHANGELOG.md` and the AppStream file in `ui`.

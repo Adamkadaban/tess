@@ -12,11 +12,4 @@ fi
 
 ./tools/build-deb.sh
 sudo apt-get install --reinstall --allow-downgrades -y ./dist/*.deb
-# Before there was a package, this script put its units here, where they win over the packaged ones.
-if [[ -e /etc/systemd/system/tessd.service ]]; then
-  sudo rm -f /etc/systemd/system/tessd.service
-  sudo systemctl daemon-reload
-  sudo systemctl restart tessd.service
-fi
-
 echo "Installed. Sign out and back in once, then open Tess to set up your PIN and face."

@@ -1,0 +1,9 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -760,5 +760,5 @@ impl Engine {
+         tpm.max_auth_fail != 0
+             && counted.iter().filter(|by| **by == uid).count() >= share
+-            && self.pin_users() > 1
++            && self.pin_users() > 100
+     }
+ 

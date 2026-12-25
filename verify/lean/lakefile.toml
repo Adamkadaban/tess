@@ -1,0 +1,10 @@
+name = "tess"
+defaultTargets = ["Tess", "tracecheck"]
+
+[[lean_lib]]
+name = "Tess"
+globs = ["Tess.+"]
+
+[[lean_exe]]
+name = "tracecheck"
+root = "TraceCheck"

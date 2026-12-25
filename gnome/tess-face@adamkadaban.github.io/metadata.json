@@ -1,7 +1,7 @@
 {
   "uuid": "tess-face@adamkadaban.github.io",
-  "name": "tess face unlock",
-  "description": "Unlock the screen with your face while the PIN field stays usable. Installed and set up by tess.",
+  "name": "Tess lock screen",
+  "description": "Face, PIN and password at the lock screen. Set up by Tess.",
   "url": "https://github.com/Adamkadaban/tess",
   "shell-version": ["48"],
   "session-modes": ["user", "unlock-dialog"]

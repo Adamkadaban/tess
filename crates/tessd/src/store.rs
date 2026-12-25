@@ -6,12 +6,12 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tess_tpm::SealedBlob;
+use tess_tpm::{LockoutState, SealedBlob};
 
 use crate::face::SealedTemplate;
 use crate::vault::Locked;
 
-pub const STATE_VERSION: u32 = 3;
+pub const STATE_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserState {
@@ -22,17 +22,18 @@ pub struct UserState {
     pub pcrs: Vec<u8>,
     /// A random key, sealed in the TPM under the PIN.
     pub pin: SealedBlob,
+    /// How slowly the TPM let anyone guess when the PIN was set.
+    pub limits: LockoutState,
+    /// How many digits the PIN has.
+    pub pin_length: usize,
     /// That key, encrypted with the login password, once tessd has seen that.
-    #[serde(default)]
     pub key: Option<Locked>,
     /// Encrypted with another key derived from it, so it is unreadable without a PIN or password sign-in.
-    #[serde(default)]
     pub face: Option<SealedTemplate>,
     /// The face can also be checked in color.
-    #[serde(default)]
     pub face_in_color: bool,
-    #[serde(default)]
     pub face_always_turn: bool,
+    pub face_color_only: bool,
 }
 
 pub struct Store {
@@ -46,42 +47,19 @@ impl Store {
             .recursive(true)
             .mode(0o700)
             .create(&dir)?;
-        let store = Self { dir };
-        for file in fs::read_dir(&store.dir)? {
-            let path = file?.path();
-            if let Err(e) = store.forget_password(&path) {
-                eprintln!("tessd: cannot clean up {}: {e:#}", path.display());
-            }
-        }
-        Ok(store)
-    }
-
-    /// Up to 0.3 the login password was kept too, encrypted with the user's key. Everything else still counts.
-    fn forget_password(&self, path: &Path) -> anyhow::Result<()> {
-        if path.extension().is_none_or(|e| e != "json") {
-            // Left over from a crash, or set aside because it was damaged.
-            return remove_if_there(path);
-        }
-        if let Ok(serde_json::Value::Object(mut state)) = serde_json::from_slice(&fs::read(path)?)
-            && state.get("version") == Some(&2.into())
-        {
-            state.remove("password");
-            state.remove("shadow");
-            state.insert("version".into(), STATE_VERSION.into());
-            self.write(path, &serde_json::to_vec_pretty(&state)?)?;
-        }
-        Ok(())
+        Ok(Self { dir })
     }
 
     fn path(&self, uid: u32) -> PathBuf {
         self.dir.join(format!("{uid}.json"))
     }
 
-    pub fn anyone_uses_face(&self) -> bool {
-        let users = fs::read_dir(&self.dir).into_iter().flatten().flatten();
-        users
+    /// Everyone whose state can be read.
+    pub fn users(&self) -> impl Iterator<Item = UserState> {
+        let files = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        files
             .filter_map(|f| f.file_name().to_str()?.strip_suffix(".json")?.parse().ok())
-            .any(|uid| matches!(self.read(uid), Ok(Some(s)) if s.face.is_some()))
+            .filter_map(|uid| self.read(uid).ok().flatten())
     }
 
     pub fn load(&self, uid: u32, user: &str) -> anyhow::Result<Option<UserState>> {
@@ -91,15 +69,15 @@ impl Store {
     fn read(&self, uid: u32) -> anyhow::Result<Option<UserState>> {
         match fs::read(self.path(uid)) {
             Ok(bytes) => {
-                let mut state: UserState = serde_json::from_slice(&bytes)?;
-                // Version 2 only has more in it, and is still here if it could not be cleaned up.
-                anyhow::ensure!(
-                    matches!(state.version, 2 | STATE_VERSION),
-                    "unsupported state version {}",
-                    state.version
-                );
+                #[derive(Deserialize)]
+                struct Version {
+                    version: u32,
+                }
+                if serde_json::from_slice::<Version>(&bytes)?.version != STATE_VERSION {
+                    return Ok(None); // From another version of tess, so the PIN has to be set up again.
+                }
+                let state: UserState = serde_json::from_slice(&bytes)?;
                 anyhow::ensure!(state.uid == uid, "state file uid mismatch");
-                state.version = STATE_VERSION;
                 Ok(Some(state))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -107,12 +85,9 @@ impl Store {
         }
     }
 
-    pub fn save(&self, state: &UserState) -> anyhow::Result<()> {
-        self.write(&self.path(state.uid), &serde_json::to_vec_pretty(state)?)
-    }
-
     /// Write-to-temp, fsync, rename, fsync dir: a crash leaves either the old or the new state.
-    fn write(&self, path: &Path, state: &[u8]) -> anyhow::Result<()> {
+    pub fn save(&self, state: &UserState) -> anyhow::Result<()> {
+        let path = self.path(state.uid);
         let tmp = path.with_extension("json.tmp");
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -120,22 +95,18 @@ impl Store {
             .truncate(true)
             .mode(0o600)
             .open(&tmp)?;
-        f.write_all(state)?;
+        f.write_all(&serde_json::to_vec_pretty(state)?)?;
         f.sync_all()?;
-        fs::rename(&tmp, path)?;
+        fs::rename(&tmp, &path)?;
         fs::File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
 
     pub fn remove(&self, uid: u32) -> anyhow::Result<()> {
-        remove_if_there(&self.path(uid))
-    }
-}
-
-fn remove_if_there(path: &Path) -> anyhow::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+        match fs::remove_file(self.path(uid)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -158,10 +129,19 @@ mod tests {
                 pcrs: vec![7],
                 pcr_digest: vec![],
             },
+            limits: LockoutState {
+                counter: 0,
+                max_auth_fail: 32,
+                interval_secs: 600,
+                recovery_secs: 86400,
+                resettable: false,
+            },
+            pin_length: 4,
             key: Some(locked.unwrap()),
             face: None,
             face_in_color: false,
             face_always_turn: false,
+            face_color_only: false,
         }
     }
 
@@ -173,36 +153,15 @@ mod tests {
         assert!(store.load(1001, "alice").unwrap().is_some());
         assert!(store.load(1001, "bob").unwrap().is_none());
 
+        let mut old = serde_json::to_value(state(1001, "alice")).unwrap();
+        old["version"] = 3.into();
+        fs::write(store.path(1001), old.to_string()).unwrap();
+        assert!(store.load(1001, "alice").unwrap().is_none());
+
         fs::write(store.path(1001), b"{").unwrap();
         assert!(store.load(1001, "alice").is_err());
         store.remove(1001).unwrap();
         assert!(store.load(1001, "alice").unwrap().is_none());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn an_upgrade_forgets_the_password_and_keeps_the_rest() {
-        let dir = std::env::temp_dir().join(format!("tess-upgrade-{}", std::process::id()));
-        let store = Store::new(&dir).unwrap();
-        let mut old = serde_json::to_value(state(1001, "alice")).unwrap();
-        old["version"] = 2.into();
-        old["password"] = old["key"].clone();
-        old["face_always_turn"] = true.into();
-        fs::write(store.path(1001), old.to_string()).unwrap();
-        assert!(store.load(1001, "alice").unwrap().is_some());
-        fs::write(store.path(1001).with_extension("json.tmp"), b"{").unwrap();
-        fs::write(store.path(1002), b"{").unwrap();
-        fs::write(store.path(1003).with_extension("json.unreadable"), b"{").unwrap();
-
-        let store = Store::new(&dir).unwrap();
-        assert!(
-            !fs::read_to_string(store.path(1001))
-                .unwrap()
-                .contains("password")
-        );
-        assert!(store.load(1001, "alice").unwrap().unwrap().face_always_turn);
-        assert!(store.load(1002, "bob").is_err());
-        assert_eq!(fs::read_dir(&store.dir).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,0 +1,8 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -691,4 +691,5 @@ impl Engine {
+         self.usable(user)?;
+         self.typed.insert(uid, signed_in);
++        self.wrong_pins.by.retain(|by| *by != uid);
+         self.face_failures.remove(&uid);
+         if let Some(key) = key {

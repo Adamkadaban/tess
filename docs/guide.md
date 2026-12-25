@@ -11,10 +11,21 @@ tessctl turn-off      # forget the PIN and the face
 tessctl face remove
 ```
 
-A PIN has 4 to 16 digits. Easy ones like 1234 are refused.
+A PIN has 4 to 16 digits. Use 6 or more if you can. Easy ones like 1234 are refused.
 
 Before the app changes how you sign in, your desktop asks for your PIN or password in its own window, never in Tess. One
 answer is good for five minutes. `tessctl` asks in the terminal.
+
+## The lock screen
+
+Click **Face**, **PIN** or **Password**, use the arrow keys, or just start typing. Digits go to the PIN, unless you used
+your password last time. No Enter needed for the PIN, unless you got it wrong 3 times. The camera stops when you type, or
+pick PIN or Password.
+
+After too many wrong PINs, use your password for a while. The login screen and `sudo` have one field for both, and need
+Enter.
+
+A fingerprint reader works next to Tess. Where both are on, such as `sudo`, the reader goes first.
 
 ## If something goes wrong
 
@@ -38,13 +49,16 @@ Your login password always signs you in and unlocks your saved passwords.
 Choose **Set Up Face** in Tess. The first time, it downloads the recognition models (68 MB).
 Then look straight at the camera and turn your head as it asks. No pictures are stored.
 
-At the lock screen, wake the screen and look at the camera. tess checks you in infrared, then in color. If the
+If the screen locked itself, wake it and look at the camera. If you locked it, or the computer slept, press a key or click
+first. Otherwise it could unlock while you walk away. tess checks you in infrared, then in color. If the
 room is too dark for color, it asks you to turn your head a little. Start typing to use the PIN instead.
 
 You need your PIN or password once after each restart, and again after 72 hours. Five failed tries turn face off
 until then.
 
 **Always Ask for a Head Turn** is slower, but harder to fool with a photo.
+
+**Always Check in Color** is harder to fool with a video, but won't work in the dark.
 
 Settings for administrators are in `/etc/tess/face.toml`. Do not add `sudo` to `services`: any program you run
 could then become root while you sit in front of the camera.

@@ -67,7 +67,7 @@ impl Affine {
             vy += v * y;
         }
         let det = xx * yy - xy * xy;
-        (det > f32::EPSILON).then(|| Self {
+        (det > f32::EPSILON).then_some(Self {
             from: cf,
             to: ct,
             m: [

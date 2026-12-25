@@ -23,12 +23,28 @@ impl Tickets {
         Ok(ticket)
     }
 
+    #[cfg(test)]
+    pub fn made(&self, uid: u32) -> Option<Duration> {
+        self.0.get(&uid).map(|(_, made)| *made)
+    }
+
+    pub fn revoke(&mut self, uid: u32) {
+        self.0.remove(&uid);
+    }
+
     pub fn valid(&self, uid: u32, ticket: &str, now: Duration) -> bool {
-        self.0.get(&uid).is_some_and(|(known, made)| {
-            now.saturating_sub(*made) < LIFETIME && known.as_bytes().ct_eq(ticket.as_bytes()).into()
-        })
+        self.0
+            .get(&uid)
+            .is_some_and(|(known, made)| good(known, *made, ticket, now))
     }
 }
+
+fn good(known: &str, made: Duration, ticket: &str, now: Duration) -> bool {
+    now.saturating_sub(made) < LIFETIME && known.as_bytes().ct_eq(ticket.as_bytes()).into()
+}
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -46,5 +62,7 @@ mod tests {
         assert!(!tickets.valid(1000, "", start));
         let second = tickets.issue(1000, start).unwrap();
         assert!(tickets.valid(1000, &second, start) && !tickets.valid(1000, &first, start));
+        tickets.revoke(1000);
+        assert!(!tickets.valid(1000, &second, start));
     }
 }

@@ -1,0 +1,11 @@
+{"ev": "start", "users": {"ann": {"uid": 1000, "password": "correct horse", "pin": "4829", "face": true}, "bob": {"uid": 1001, "password": "battery staple"}}, "tpm": {"fails": 0, "max": 3}, "seat": "ann"}
+{"ev": "face_ready"}
+{"ev": "pass", "ms": 4000}
+{"ev": "request", "id": 1, "peer": 0, "op": "authenticate", "user": "ann", "token": "4829", "service": "gdm-password"}
+{"ev": "answer", "id": 1, "result": "authenticated", "method": "pin"}
+{"ev": "restart"}
+{"ev": "face_ready"}
+{"ev": "pass", "ms": 4000}
+{"ev": "request", "id": 2, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 2, "result": "started"}
+{"ev": "answer", "id": 2, "result": "authenticated", "method": "face"}

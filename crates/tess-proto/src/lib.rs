@@ -90,10 +90,13 @@ pub enum Request {
         #[serde(default)]
         pictures: bool,
     },
-    /// Whether face always asks for a head turn. Only switching that off needs a proof.
+    /// What makes face harder to fool. Only switching something off needs a proof.
     FaceSettings {
         user: String,
-        always_turn: bool,
+        #[serde(default)]
+        always_turn: Option<bool>,
+        #[serde(default)]
+        color_only: Option<bool>,
         #[serde(default)]
         proof: Option<Proof>,
     },
@@ -105,9 +108,14 @@ pub enum Request {
     FaceCancel {
         user: String,
     },
+    /// They chose face again after typing.
+    FaceResume {
+        user: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 #[serde(rename_all = "snake_case")]
 pub enum Method {
     Pin,
@@ -167,6 +175,7 @@ pub enum Progress {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 #[serde(rename_all = "snake_case")]
 pub enum DenyReason {
     NotEnrolled,
@@ -186,6 +195,8 @@ pub enum DenyReason {
     FaceNotTurned,
     /// Nobody was in view.
     FaceNotSeen,
+    /// Recognized, but it was too dark for the color check that the user wants.
+    FaceTooDark,
     /// The stored face cannot be used any more, for example with another camera.
     FaceOutdated,
     FaceUnavailable,
@@ -204,6 +215,12 @@ pub struct Status {
     pub tpm_failures: u32,
     pub tpm_max_failures: u32,
     pub pin_available: bool,
+    /// The TPM has no lockout password, so whoever starts another system here can reset its count of wrong PINs.
+    #[serde(default)]
+    pub tpm_resettable: bool,
+    /// Lets the lock screen check the PIN after its last digit. Only told to whoever sits at the computer, and
+    /// otherwise 0.
+    pub pin_length: usize,
     pub face_enrolled: bool,
     /// Face can be used now by the asking service: enrolled, and the user signed in with PIN or
     /// password recently enough this boot.
@@ -219,6 +236,9 @@ pub struct Status {
     pub face_models_missing: bool,
     #[serde(default)]
     pub face_always_turn: bool,
+    /// Face never falls back to a head turn when it is too dark for color.
+    #[serde(default)]
+    pub face_color_only: bool,
     /// The enrolled face can be checked in color, so that the head turn can often be skipped.
     #[serde(default)]
     pub face_in_color: bool,
@@ -239,18 +259,24 @@ pub fn read_message<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -> Res
 
 /// The same for several messages in a row.
 pub fn next_message<T: for<'de> Deserialize<'de>>(reader: &mut impl BufRead) -> Result<T, Error> {
-    let mut buf = Zeroizing::new(Vec::with_capacity(1024));
+    let mut line = Zeroizing::new(Vec::with_capacity(1024));
+    read_line(reader, MAX_MESSAGE, &mut line)?;
+    serde_json::from_slice(&line).map_err(|e| Error::Protocol(e.to_string()))
+}
+
+/// One line of at most `limit` bytes, with its end. Takes nothing that comes after it.
+fn read_line(reader: &mut impl BufRead, limit: usize, line: &mut Vec<u8>) -> Result<(), Error> {
     reader
         .by_ref()
-        .take(MAX_MESSAGE as u64 + 1)
-        .read_until(b'\n', &mut buf)?;
-    if buf.len() > MAX_MESSAGE {
+        .take(limit as u64 + 1)
+        .read_until(b'\n', line)?;
+    if line.len() > limit {
         return Err(Error::Protocol("message too large".into()));
     }
-    if buf.last() != Some(&b'\n') {
+    if line.last() != Some(&b'\n') {
         return Err(Error::Protocol("truncated message".into()));
     }
-    serde_json::from_slice(&buf).map_err(|e| Error::Protocol(e.to_string()))
+    Ok(())
 }
 
 pub fn write_message<T: Serialize>(stream: &mut impl Write, msg: &T) -> Result<(), Error> {
@@ -296,6 +322,43 @@ fn connect(path: &str, deadline: Instant) -> Result<UnixStream, Error> {
     Ok(stream)
 }
 
+/// Reads and writes until a deadline, also with someone who sends or takes one byte at a time.
+struct Until {
+    stream: UnixStream,
+    deadline: Instant,
+}
+
+impl Until {
+    fn left(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Until {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.left()?))?;
+        self.stream.read(buf)
+    }
+}
+
+/// The kernel splits a longer write, and waits for the whole timeout before each part.
+const WRITE_AT_ONCE: usize = 4096;
+
+impl Write for Until {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.left()?))?;
+        self.stream.write(&buf[..buf.len().min(WRITE_AT_ONCE)])
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 /// The same, reporting progress on the way. The timeout is for all of it.
 pub fn call_with(
     path: &str,
@@ -304,22 +367,24 @@ pub fn call_with(
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<Response, Error> {
     let deadline = Instant::now() + timeout;
-    let mut stream = connect(path, deadline)?;
-    stream.set_write_timeout(Some(timeout))?;
+    let mut stream = Until {
+        stream: connect(path, deadline)?,
+        deadline,
+    };
     write_message(&mut stream, request)?;
     let mut reader = BufReader::new(stream);
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(std::io::Error::from(ErrorKind::TimedOut).into());
-        }
-        reader.get_ref().set_read_timeout(Some(left))?;
         match next_message(&mut reader)? {
             Response::Progress(p) => on_progress(&p),
             answer => return Ok(answer),
         }
+        // Many messages can come with one read, and showing them takes time.
+        reader.get_ref().left()?;
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -340,21 +405,155 @@ mod tests {
         );
     }
 
+    /// A daemon that serves its first caller with `behave`, while `ask` calls it. Returns how long that took.
+    fn with_daemon(
+        name: &str,
+        behave: impl FnOnce(UnixStream) + Send + 'static,
+        ask: impl FnOnce(&str) -> Result<Response, Error>,
+    ) -> (Result<Response, Error>, Duration) {
+        let path = std::env::temp_dir().join(format!("tess-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((caller, _)) = listener.accept() {
+                behave(caller);
+            }
+        });
+        let started = Instant::now();
+        let answer = ask(path.to_str().unwrap());
+        let took = started.elapsed();
+        std::fs::remove_file(path).unwrap();
+        (answer, took)
+    }
+
+    const TIMEOUT: Duration = Duration::from_millis(300);
+    /// For the computer to be slow.
+    const LATE: Duration = Duration::from_secs(2);
+
+    fn small() -> Request {
+        Request::FaceCancel { user: "a".into() }
+    }
+
     #[test]
     fn a_daemon_that_accepts_nobody_cannot_hang_a_caller() {
         let path = std::env::temp_dir().join(format!("tess-full-{}", std::process::id()));
-        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // Not `UnixListener`, whose queue is longer than the number of files a test may have open.
+        let kind = SockType::Stream;
+        let listener = socket(AddressFamily::Unix, kind, SockFlag::empty(), None).unwrap();
+        nix::sys::socket::bind(listener.as_raw_fd(), &UnixAddr::new(&path).unwrap()).unwrap();
+        nix::sys::socket::listen(&listener, nix::sys::socket::Backlog::new(2).unwrap()).unwrap();
         let name = path.to_str().unwrap();
         // Until the queue is full; nobody ever accepts.
         let mut waiting = Vec::new();
-        while let Ok(c) = connect(name, Instant::now()) {
-            waiting.push(c);
-        }
+        let full = loop {
+            match connect(name, Instant::now()) {
+                Ok(c) => waiting.push(c),
+                Err(e) => break e,
+            }
+        };
+        assert!(matches!(full, Error::Io(e) if e.kind() == ErrorKind::TimedOut));
         let started = Instant::now();
-        let request = Request::FaceCancel { user: "a".into() };
-        assert!(call_at(name, &request, Duration::from_millis(200)).is_err());
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(call_at(name, &small(), TIMEOUT).is_err());
+        assert!((TIMEOUT..LATE).contains(&started.elapsed()));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_silent_or_dripping_daemon_cannot_hang_a_caller() {
+        let silent = |caller: UnixStream| {
+            std::thread::sleep(4 * LATE);
+            drop(caller);
+        };
+        let drips = |mut caller: UnixStream| {
+            while caller.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let ask = |name: &str| call_at(name, &small(), TIMEOUT);
+        for (answer, took) in [
+            with_daemon("silent", silent, ask),
+            with_daemon("drip", drips, ask),
+        ] {
+            assert!(answer.is_err());
+            assert!((TIMEOUT..LATE).contains(&took), "{took:?}");
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_closes_early_is_an_error_at_once() {
+        let whole = b"{\"result\":\"authenticated\",\"method\":\"pin\"}\n";
+        for sent in [0, 1, whole.len() - 1] {
+            let (answer, took) = with_daemon(
+                "early",
+                move |mut caller| caller.write_all(&whole[..sent]).unwrap(),
+                |name| call_at(name, &small(), 10 * LATE),
+            );
+            assert!(answer.is_err(), "{sent} bytes");
+            assert!(took < LATE, "{took:?}");
+        }
+    }
+
+    /// The daemon takes the request so slowly that every single write still gets through in time.
+    #[test]
+    fn a_daemon_that_reads_slowly_cannot_hang_a_caller() {
+        let long = Request::Authenticate {
+            user: "a".into(),
+            token: Zeroizing::new("1".repeat(4 << 20)),
+            service: None,
+        };
+        let (answer, took) = with_daemon(
+            "slow",
+            |mut caller| {
+                let mut some = vec![0; 64 * 1024];
+                while caller.read(&mut some).is_ok_and(|n| n > 0) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            },
+            |name| call_at(name, &long, TIMEOUT),
+        );
+        assert!(answer.is_err());
+        assert!(took < LATE, "{took:?}");
+    }
+
+    /// Showing progress takes time too, and many messages fit into one read.
+    #[test]
+    fn endless_progress_cannot_hang_a_caller() {
+        let mut shown = 0;
+        let (answer, took) = with_daemon(
+            "progress",
+            |mut caller| {
+                while write_message(&mut caller, &Response::Progress(Progress::Looking)).is_ok() {}
+            },
+            |name| {
+                call_with(name, &small(), TIMEOUT, &mut |_| {
+                    shown += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                })
+            },
+        );
+        assert!(answer.is_err());
+        assert!(shown > 1);
+        assert!((TIMEOUT..LATE).contains(&took), "{took:?}");
+    }
+
+    #[test]
+    fn a_question_reaches_the_daemon_and_its_answer_comes_back() {
+        let long = "x".repeat(3 * WRITE_AT_ONCE);
+        let request = Request::FaceCancel { user: long.clone() };
+        let mut shown = Vec::new();
+        let (answer, _) = with_daemon(
+            "answers",
+            move |mut caller| {
+                let asked: Request = read_message(&mut caller).unwrap();
+                assert!(matches!(asked, Request::FaceCancel { user } if user == long));
+                let first = Response::Progress(Progress::TurnHead);
+                write_message(&mut caller, &first).unwrap();
+                write_message(&mut caller, &Response::Ok).unwrap();
+            },
+            |name| call_with(name, &request, 10 * LATE, &mut |p| shown.push(p.clone())),
+        );
+        assert!(matches!(answer, Ok(Response::Ok)));
+        assert_eq!(shown, [Progress::TurnHead]);
     }
 
     #[test]
@@ -373,5 +572,14 @@ mod tests {
         let big = vec![b'a'; MAX_MESSAGE + 10];
         assert!(read_message::<Request>(&mut big.as_slice()).is_err());
         assert!(read_message::<Request>(&mut &b"{\"op\":\"status\",\"user\":\"a\"}"[..]).is_err());
+
+        let of_length = |n| {
+            let mut m = b"{\"op\":\"face_cancel\",\"user\":\"a\"}".to_vec();
+            m.resize(n - 1, b' ');
+            m.push(b'\n');
+            read_message::<Request>(&mut m.as_slice())
+        };
+        assert!(of_length(MAX_MESSAGE).is_ok());
+        assert!(of_length(MAX_MESSAGE + 1).is_err());
     }
 }

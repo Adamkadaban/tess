@@ -23,6 +23,7 @@ USER = GLib.get_user_name()
 EXTENSION = "tess-face@adamkadaban.github.io"
 FORCE = "\u2060".join("--force")  # word joiners, or a line may break after the hyphens
 PIN_MIN, PIN_MAX = 4, 16
+PIN_ADVICE = "Use at least 4 digits. 6 or more is better."
 
 
 def version():
@@ -263,7 +264,7 @@ class FaceForm(Form):
     waiting = "Starting camera..."
 
     def __init__(self, parent, done):
-        super().__init__("Set Up Face", "Only face measurements are saved on this computer, not photos.", (),
+        super().__init__("Set Up Face", "Uncover your face first. Only face measurements are saved on this computer, not photos.", (),
                          "Turn On Camera", None, None)
         self.parent, self.after = parent, done
 
@@ -411,10 +412,8 @@ class Window(Adw.ApplicationWindow):
 
         self.face = Adw.PreferencesGroup(title="Face")
         self.face_row = self.row(self.face, "", self.set_up_face)
-        self.turn = Adw.SwitchRow(title="Always Ask for a Head Turn")
-        self.turn.set_subtitle("Slower, but harder to fool.")
-        self.turn_changed = self.turn.connect("notify::active", lambda *_: self.on_turn())
-        self.face.add(self.turn)
+        self.turn = self.switch("always_turn", "Always Ask for a Head Turn", "Slower, but harder to fool.")
+        self.color = self.switch("color_only", "Always Check in Color", "Harder to fool, but won't work in the dark.")
         self.remove = self.row(self.face, "Remove Face", self.remove_face, leads_on=False)
         page.add(self.face)
 
@@ -422,6 +421,13 @@ class Window(Adw.ApplicationWindow):
         self.row(end, "Turn Off PIN Sign-In", self.turn_off, "Also removes face unlock. Your password stays the same.")
         page.add(end)
         return page
+
+    def switch(self, setting, title, subtitle):
+        """One that makes face harder to fool, so only switching it off needs approval."""
+        row = Adw.SwitchRow(title=title, subtitle=subtitle)
+        row.changed = row.connect("notify::active", lambda *_: self.on_switch(row, setting))
+        self.face.add(row)
+        return row
 
     def row(self, group, title, action, subtitle="", leads_on=True):
         row = Adw.ActionRow(title=title, subtitle=subtitle, activatable=True)
@@ -477,6 +483,8 @@ class Window(Adw.ApplicationWindow):
             pin = "On for screen unlock. Use your password at login."
         else:
             pin = "On for sign-in and screen unlock."
+        if works and s["tpm_resettable"]:
+            pin += " If your disk is not encrypted, a thief can reset the limit on wrong PINs."
         self.pin.set_description(pin)
         self.pin_row.set_title("Change PIN" if works else "Set New PIN")
         self.pin_row.set_subtitle("Use your password if you forgot it." if works else "")
@@ -488,6 +496,8 @@ class Window(Adw.ApplicationWindow):
             about = "Downloading models..."
         elif s["face_models_missing"]:
             about = "Downloads 68\u00a0MB of face models"
+        elif enrolled and not s["face_in_color"] and s["face_color_only"]:
+            about = "Set up again with more light"
         elif enrolled and not s["face_in_color"]:
             about = "Head turn required (enrolled in low light)"
         else:
@@ -506,8 +516,10 @@ class Window(Adw.ApplicationWindow):
             face = "GNOME extension is off."
         self.face.set_description(face)
         self.turn.set_visible(enrolled and s["face_in_color"])
+        self.color.set_visible(enrolled and (s["face_in_color"] or s["face_color_only"]))
         self.remove.set_visible(enrolled)
-        self.set_turn(s["face_always_turn"])
+        self.set_switch(self.turn, s["face_always_turn"])
+        self.set_switch(self.color, s["face_color_only"])
 
     def begin(self, title, text, button, action):
         self.start.set_title(title)
@@ -527,7 +539,7 @@ class Window(Adw.ApplicationWindow):
              lambda v: {"op": "set_pin", "user": USER, "pin": v["new_pin"]}, done).present(self)
 
     def set_up_pin(self):
-        self.pin_form("Set Up PIN", f"Choose a {PIN_MIN} to {PIN_MAX} digit PIN. You will be asked for your password next.",
+        self.pin_form("Set Up PIN", f"{PIN_ADVICE} You will be asked for your password next.",
                       "Create PIN", lambda _: self.refresh(self.offer_face))
 
     def offer_face(self):
@@ -547,10 +559,10 @@ class Window(Adw.ApplicationWindow):
 
     def change_pin(self):
         if self.status["boot_state_ok"]:
-            self.pin_form("Change PIN", f"Choose a {PIN_MIN} to {PIN_MAX} digit PIN. You will be asked for your current PIN or "
+            self.pin_form("Change PIN", f"{PIN_ADVICE} You will be asked for your current PIN or "
                           "password next.", "Change", lambda _: self.toast("PIN changed"))
         else:
-            self.pin_form("Set New PIN", f"Choose a {PIN_MIN} to {PIN_MAX} digit PIN. You will be asked for your password next.",
+            self.pin_form("Set New PIN", f"{PIN_ADVICE} You will be asked for your password next.",
                           "Set PIN", lambda _: self.toast("New PIN set"))
 
     def confirm(self, heading, body, button, request, done):
@@ -610,35 +622,29 @@ class Window(Adw.ApplicationWindow):
         self.confirm("Remove Face?", "You will need to set up your face again to use it.", "Remove", "face_remove",
                      "Face removed")
 
-    def set_turn(self, on):
-        with self.turn.freeze_notify():
-            self.turn.handler_block(self.turn_changed)
-            self.turn.set_active(on)
-            self.turn.handler_unblock(self.turn_changed)
+    def set_switch(self, row, on):
+        with row.freeze_notify():
+            row.handler_block(row.changed)
+            row.set_active(on)
+            row.handler_unblock(row.changed)
 
-    def on_turn(self):
-        on = self.turn.get_active()
-        if on == self.status.get("face_always_turn"):
+    def on_switch(self, row, setting):
+        on = row.get_active()
+        if on == self.status.get(f"face_{setting}"):
             return
-        ask = {"op": "face_settings", "user": USER, "always_turn": on}
-        if on:
-            def saved(answer):
-                self.turn.set_sensitive(True)
-                self.toast("Always asking for a head turn" if answer["result"] == "ok" else sentence(answer["message"]))
-            self.turn.set_sensitive(False)
-            Call(ask, saved)
-            return
-        # Making face easier to fool needs approval. The switch follows once that worked.
-        self.set_turn(True)
 
-        def allowed(answer):
-            self.turn.set_sensitive(True)
+        def answered(answer):
+            row.set_sensitive(True)
             if answer["result"] == "ok":
-                self.toast("Asking for a head turn only when needed")
-            elif answer["message"]:
-                self.toast(sentence(answer["message"]))
-        self.turn.set_sensitive(False)
-        Approved(ask, allowed)
+                self.refresh()
+            else:
+                self.set_switch(row, not on)
+                if answer["message"]:
+                    self.toast(sentence(answer["message"]))
+        row.set_sensitive(False)
+        if not on:
+            self.set_switch(row, True)  # Follows once that is approved.
+        (Call if on else Approved)({"op": "face_settings", "user": USER, setting: on}, answered)
 
 
 class App(Adw.Application):

@@ -1,0 +1,10 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -415,5 +415,6 @@ impl Engine {
+                 // Only for the app, not for whatever else asked for this just now.
+                 if service.as_deref() == Some(POLKIT) && self.is_prepared(uid) {
+-                    self.typed_for_polkit.insert(uid, typed);
++                    let _ = typed;
++                    self.typed_for_polkit.insert(uid, self.system.since_boot());
+                 }
+                 Ok(answer)

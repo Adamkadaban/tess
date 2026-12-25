@@ -133,15 +133,33 @@ impl v4l2_buffer {
     }
 }
 
-nix::ioctl_readwrite!(vidioc_g_fmt, b'V', 4, v4l2_format);
-nix::ioctl_readwrite!(vidioc_s_fmt, b'V', 5, v4l2_format);
-nix::ioctl_readwrite!(vidioc_enum_fmt, b'V', 2, v4l2_fmtdesc);
-nix::ioctl_readwrite!(vidioc_reqbufs, b'V', 8, v4l2_requestbuffers);
-nix::ioctl_readwrite!(vidioc_querybuf, b'V', 9, v4l2_buffer);
-nix::ioctl_readwrite!(vidioc_qbuf, b'V', 15, v4l2_buffer);
-nix::ioctl_readwrite!(vidioc_dqbuf, b'V', 17, v4l2_buffer);
-nix::ioctl_write_ptr!(vidioc_streamon, b'V', 18, i32);
-nix::ioctl_write_ptr!(vidioc_streamoff, b'V', 19, i32);
+/// Everything the driver does. Tests and proofs put their own in its place.
+#[cfg(not(any(test, kani)))]
+mod driver {
+    use super::{v4l2_buffer, v4l2_fmtdesc, v4l2_format, v4l2_requestbuffers};
+    pub use libc::{mmap, munmap, poll};
+
+    nix::ioctl_readwrite!(vidioc_g_fmt, b'V', 4, v4l2_format);
+    nix::ioctl_readwrite!(vidioc_s_fmt, b'V', 5, v4l2_format);
+    nix::ioctl_readwrite!(vidioc_enum_fmt, b'V', 2, v4l2_fmtdesc);
+    nix::ioctl_readwrite!(vidioc_reqbufs, b'V', 8, v4l2_requestbuffers);
+    nix::ioctl_readwrite!(vidioc_querybuf, b'V', 9, v4l2_buffer);
+    nix::ioctl_readwrite!(vidioc_qbuf, b'V', 15, v4l2_buffer);
+    nix::ioctl_readwrite!(vidioc_dqbuf, b'V', 17, v4l2_buffer);
+    nix::ioctl_write_ptr!(vidioc_streamon, b'V', 18, i32);
+    nix::ioctl_write_ptr!(vidioc_streamoff, b'V', 19, i32);
+}
+#[cfg(kani)]
+#[path = "v4l2_sys/any_driver.rs"]
+mod driver;
+#[cfg(all(test, not(kani)))]
+#[path = "v4l2_sys/fake_driver.rs"]
+pub mod driver;
+
+use driver::{
+    mmap, munmap, poll, vidioc_dqbuf, vidioc_enum_fmt, vidioc_qbuf, vidioc_querybuf,
+    vidioc_reqbufs, vidioc_s_fmt, vidioc_streamoff, vidioc_streamon,
+};
 
 // The `_IOWR` request codes above bake `size_of::<T>()` into the ioctl number, so a struct whose
 // layout drifts from the kernel ABI would silently issue the wrong ioctl. These compile-time checks
@@ -156,6 +174,10 @@ const _: () = assert!(core::mem::size_of::<v4l2_buffer>() == 88);
 
 fn errno_io(e: nix::errno::Errno) -> io::Error {
     io::Error::from_raw_os_error(e as i32)
+}
+
+fn last_error() -> io::Error {
+    io::Error::last_os_error()
 }
 
 /// Enumerate the capture pixelformats a node advertises, returned as fourcc words. Used to pick the
@@ -246,9 +268,9 @@ pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
             None => -1,
         };
         // SAFETY: a single valid `pollfd` is passed with count 1; libc::poll writes only `revents`.
-        let rc = unsafe { libc::poll(&mut pfd, 1, remaining) };
+        let rc = unsafe { poll(&mut pfd, 1, remaining) };
         if rc < 0 {
-            let err = io::Error::last_os_error();
+            let err = last_error();
             if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
@@ -270,6 +292,11 @@ pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
         }
         return Ok(false);
     }
+}
+
+/// The length of an uncompressed frame. If the driver gives a size that no frame can have, no frame has this length.
+pub fn frame_len(width: usize, height: usize, bytes_per_pixel: usize) -> usize {
+    width.saturating_mul(height).saturating_mul(bytes_per_pixel)
 }
 
 /// A V4L2 MMAP streaming session: request + memory-map a small ring of capture buffers, queue them,
@@ -302,7 +329,7 @@ impl MmapStream {
 
         let mut stream = MmapStream {
             fd,
-            buffers: Vec::with_capacity(req.count as usize),
+            buffers: Vec::new(),
             streaming: false,
         };
 
@@ -322,7 +349,7 @@ impl MmapStream {
             // offset on the capture fd. The result is checked against MAP_FAILED before use and
             // unmapped in Drop with the same length.
             let ptr = unsafe {
-                libc::mmap(
+                mmap(
                     std::ptr::null_mut(),
                     length,
                     libc::PROT_READ | libc::PROT_WRITE,
@@ -332,7 +359,7 @@ impl MmapStream {
                 )
             };
             if ptr == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
+                return Err(last_error());
             }
             stream.buffers.push((ptr.cast::<u8>(), length));
 
@@ -416,7 +443,7 @@ impl Drop for MmapStream {
             // SAFETY: each `(ptr, len)` came from a successful `mmap` with the same length and has
             // not been unmapped before; unmap exactly once here.
             unsafe {
-                libc::munmap(ptr.cast::<libc::c_void>(), len);
+                munmap(ptr.cast::<libc::c_void>(), len);
             }
         }
     }

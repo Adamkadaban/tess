@@ -1,0 +1,8 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -967,5 +967,4 @@ impl Engine {
+         let state = self.require_state(uid, user)?;
+         self.usable(user)?;
+-        self.in_front(uid)?;
+         // Nobody knows what was typed just before tessd started.
+         let now = self.system.awake();

@@ -35,8 +35,12 @@ on a keyedhash object with `userWithAuth` clear and dictionary-attack protection
 - The TPM releases `K` only if the caller proves the PIN. The proof is an HMAC inside
   a policy session; the PIN is never sent in the clear.
 - Every wrong PIN increments the TPM's dictionary-attack counter. The TPM, not software, enforces
-  the lockout. On the Azure vTPM that is 3 failures, recovering one attempt every 1000 seconds; on
-  laptop TPMs it is typically 32.
+  the lockout. On the Azure vTPM that is 3 failures, recovering one attempt every 1000 seconds. Windows sets
+  32 failures and one attempt every 10 minutes.
+- Whoever knows the TPM's lockout password can reset that counter or raise the limit from another system. Often nobody
+  set one, and then anyone can. tess says so, but does not set one, because Windows shares the TPM. If the limit got
+  weaker, the PIN stops until a new one is set. If only the counter was reset, tess cannot tell. A disk password stops a
+  thief from getting to the PIN prompt at all.
 - The TPM refuses to release `K` if the boot state recorded in the PCRs differs from enrollment.
   The default is PCR 7, which records Secure Boot policy and keys. Disabling Secure Boot or
   enrolling different keys therefore stops the PIN until a new one is set with the password. A PCR
@@ -57,6 +61,10 @@ A TPM that allows three failures would lock out a user who makes a few typos. te
 - `tessd` never uses the last TPM attempt. The lockout is shared with everything else on the computer that uses
   the TPM, such as Windows and disk encryption.
 - The password never goes to the TPM, so it works while the PIN is paused, and without a TPM at all.
+
+The lock screen checks a PIN after its last digit, so anyone there can find out how long it is. Windows does the same.
+Tries are limited, so this helps little. Programs running as the user can ask `tessd` for the length too, but only while
+that user's session is on screen.
 
 ## Who is defended against
 
@@ -85,9 +93,17 @@ tried.
 
 **Another local user.** Cannot change or use someone else's PIN or face: `tessd` decides who is asking by `SO_PEERCRED`,
 not by anything in the message, and only root can ask it to sign someone in. Cannot use `tessd` to look
-through the camera either: setting up a face needs the session in front of the screen, as logind also demands for the
-camera itself. Cannot drive the TPM directly: `/dev/tpmrm0` is not granted to users.
-Can burn PIN attempts only by going through PAM, which is rate-limited by the TPM.
+through the camera either: it looks for a user only while that user's session is in front of the screen, as logind also
+demands for the camera itself. Cannot drive the TPM directly: `/dev/tpmrm0` is not granted to users.
+
+Another local user who has a PIN can use up the TPM's tries with wrong PINs of their own, through PAM or by asking `tessd`.
+When several users have a PIN, `tessd` therefore pauses the PIN of a user whose wrong PINs make up half of the tries that
+the TPM allows, until the TPM forgets one. Signing in does not clear them. The PINs of the others go on working, and so do
+all passwords. This has limits:
+
+- On a TPM that allows 3 tries, one user can still take both usable ones, which pauses everyone's PIN for a while.
+- `tessd` forgets whose tries they were when it or the computer restarts. The TPM does not forget them.
+- Wrong PINs from before a second user had a PIN count too, and so does everything else that uses the TPM.
 
 **Root on a running machine** is not defended against. It can read a PIN or password as it is typed, and sign in as anyone
 without either.
@@ -108,13 +124,17 @@ Face is a **re-authentication convenience**, not a credential:
   after someone was compared counts, including attempts that are cancelled, and so do attempts that are
   still running.
 - Typing at the lock screen stops face at the first character, also one that only just woke the screen, and keeps it off
-  for the next few seconds. Otherwise it could unlock halfway through
-  a PIN, and the rest would go to whatever window is behind the lock screen.
+  for the next few seconds. Otherwise it could unlock halfway through a PIN, and the rest would go to whatever window is
+  behind the lock screen. Picking PIN or password stops it too.
+- After someone locked the screen on purpose, or the computer slept, face waits for a key press, a click or a swipe. The
+  mouse alone, or a charger, does not start it. A screen that locked itself starts it as soon as someone wakes it.
 - It is only offered at the lock screen, through its own PAM service, which GNOME runs next to the one
   asking for the PIN. That service cannot open a session. Any program running as the user can call `sudo` or trigger
   polkit, and the user's face would approve that while they simply sit there. Windows asks for a
   click after recognizing you; a terminal has no equivalent a program could not fake.
 - Adding a face needs the PIN or password, so a moment at an unlocked session is not enough.
+- The camera looks for a user only while their session is in front of the screen. It stops when another one comes to
+  the front.
 - Only the camera used at enrollment is accepted, and only a USB camera on the kernel's own driver.
   This stops a plugged-in device that plays back an infrared recording (CVE-2021-34466 on Windows).
   Someone who has learned the camera's USB serial number can build a device that copies it. A camera
@@ -130,15 +150,17 @@ Face is a **re-authentication convenience**, not a credential:
   leaves only the head turn in the way. **Do not enable face if someone with a photo of you, time, and
   access to your locked computer is a threat you worry about.** The PIN, checked by the TPM, does not
   depend on any of this.
-- Windows Hello's face path runs inside VBS with a protected camera link (Enhanced Sign-in
-  Security). External cameras such as the Logitech Brio are excluded from that even on Windows.
+- With Enhanced Sign-in Security, Windows Hello's face path runs inside VBS with a protected camera link.
+  External cameras such as the Logitech Brio are excluded from that even on Windows.
   On Linux the camera frames and the matcher run in ordinary root userspace.
 - Presentation attacks: a phone screen, a visible-light photo print, and an empty scene were
   rejected in 100% of evaluated sessions. A near-infrared print passes the single-view checks about
   1 time in 10. It then has to look like the user in color too, where such prints are gray, or pass the
   head turn, which it does only at a lucky angle or bent like a head. Someone who overprints one picture
   for both infrared and color, or swaps two prints at the right moment, gets past the look in color.
-  "Always ask for a head turn" demands both. There is no depth sensor, so a determined attacker with a
+  "Always ask for a head turn" demands both, but in the dark only the head turn. An infrared video of someone
+  turning their head may pass that. Such videos fooled Windows Hello cameras in 2025 (Red Bleed, USENIX Security).
+  "Always check in color" refuses face in the dark instead. There is no depth sensor, so a determined attacker with a
   good print or a mask may succeed.
 - Windows Hello has had the same gap: in 2017 an infrared print unlocked it (SYSS-2017-027), and since
   April 2025 it requires the color camera to see a face as well.

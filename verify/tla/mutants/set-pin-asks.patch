@@ -1,0 +1,10 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -821,6 +821,6 @@ impl Engine {
+         let proven = self.prove(uid, user, proof);
+         // Also after a wrong password, or this would pass for the app asking for a ticket.
+-        self.prepared.remove(&uid);
+         proven?;
++        self.prepared.remove(&uid);
+         check_new_pin(pin)?;
+         let pcrs = pcrs

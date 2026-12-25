@@ -56,8 +56,13 @@ enum FaceCmd {
         samples: u32,
     },
     Remove,
-    /// Always ask for a head turn: slower, and harder to fool with a picture of you.
+    /// Always ask for a head turn. Slower, but harder to fool.
     AlwaysTurn {
+        #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+        on: bool,
+    },
+    /// Always check in color. Harder to fool, but won't work in the dark.
+    ColorOnly {
         #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
         on: bool,
     },
@@ -82,7 +87,7 @@ impl Input {
     }
 
     fn new_pin(&self) -> anyhow::Result<Secret> {
-        let pin = self.secret("New PIN (4-16 digits): ")?;
+        let pin = self.secret("New PIN (4 to 16 digits, 6 or more is better): ")?;
         let again = self.secret("Repeat PIN: ")?;
         if *pin != *again {
             bail!("PINs do not match");
@@ -184,29 +189,34 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Face {
             cmd: FaceCmd::AlwaysTurn { on },
-        } => {
-            let proof = if on {
-                None
-            } else {
-                Some(Proof::Typed(input.secret("PIN or login password: ")?))
-            };
-            let request = Request::FaceSettings {
-                user,
-                always_turn: on,
-                proof,
-            };
-            expect_ok(call(&request, TIMEOUT)?)?;
-            println!(
-                "Face {}.",
-                if on {
-                    "now always asks for a head turn"
-                } else {
-                    "asks for a head turn only when the color camera cannot verify you"
-                }
-            );
-            Ok(())
-        }
+        } => face_setting(&input, user, Some(on), None, on),
+        Cmd::Face {
+            cmd: FaceCmd::ColorOnly { on },
+        } => face_setting(&input, user, None, Some(on), on),
     }
+}
+
+fn face_setting(
+    input: &Input,
+    user: String,
+    always_turn: Option<bool>,
+    color_only: Option<bool>,
+    on: bool,
+) -> anyhow::Result<()> {
+    let proof = if on {
+        None
+    } else {
+        Some(Proof::Typed(input.secret("PIN or login password: ")?))
+    };
+    let request = Request::FaceSettings {
+        user,
+        always_turn,
+        color_only,
+        proof,
+    };
+    expect_ok(call(&request, TIMEOUT)?)?;
+    println!("{}", if on { "On." } else { "Off." });
+    Ok(())
 }
 
 /// What a sign-in is told, which leaves the cameras alone.
@@ -257,5 +267,8 @@ fn status(user: &str, json: bool) -> anyhow::Result<()> {
         println!("Bound to PCRs: {:?}", s.pcrs);
     }
     println!("TPM failures:  {}/{}", s.tpm_failures, s.tpm_max_failures);
+    if s.tpm_resettable {
+        println!("TPM lockout:   no password set, so this limit can be reset");
+    }
     Ok(())
 }

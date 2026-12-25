@@ -1,0 +1,8 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -355,5 +355,4 @@ impl Engine {
+                 return Err(deny(DenyReason::FaceNotSeen, why));
+             }
+-            self.usable(user)?;
+             if done.is_none() {
+                 self.recent_session(job_uid)?;

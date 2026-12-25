@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 /// 64 MiB and three passes: about as slow to guess as the yescrypt hash in /etc/shadow, which whoever can
 /// read this can read too.
-const MEMORY_KIB: u32 = 64 * 1024;
+const MEMORY_KIB: u32 = if cfg!(test) { 8 } else { 64 * 1024 };
 const PASSES: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -21,6 +21,7 @@ unsafe extern "C" {
 const SHADOW: &str = "/etc/shadow";
 
 /// What `/etc/shadow` says about an account.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Account {
     /// Has a password that can be checked.
     Usable,
@@ -31,7 +32,11 @@ pub enum Account {
 }
 
 pub fn account(user: &str) -> Account {
-    match shadow_hash(user) {
+    account_with(shadow_hash(user))
+}
+
+fn account_with(hash: Option<Zeroizing<String>>) -> Account {
+    match hash {
         Some(h) if h.starts_with(['!', '*']) => Account::Locked,
         Some(h) if !h.is_empty() => Account::Usable,
         _ => Account::Elsewhere,
@@ -58,7 +63,11 @@ fn hash_matches(hash: &str, password: &[u8]) -> bool {
 
 fn shadow_hash(user: &str) -> Option<Zeroizing<String>> {
     let contents = Zeroizing::new(std::fs::read_to_string(SHADOW).ok()?);
-    contents.lines().find_map(|line| {
+    hash_in(&contents, user)
+}
+
+fn hash_in(shadow: &str, user: &str) -> Option<Zeroizing<String>> {
+    shadow.lines().find_map(|line| {
         let mut fields = line.splitn(3, ':');
         (fields.next()? == user).then(|| Zeroizing::new(fields.next().unwrap_or("").to_string()))
     })
@@ -102,11 +111,45 @@ fn crypt(password: &[u8], setting: &str) -> Option<Zeroizing<String>> {
     result
 }
 
+#[cfg(miri)]
+mod fake;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn an_account_is_usable_only_with_a_password_that_is_not_locked() {
+        let shadow = "root:*:1:0\nalice:$y$x:1:0\nal:!$y$x:1:0\nbob::1:0\neve\n:$y$z:1\n";
+        let account = |user| account_with(hash_in(shadow, user));
+        assert_eq!(account("alice"), Account::Usable);
+        assert_eq!(account("al"), Account::Locked);
+        assert_eq!(account("root"), Account::Locked);
+        for elsewhere in ["bob", "eve", "carol", "alic", "alice:$y$x"] {
+            assert_eq!(account(elsewhere), Account::Elsewhere, "{elsewhere}");
+        }
+        assert_eq!(hash_in(shadow, "alice").unwrap().as_str(), "$y$x");
+    }
+
+    #[test]
+    fn only_the_right_password_opens_a_usable_account() {
+        let setting = "$6$saltsalt$";
+        let hash = crypt(b"right", setting).unwrap();
+        assert!(hash_matches(&hash, b"right"));
+        assert!(!hash_matches(&hash, b"wrong"));
+        assert!(!hash_matches(&hash, b""));
+        // `crypt` itself would answer with something for these.
+        for locked in [format!("!{}", *hash), format!("*{}", *hash)] {
+            assert!(!hash_matches(&locked, b"right"));
+        }
+        for unusable in ["", "!", "*", "*0", "x", "$6$", "$nonsense$"] {
+            assert!(!hash_matches(unusable, b""), "{unusable}");
+            assert!(!hash_matches(unusable, b"x"), "{unusable}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "needs the real libcrypt")]
     fn crypt_matches_openssl_sha512_vector() {
         // `openssl passwd -6 -salt saltsalt "Hello world!"`
         let setting = "$6$saltsalt$";

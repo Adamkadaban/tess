@@ -34,6 +34,9 @@ pub enum FaceError {
     /// Enrolled with another camera or other models.
     #[error("{0}")]
     Outdated(String),
+    /// Recognized, but it was too dark for the color check that the user wants. Not an attempt.
+    #[error("{0}")]
+    TooDark(String),
     /// Nobody could be compared, for example an empty chair. Not an attempt.
     #[error("{0}")]
     NotSeen(String),
@@ -55,6 +58,13 @@ pub struct FacePolicy {
     pub reauth_after: Duration,
 }
 
+/// What the user turned on to make face harder to fool.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Strict {
+    pub always_turn: bool,
+    pub color_only: bool,
+}
+
 pub trait FaceEngine: Send {
     fn policy(&self) -> FacePolicy;
     /// Load what the first use would otherwise wait for.
@@ -68,7 +78,7 @@ pub trait FaceEngine: Send {
     fn verify(
         &mut self,
         template: &FaceTemplate,
-        always_turn: bool,
+        strict: Strict,
         client: Client,
     ) -> Result<(), FaceError>;
 }
@@ -187,11 +197,12 @@ impl FaceEngine for TessFace {
     fn verify(
         &mut self,
         template: &FaceTemplate,
-        always_turn: bool,
+        strict: Strict,
         client: Client,
     ) -> Result<(), FaceError> {
         let ask = Ask {
-            always_turn,
+            always_turn: strict.always_turn,
+            color_only: strict.color_only,
             halt: client.halt,
         };
         (client.report)(Progress::Looking, &[]);
@@ -205,6 +216,9 @@ impl FaceEngine for TessFace {
                 Err(FaceError::NotTurned(reason))
             }
             Ok(Verdict::Suspicious { reason }) => Err(FaceError::NoMatch(reason)),
+            Ok(Verdict::Inconclusive { reason }) if reason == tess_face::pipeline::NOT_IN_COLOR => {
+                Err(FaceError::TooDark(reason))
+            }
             Ok(Verdict::Inconclusive { reason }) => Err(FaceError::NotSeen(reason)),
             Err(tess_face::Error::Stopped) => Err(FaceError::NotSeen("stopped".into())),
             Err(tess_face::Error::Template(m)) => Err(FaceError::Outdated(m)),

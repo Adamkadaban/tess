@@ -1,6 +1,6 @@
 Name: tess: sign in with a PIN, unlock with your face
 Default: yes
-Priority: 384
+Priority: 258
 Auth-Type: Primary
 Auth:
 	[success=end default=ignore]	pam_tess.so face

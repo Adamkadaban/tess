@@ -13,7 +13,6 @@ CAM=/var/lib/tess-mock
 
 cam() { sudo ln -sfn "$CAM/$1" "$CAM/current"; }
 face_login() { sudo env XDG_RUNTIME_DIR="$RUN" timeout 30 pamtester "$SERVICE" "$U" authenticate </dev/null >/dev/null 2>&1; }
-# As root, because the test user has no session at the screen.
 face_enroll() { echo "$1" | sudo timeout 60 tessctl --stdin --user "$U" face enroll --samples 5 >/dev/null 2>&1; }
 sudo_service_login() { SERVICE=tess-e2e-sudo face_login; }
 configure() { # liveness reauth_after_secs
@@ -50,7 +49,9 @@ cam enroll
 check "face enroll refused with a wrong password" not face_enroll "not-the-password"
 check "status shows no face" status_has '"face_enrolled": false'
 da_clear
+leave_seat
 check "face enroll refused to a user who is not at the screen" not bash -c "echo $PIN | sudo -u $U tessctl --stdin face enroll >/dev/null 2>&1"
+take_seat
 check "face enroll with the PIN" face_enroll "$PIN"
 check "face enroll again with the password" face_enroll "$PW"
 check "status shows face ready" status_has '"face_ready": true'
@@ -64,6 +65,9 @@ echo "face sign-in took ${dt} ms"
 check "face sign-in under 4s" test "$dt" -lt 4000
 check "tessd logged a face authentication" log_has 5 "authenticated via Face"
 check "face is refused for a service that is not listed" not sudo_service_login
+leave_seat
+check "face is refused for a user who is not at the screen" not face_login
+take_seat
 
 say "rejections"
 for k in impostor print_nir print_dye screen empty; do

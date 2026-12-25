@@ -1,0 +1,10 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -83,5 +83,6 @@ impl FaceJob {
+             self.uid,
+         );
+-        move || cancelled.load(Ordering::Relaxed) || !system.is_active(uid)
++        let enrolls = matches!(self.kind, FaceJobKind::Enroll { .. });
++        move || cancelled.load(Ordering::Relaxed) || (enrolls && !system.is_active(uid))
+     }
+ 

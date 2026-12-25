@@ -1,0 +1,259 @@
+diff --git a/crates/tessd/src/engine.rs b/crates/tessd/src/engine.rs
+index e42fabf..b367c66 100644
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -44,11 +44,8 @@ struct Session {
+ }
+ 
+ impl Session {
+-    fn new(key: Zeroizing<Vec<u8>>) -> Self {
+-        Self {
+-            key,
+-            signed_in: since_boot(),
+-        }
++    fn new(key: Zeroizing<Vec<u8>>, signed_in: Duration) -> Self {
++        Self { key, signed_in }
+     }
+ }
+ 
+@@ -69,7 +66,6 @@ pub struct FaceJob {
+     pub cancelled: Arc<AtomicBool>,
+     pub uid: u32,
+     pub user: String,
+-    pub started: Duration,
+     pub kind: FaceJobKind,
+ }
+ 
+@@ -121,6 +117,7 @@ impl FaceJob {
+ }
+ 
+ pub struct Engine {
++    started: Instant,
+     store: Store,
+     tpm: Option<Tpm>,
+     face: Option<SharedFace>,
+@@ -136,7 +133,8 @@ pub struct Engine {
+     typing: HashMap<u32, Instant>,
+     /// When a user without a PIN said that they will authenticate to set one up.
+     prepared: HashMap<u32, Instant>,
+-    typed_for_polkit: HashMap<u32, Instant>,
++    /// By [`since_boot`], as the computer may sleep between the typing and the ticket.
++    typed_for_polkit: HashMap<u32, Duration>,
+     tickets: Tickets,
+     /// Made from a correct password that did not open the user's key, until that is known.
+     passwords: HashMap<u32, PasswordKey>,
+@@ -215,6 +213,7 @@ fn map_tpm(e: TpmError) -> Response {
+ impl Engine {
+     pub fn new(store: Store) -> Self {
+         Self {
++            started: Instant::now(),
+             store,
+             tpm: None,
+             face_policy: None,
+@@ -310,17 +309,12 @@ impl Engine {
+         &mut self,
+         job_uid: u32,
+         user: &str,
+-        started: Duration,
+         cancelled: &Arc<AtomicBool>,
+         result: Result<Option<FaceTemplate>, Response>,
+     ) -> Response {
+         if let Some(running) = self.face_running.get_mut(&job_uid) {
+             running.retain(|c| !Arc::ptr_eq(c, cancelled));
+         }
+-        let signed_in_since = self
+-            .established
+-            .get(&job_uid)
+-            .is_some_and(|s| s.signed_in > started);
+         // Typing may have come while the last comparison was already under way.
+         let result = match result {
+             Ok(None) if cancelled.load(Ordering::Relaxed) => Err(deny(
+@@ -328,6 +322,7 @@ impl Engine {
+                 "stopped, because you are typing",
+             )),
+             // The account may have been locked while the camera was looking.
++            Ok(None) => usable(user).and_then(|()| self.recent_session(job_uid).map(|_| None)),
+             Ok(done) => usable(user).map(|()| done),
+             other => other,
+         };
+@@ -338,7 +333,7 @@ impl Engine {
+             Err(Response::Denied {
+                 reason: DenyReason::FaceNoMatch | DenyReason::FaceNotTurned,
+                 ..
+-            }) if !signed_in_since => {
++            }) => {
+                 *self.face_failures.entry(job_uid).or_default() += 1;
+             }
+             _ => {}
+@@ -380,10 +375,11 @@ impl Engine {
+                 service,
+             } => {
+                 let uid = self.authorize(peer, &user, Access::RootOnly)?;
++                let typed = since_boot();
+                 let answer = self.authenticate(uid, &user, &token)?;
+                 // Only for the app, not for whatever else asked for this just now.
+                 if service.as_deref() == Some(POLKIT) && self.is_prepared(uid) {
+-                    self.typed_for_polkit.insert(uid, Instant::now());
++                    self.typed_for_polkit.insert(uid, typed);
+                 }
+                 Ok(answer)
+             }
+@@ -406,7 +402,7 @@ impl Engine {
+                 // polkit may also be content with a fingerprint, a face or nothing, and that must not be enough
+                 // to choose a PIN.
+                 let typed = self.typed_for_polkit.remove(&uid);
+-                if typed.is_none_or(|at| at.elapsed() >= TYPED) {
++                if typed.is_none_or(|at| since_boot().saturating_sub(at) >= TYPED) {
+                     return Err(deny(
+                         DenyReason::NotAuthorized,
+                         "this needs your PIN or password, typed in the authentication window",
+@@ -610,6 +606,7 @@ impl Engine {
+             return Err(deny(DenyReason::NotEnrolled, "no PIN is set up"));
+         }
+         usable(user)?;
++        let typed = since_boot();
+         let is_password = shadow::verify(user, token.as_bytes());
+         let key = match &state {
+             Some(s) if is_password => match &s.key {
+@@ -626,7 +623,7 @@ impl Engine {
+             }
+         };
+         if let Some(key) = key {
+-            self.established.insert(uid, Session::new(key));
++            self.established.insert(uid, Session::new(key, typed));
+             self.face_failures.remove(&uid);
+         } else {
+             // The first PIN is about to be set up, or the password was changed without tess.
+@@ -732,8 +729,10 @@ impl Engine {
+         if before.is_none() && matches!(proof, Proof::Typed(_)) {
+             self.prepared.insert(uid, Instant::now());
+         }
+-        self.prove(uid, user, proof)?;
++        let proven = self.prove(uid, user, proof);
++        // Also after a wrong password, or this would pass for the app asking for a ticket.
+         self.prepared.remove(&uid);
++        proven?;
+         check_new_pin(pin)?;
+         let pcrs = pcrs
+             .or_else(|| before.as_ref().map(|s| s.pcrs.clone()))
+@@ -753,7 +752,11 @@ impl Engine {
+         };
+         let auth = auth_value("pin", uid, pin.as_bytes());
+         let sealed = self.tpm_call(|t| t.seal(&key, &auth, &pcrs))?;
+-        if self.tpm_call(|t| t.unseal(&sealed, &auth))?.as_slice() != key.as_slice() {
++        // Not even the right PIN is worth the last try.
++        let lockout = self.tpm_call(|t| t.lockout_state())?;
++        if pin_attempt_allowed(&lockout)
++            && self.tpm_call(|t| t.unseal(&sealed, &auth))?.as_slice() != key.as_slice()
++        {
+             return Err(error("sealed key did not round-trip"));
+         }
+         let by_password = match self.passwords.get(&uid) {
+@@ -773,7 +776,8 @@ impl Engine {
+             face: before.and_then(|s| s.face),
+         })?;
+         self.passwords.remove(&uid);
+-        self.established.insert(uid, Session::new(key));
++        self.established
++            .insert(uid, Session::new(key, since_boot()));
+         self.face_failures.remove(&uid);
+         Ok(Response::Ok)
+     }
+@@ -806,7 +810,6 @@ impl Engine {
+             uid,
+             user: user.to_string(),
+             cancelled: Arc::default(),
+-            started: since_boot(),
+             kind: FaceJobKind::Enroll {
+                 samples: samples.clamp(3, 20),
+                 pictures,
+@@ -814,6 +817,28 @@ impl Engine {
+         })
+     }
+ 
++    /// The sign-in that face builds on.
++    fn recent_session(&self, uid: u32) -> Result<&Session, Response> {
++        let session = self.established.get(&uid).ok_or_else(|| {
++            deny(
++                DenyReason::FaceNotEstablished,
++                "PIN or password required after restart",
++            )
++        })?;
++        let age = since_boot().saturating_sub(session.signed_in);
++        if self
++            .face_policy
++            .as_ref()
++            .is_none_or(|p| age >= p.reauth_after)
++        {
++            return Err(deny(
++                DenyReason::FaceNotEstablished,
++                "it has been a while; use your PIN or password",
++            ));
++        }
++        Ok(session)
++    }
++
+     /// Whether face may be used now. `service` is `None` when only reporting status.
+     fn face_allowed(&self, uid: u32, service: Option<&str>) -> Result<&Session, Response> {
+         let policy = self
+@@ -826,18 +851,7 @@ impl Engine {
+                 "face is not enabled for this service",
+             ));
+         }
+-        let session = self.established.get(&uid).ok_or_else(|| {
+-            deny(
+-                DenyReason::FaceNotEstablished,
+-                "PIN or password required after restart",
+-            )
+-        })?;
+-        if since_boot().saturating_sub(session.signed_in) >= policy.reauth_after {
+-            return Err(deny(
+-                DenyReason::FaceNotEstablished,
+-                "it has been a while; use your PIN or password",
+-            ));
+-        }
++        let session = self.recent_session(uid)?;
+         let running = self.face_running.get(&uid).map_or(0, Vec::len) as u32;
+         if self.face_failures.get(&uid).copied().unwrap_or(0) + running >= MAX_FACE_FAILURES {
+             return Err(deny(
+@@ -856,7 +870,9 @@ impl Engine {
+     ) -> Result<FaceJob, Response> {
+         let state = self.require_state(uid, user)?;
+         usable(user)?;
+-        if self.typing.get(&uid).is_some_and(|t| t.elapsed() < TYPING) {
++        // Nobody knows what was typed just before tessd started.
++        let typing = |t: &Instant| t.elapsed() < TYPING;
++        if self.typing.get(&uid).is_some_and(typing) || typing(&self.started) {
+             return Err(deny(
+                 DenyReason::FaceNotSeen,
+                 "stopped, because you are typing",
+@@ -884,7 +900,6 @@ impl Engine {
+             uid,
+             user: user.to_string(),
+             cancelled,
+-            started: since_boot(),
+             kind: FaceJobKind::Verify {
+                 template,
+                 always_turn: state.face_always_turn,
+diff --git a/crates/tessd/src/main.rs b/crates/tessd/src/main.rs
+index 3fc3d65..96a3dc8 100644
+--- a/crates/tessd/src/main.rs
++++ b/crates/tessd/src/main.rs
+@@ -194,7 +194,7 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
+         }
+         Step::Done(r) => r,
+         Step::Face(job) => {
+-            let (uid, started, cancelled) = (job.uid, job.started, Arc::clone(&job.cancelled));
++            let (uid, cancelled) = (job.uid, Arc::clone(&job.cancelled));
+             let user = job.user.clone();
+             let enrolling = peer.uid() != 0;
+             let gone = std::cell::Cell::new(false);
+@@ -225,7 +225,7 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
+             engine
+                 .lock()
+                 .unwrap_or_else(|p| p.into_inner())
+-                .finish_face(uid, &user, started, &cancelled, result)
++                .finish_face(uid, &user, &cancelled, result)
+         }
+     };
+     eprintln!(

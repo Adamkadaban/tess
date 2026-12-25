@@ -1,0 +1,29 @@
+# One mistake per line: the property that must fail, the name in Tess.tla (Bugs) and in mutants/ (with "-"), the module
+# that shows it, and what its World holds (. is nothing). "old" marks what the code did at the base commit.
+P1  set pin asks                  Tess   .                        old
+P1  sleep stops the clock         Tess   "suspend"                old
+P1  check takes no time           Tess   "slow"                   old
+P1  typed counts twice            Tess   .
+P2  any first password            Tess   .
+P2  ticket outlives pin           Tess   .
+P[23] ticket for ever             Tess   .
+P3  face outlives pin             Tess   "seat"                   old
+P3  anyone makes it easier        Tess   .
+P4  anyone turns off              Tries  "tries", "others"
+P5  lock slips through            Tess   "locks"                  old
+P5  lock ignored                  Tess   "seat", "locks"
+P6  face ends late                Tess   "seat"                   old
+P6  ticket renews face            Tess   "seat"                   old
+P6  face for ever                 Tess   "seat"
+P7  restart forgets typing        Tess   "seat"                   old
+P7  typing ignored                Tess   "seat"
+P8  typing forgives running       Tess   "seat"                   old
+P8  ticket forgives misses        Tess   "seat"                   old
+P8  running is free               Tess   "seat"
+P9  last try                      Tess   .
+P9  new pin always tried          Tess   .                        old
+P16 camera for anyone             Tess   "seat"                   old
+P16 camera stays on               Tess   "seat"                   old
+P16 root looks anywhere           Tess   .                        old
+P17 nobody shares                 Tries  "tries", "others"        old
+P17 signing in clears wrong pins  Tries  "tries", "others"

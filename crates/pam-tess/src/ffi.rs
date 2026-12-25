@@ -19,9 +19,9 @@ pub const PAM_AUTHINFO_UNAVAIL: c_int = 9;
 pub const PAM_IGNORE: c_int = 25;
 
 const PAM_SERVICE: c_int = 1;
-const PAM_RHOST: c_int = 4;
-const PAM_AUTHTOK: c_int = 6;
-const PAM_OLDAUTHTOK: c_int = 7;
+pub const PAM_RHOST: c_int = 4;
+pub const PAM_AUTHTOK: c_int = 6;
+pub const PAM_OLDAUTHTOK: c_int = 7;
 
 const PAM_ERROR_MSG: c_int = 3;
 const PAM_TEXT_INFO: c_int = 4;
@@ -53,6 +53,16 @@ unsafe extern "C" {
 
 pub struct Pam {
     h: *mut PamHandle,
+}
+
+#[cfg(kani)]
+impl Pam {
+    /// For proofs that replace everything it does.
+    pub fn stubbed() -> Self {
+        Self {
+            h: std::ptr::null_mut(),
+        }
+    }
 }
 
 impl Pam {
@@ -163,3 +173,6 @@ pub unsafe fn args(argc: c_int, argv: *const *const c_char) -> Vec<String> {
         })
         .collect()
 }
+
+#[cfg(test)]
+pub mod fake;

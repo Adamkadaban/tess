@@ -123,7 +123,7 @@ Rejected in every session, because no face is found: phone screens, ordinary pho
 chair. A print made from a **near-infrared** photo is the hard case. It passes the single-view checks
 in roughly 1 session in 10 (17 of 196).
 
-**Head turn** (`liveness = "turn"`, the default). After recognizing you, tess asks for a slight head
+**Head turn** (`liveness = "turn"`). After recognizing you, tess asks for a slight head
 turn. A nose sticks out, so it moves sideways against the eyes and mouth; on a print it cannot. The
 face must stay in view and stay the same person throughout, so a print cannot be swapped for a head.
 

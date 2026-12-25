@@ -1,0 +1,9 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -949,5 +949,5 @@ impl Engine {
+         }
+         let session = self.recent_session(uid)?;
+-        let running = self.face_running.get(&uid).map_or(0, Vec::len) as u32;
++        let running = 0;
+         if self.face_failures.get(&uid).copied().unwrap_or(0) + running >= MAX_FACE_FAILURES {
+             return Err(deny(

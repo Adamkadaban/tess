@@ -10,7 +10,8 @@ use crate::camera::{Camera, ColorStream, FrameStream};
 use crate::camera_id::{CameraId, identify};
 use crate::image::{Gray, Rgb};
 use crate::v4l2_sys::{
-    MmapStream, V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_YUYV, enum_capture_pixelformats, set_format,
+    MmapStream, V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_YUYV, enum_capture_pixelformats, frame_len,
+    set_format,
 };
 use crate::{Error, Result};
 
@@ -169,7 +170,10 @@ impl ColorStream for V4l2Color {
         if left == 0 {
             return Ok(None);
         }
-        match self.stream.dequeue(left, 2 * self.width * self.height) {
+        match self
+            .stream
+            .dequeue(left, frame_len(self.width, self.height, 2))
+        {
             Ok(Some(bytes)) => Rgb::from_yuyv(self.width, self.height, &bytes).map(Some),
             Ok(None) => Ok(None),
             Err(e) => Err(Error::Camera(e.to_string())),
@@ -202,7 +206,10 @@ impl FrameStream for V4l2Stream {
         if left == 0 {
             return Ok(None);
         }
-        match self.stream.dequeue(left, self.width * self.height) {
+        match self
+            .stream
+            .dequeue(left, frame_len(self.width, self.height, 1))
+        {
             Ok(Some(bytes)) => {
                 self.taken = self.started.elapsed();
                 Gray::new(self.width, self.height, bytes).map(Some)
@@ -210,5 +217,91 @@ impl FrameStream for V4l2Stream {
             Ok(None) => Ok(None),
             Err(e) => Err(Error::Camera(e.to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v4l2_sys::driver::{Driver, start};
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    fn infrared(width: usize, height: usize, driver: Driver) -> V4l2Stream {
+        V4l2Stream {
+            stream: start(driver).unwrap(),
+            _file: File::open("/dev/null").unwrap(),
+            camera: CameraId::Mock,
+            started: Instant::now(),
+            taken: Duration::ZERO,
+            width,
+            height,
+        }
+    }
+
+    fn color(width: usize, height: usize, driver: Driver) -> V4l2Color {
+        V4l2Color {
+            stream: start(driver).unwrap(),
+            _file: File::open("/dev/null").unwrap(),
+            width,
+            height,
+        }
+    }
+
+    fn sends(bytes: u32) -> Driver {
+        Driver {
+            buffers: vec![64],
+            frames: vec![(0, bytes)],
+            ..Driver::default()
+        }
+    }
+
+    #[test]
+    fn a_whole_frame_becomes_a_picture() {
+        let mut camera = infrared(4, 2, sends(8));
+        assert_eq!(camera.next_frame(soon()).unwrap().unwrap().data.len(), 8);
+        assert!(camera.time() > Duration::ZERO);
+        drop(camera);
+        let picture = color(4, 2, sends(16)).next_frame(soon()).unwrap().unwrap();
+        assert_eq!(
+            (picture.width, picture.height, picture.data.len()),
+            (4, 2, 24)
+        );
+    }
+
+    /// The last one has a length that was 4 bytes when it wrapped around, which crashed.
+    #[test]
+    fn a_size_that_does_not_match_the_frame_is_an_error() {
+        for (width, height, bytes) in [(4, 2, 7), (0, 2, 0), (1 << 31, 1 << 31, 0)] {
+            assert!(
+                infrared(width, height, sends(bytes))
+                    .next_frame(soon())
+                    .is_err()
+            );
+        }
+        for (width, height, bytes) in [
+            (4, 2, 8),
+            (3, 2, 12),
+            (0, 0, 0),
+            (4_294_836_226, 2_147_549_185, 4),
+        ] {
+            assert!(
+                color(width, height, sends(bytes))
+                    .next_frame(soon())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_is_waited_for_after_the_deadline() {
+        let now = Instant::now();
+        assert!(infrared(4, 2, sends(8)).next_frame(now).unwrap().is_none());
+        assert!(color(4, 2, sends(16)).next_frame(now).unwrap().is_none());
+        assert_eq!(wait_ms(now), 0);
+        assert!((4000..=5000).contains(&wait_ms(soon())));
+        assert_eq!(wait_ms(now + Duration::from_secs(1 << 32)), i32::MAX);
     }
 }

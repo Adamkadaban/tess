@@ -1,0 +1,23 @@
+{"ev": "start", "users": {"ann": {"uid": 1000, "password": "correct horse", "pin": "4829", "face": true}, "bob": {"uid": 1001, "password": "battery staple"}}, "tpm": {"fails": 0, "max": 3}, "seat": "ann"}
+{"ev": "face_ready"}
+{"ev": "pass", "ms": 4000}
+{"ev": "request", "id": 1, "peer": 0, "op": "authenticate", "user": "ann", "token": "4829", "service": "gdm-password"}
+{"ev": "answer", "id": 1, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 2, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 2, "result": "started"}
+{"ev": "answer", "id": 2, "result": "denied", "reason": "face_no_match"}
+{"ev": "request", "id": 3, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 3, "result": "started"}
+{"ev": "answer", "id": 3, "result": "denied", "reason": "face_no_match"}
+{"ev": "request", "id": 4, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 4, "result": "started"}
+{"ev": "answer", "id": 4, "result": "denied", "reason": "face_no_match"}
+{"ev": "request", "id": 5, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 5, "result": "started"}
+{"ev": "answer", "id": 5, "result": "denied", "reason": "face_no_match"}
+{"ev": "request", "id": 6, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 6, "result": "started"}
+{"ev": "answer", "id": 6, "result": "denied", "reason": "face_no_match"}
+{"ev": "request", "id": 7, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 7, "result": "started"}
+{"ev": "answer", "id": 7, "result": "denied", "reason": "face_no_match"}

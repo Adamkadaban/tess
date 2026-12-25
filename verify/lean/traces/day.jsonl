@@ -1,0 +1,42 @@
+{"ev": "start", "users": {"ann": {"uid": 1000, "password": "correct horse", "pin": "4829", "face": true}, "bob": {"uid": 1001, "password": "battery staple"}}, "tpm": {"fails": 0, "max": 3}, "seat": "ann"}
+{"ev": "face_ready"}
+{"ev": "pass", "ms": 4000}
+{"ev": "request", "id": 1, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 1, "result": "denied", "reason": "face_not_established"}
+{"ev": "request", "id": 2, "peer": 0, "op": "authenticate", "user": "ann", "token": "4829", "service": "gdm-password"}
+{"ev": "answer", "id": 2, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 3, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 3, "result": "started"}
+{"ev": "answer", "id": 3, "result": "authenticated", "method": "face"}
+{"ev": "request", "id": 4, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 4, "result": "started"}
+{"ev": "answer", "id": 4, "result": "denied", "reason": "face_no_match"}
+{"ev": "pass", "ms": 28800000, "asleep": true}
+{"ev": "request", "id": 5, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 5, "result": "started"}
+{"ev": "answer", "id": 5, "result": "authenticated", "method": "face"}
+{"ev": "request", "id": 6, "peer": 0, "op": "face_cancel", "user": "ann"}
+{"ev": "answer", "id": 6, "result": "ok"}
+{"ev": "request", "id": 7, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 7, "result": "denied", "reason": "face_not_seen"}
+{"ev": "request", "id": 8, "peer": 0, "op": "face_resume", "user": "ann"}
+{"ev": "answer", "id": 8, "result": "ok"}
+{"ev": "request", "id": 9, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 9, "result": "started"}
+{"ev": "answer", "id": 9, "result": "authenticated", "method": "face"}
+{"ev": "request", "id": 10, "peer": 1001, "op": "prepare", "user": "bob"}
+{"ev": "answer", "id": 10, "result": "ok"}
+{"ev": "request", "id": 11, "peer": 0, "op": "authenticate", "user": "bob", "token": "battery staple", "service": "polkit-1"}
+{"ev": "answer", "id": 11, "result": "authenticated", "method": "password"}
+{"ev": "request", "id": 12, "peer": 0, "op": "authorize", "user": "bob"}
+{"ev": "answer", "id": 12, "result": "ticket", "ticket": "5f2c"}
+{"ev": "request", "id": 13, "peer": 1001, "op": "set_pin", "user": "bob", "proof": {"ticket": "5f2c"}, "pin": "7305"}
+{"ev": "answer", "id": 13, "result": "ok"}
+{"ev": "request", "id": 14, "peer": 0, "op": "authenticate", "user": "ann", "token": "1111", "service": "sudo"}
+{"ev": "answer", "id": 14, "result": "denied", "reason": "wrong_credential"}
+{"ev": "request", "id": 15, "peer": 0, "op": "authenticate", "user": "ann", "token": "4829", "service": "sudo"}
+{"ev": "account", "user": "ann", "status": "locked", "password": "correct horse"}
+{"ev": "answer", "id": 15, "result": "denied", "reason": "not_permitted"}
+{"ev": "tpm", "fails": 2, "max": 3}
+{"ev": "request", "id": 16, "peer": 0, "op": "authenticate", "user": "bob", "token": "7305", "service": "sudo"}
+{"ev": "answer", "id": 16, "result": "denied", "reason": "pin_throttled"}

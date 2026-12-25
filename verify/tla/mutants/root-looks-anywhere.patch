@@ -1,0 +1,11 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -319,5 +319,7 @@ impl Engine {
+                 .authorize(peer, &user, Access::SelfOrRoot)
+                 .and_then(|uid| {
+-                    self.in_front(uid)?;
++                    if peer != 0 {
++                        self.in_front(uid)?;
++                    }
+                     self.face_enroll_job(uid, &user, &proof, samples, pictures)
+                 }),

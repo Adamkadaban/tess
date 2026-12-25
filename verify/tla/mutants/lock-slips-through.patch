@@ -1,0 +1,15 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -688,6 +688,4 @@ impl Engine {
+             }
+         };
+-        // All of that took a while, and nobody who locks an account waits for it.
+-        self.usable(user)?;
+         self.typed.insert(uid, signed_in);
+         self.face_failures.remove(&uid);
+@@ -853,5 +851,4 @@ impl Engine {
+             None => before.as_ref().and_then(|s| s.key.clone()),
+         };
+-        self.usable(user)?;
+         self.save(&UserState {
+             version: STATE_VERSION,

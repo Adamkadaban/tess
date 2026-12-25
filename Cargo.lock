@@ -908,7 +908,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "pam-tess"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "tess-proto",
  "zeroize",
@@ -1437,7 +1437,7 @@ checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
 
 [[package]]
 name = "tess-face"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "tess-proto"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "nix",
  "serde",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "tess-tpm"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "tessctl"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "tessd"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argon2",

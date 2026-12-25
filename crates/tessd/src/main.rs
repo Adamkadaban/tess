@@ -9,6 +9,7 @@ mod harden;
 mod seat;
 mod shadow;
 mod store;
+mod system;
 mod ticket;
 mod vault;
 
@@ -20,7 +21,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +31,7 @@ use tess_proto::{Request, Response, read_message, write_message};
 
 use crate::engine::{Engine, Step};
 use crate::store::Store;
+use crate::system::{Computer, System as _};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const STATE_DIR: &str = "/var/lib/tess";
@@ -38,13 +39,13 @@ const STATE_DIR: &str = "/var/lib/tess";
 fn main() -> anyhow::Result<()> {
     harden::apply();
     let store = Store::new(Path::new(STATE_DIR)).context("open state directory")?;
-    let engine = Arc::new(Mutex::new(Engine::new(store)));
+    let engine = Arc::new(Mutex::new(Engine::new(store, Arc::new(Computer))));
     let listener = bind(Path::new(tess_proto::SOCKET_PATH))?;
     eprintln!("tessd: listening on {}", tess_proto::SOCKET_PATH);
     tell_systemd_ready();
     let opening = Arc::clone(&engine);
     std::thread::spawn(move || {
-        if let Ok(tpm) = tess_tpm::Tpm::open() {
+        if let Ok(tpm) = Computer.open_tpm() {
             opening
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -77,16 +78,18 @@ fn main() -> anyhow::Result<()> {
     }
 
     let callers = Callers::default();
+    let waiting = Callers::default();
     for conn in listener.incoming() {
         let started = conn.and_then(|stream| {
             let uid = getsockopt(&stream, PeerCredentials)?.uid();
-            let Some(place) = callers.admit(uid) else {
+            let Some(place) = callers.admit(uid, OPEN) else {
                 return Ok(()); // Closing the connection makes the caller go on without tess at once.
             };
             let engine = Arc::clone(&engine);
+            let waiting = waiting.clone();
             std::thread::Builder::new().spawn(move || {
                 let _place = place;
-                if let Err(e) = serve(stream, &engine) {
+                if let Err(e) = serve(stream, &engine, &waiting) {
                     eprintln!("tessd: connection error: {e:#}");
                 }
             })?;
@@ -106,9 +109,14 @@ struct Callers(Arc<Mutex<HashMap<u32, usize>>>);
 
 struct Place(Callers, u32);
 
+const OPEN: usize = 16;
+/// Of those, how many may wait for the engine. It serves one at a time, so everyone else waits behind them.
+const WAITING: usize = 4;
+
 impl Callers {
-    fn admit(&self, uid: u32) -> Option<Place> {
-        let limit = if uid == 0 { 128 } else { 16 };
+    /// The limit is for ordinary users.
+    fn admit(&self, uid: u32, limit: usize) -> Option<Place> {
+        let limit = if uid == 0 { 128 } else { limit };
         let mut open = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let n = open.entry(uid).or_default();
         (*n < limit).then(|| {
@@ -156,7 +164,7 @@ fn bind(path: &Path) -> anyhow::Result<UnixListener> {
     Ok(listener)
 }
 
-fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
+fn serve(mut stream: UnixStream, engine: &Mutex<Engine>, waiting: &Callers) -> anyhow::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let peer = getsockopt(&stream, PeerCredentials)?;
@@ -176,6 +184,9 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
     let asks_for_camera = matches!(&request, Request::Status { service: None, .. });
     let mut out = stream.try_clone()?;
     let (step, face_policy) = {
+        let Some(_place) = waiting.admit(peer.uid(), WAITING) else {
+            return Ok(());
+        };
         let mut engine = engine.lock().unwrap_or_else(|p| p.into_inner());
         // Whoever gave up waiting was told that it failed, so it must not happen after all.
         if matches!(wishes(&stream), Halt::Stop) {
@@ -194,16 +205,13 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
         }
         Step::Done(r) => r,
         Step::Face(job) => {
-            let (uid, started, cancelled) = (job.uid, job.started, Arc::clone(&job.cancelled));
+            let (uid, cancelled) = (job.uid, Arc::clone(&job.cancelled));
             let user = job.user.clone();
-            let enrolling = peer.uid() != 0;
+            let stopped = job.stopped();
             let gone = std::cell::Cell::new(false);
             let client = face::Client {
                 halt: &|| {
-                    if gone.get()
-                        || cancelled.load(Ordering::Relaxed)
-                        || (enrolling && !seat::is_active(uid))
-                    {
+                    if gone.get() || stopped() {
                         Halt::Stop
                     } else {
                         wishes(&stream)
@@ -225,7 +233,7 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>) -> anyhow::Result<()> {
             engine
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .finish_face(uid, &user, started, &cancelled, result)
+                .finish_face(uid, &user, &cancelled, result)
         }
     };
     eprintln!(
@@ -267,6 +275,7 @@ fn op_name(r: &Request) -> &'static str {
         Request::FaceRemove { .. } => "face_remove",
         Request::FaceSettings { .. } => "face_settings",
         Request::FaceCancel { .. } => "face_cancel",
+        Request::FaceResume { .. } => "face_resume",
     }
 }
 
@@ -290,11 +299,11 @@ mod tests {
     #[test]
     fn one_user_cannot_take_every_place() {
         let callers = Callers::default();
-        let mut mine: Vec<_> = std::iter::from_fn(|| callers.admit(1000)).collect();
-        assert_eq!(mine.len(), 16);
-        assert!(callers.admit(1001).is_some());
-        assert!(callers.admit(0).is_some());
+        let mut mine: Vec<_> = std::iter::from_fn(|| callers.admit(1000, WAITING)).collect();
+        assert_eq!(mine.len(), WAITING);
+        assert!(callers.admit(1001, WAITING).is_some());
+        assert!(callers.admit(0, WAITING).is_some());
         mine.pop();
-        assert!(callers.admit(1000).is_some());
+        assert!(callers.admit(1000, WAITING).is_some());
     }
 }

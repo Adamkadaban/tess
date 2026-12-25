@@ -1,0 +1,3 @@
+{"ev": "start", "users": {"ann": {"uid": 1000, "password": "correct horse", "pin": "4829", "face": true}, "bob": {"uid": 1001, "password": "battery staple"}}, "tpm": {"fails": 0, "max": 3}, "seat": "ann"}
+{"ev": "request", "id": 1, "peer": 0, "op": "authenticate", "user": "ann", "token": "1111", "service": "gdm-password"}
+{"ev": "answer", "id": 1, "result": "authenticated", "method": "pin"}

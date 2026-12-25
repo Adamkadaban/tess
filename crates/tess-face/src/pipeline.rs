@@ -222,6 +222,8 @@ pub struct Template {
     pub color: Option<ColorTemplate>,
 }
 
+/// The reason given when only color would do, and it was too dark for that.
+pub const NOT_IN_COLOR: &str = "too dark to check you in color";
 /// The reason given when someone was recognized but did not turn their head.
 pub const NOT_TURNED: &str = "turn your head a little";
 
@@ -238,6 +240,8 @@ pub enum Halt {
 pub struct Ask<'a> {
     /// Ask for the head turn even if the look in color is convincing.
     pub always_turn: bool,
+    /// Never accept a head turn instead of a look in color, for which it may be too dark.
+    pub color_only: bool,
     pub halt: &'a dyn Fn() -> Halt,
 }
 
@@ -818,18 +822,7 @@ impl Pipeline {
                 verdict
             };
         }
-        // Someone was compared, so this was an attempt however it ended. Otherwise a print could be
-        // tried any number of times by cancelling, or taking it away, just before it fails.
-        Ok(match verdict {
-            Ok(v @ (Verdict::Match | Verdict::NoMatch | Verdict::Suspicious { .. })) => v,
-            _ if stopped => Verdict::Suspicious {
-                reason: "stopped halfway".into(),
-            },
-            Ok(Verdict::Inconclusive { reason }) => Verdict::Suspicious { reason },
-            Err(e) => Verdict::Suspicious {
-                reason: e.to_string(),
-            },
-        })
+        Ok(settled(verdict, stopped))
     }
 
     fn run_check(
@@ -845,8 +838,13 @@ impl Pipeline {
         let color = template
             .color
             .as_ref()
-            .filter(|_| self.config.liveness != Liveness::Passive);
-        if let Some(color) = color.filter(|_| !self.recently_dark()) {
+            .filter(|_| ask.color_only || self.config.liveness != Liveness::Passive);
+        if ask.color_only && color.is_none() {
+            return Ok(Verdict::Inconclusive {
+                reason: NOT_IN_COLOR.into(),
+            });
+        }
+        if let Some(color) = color.filter(|_| ask.color_only || !self.recently_dark()) {
             let mut stream = self.open(camera, template, ask)?;
             let recognized = self.recognize(&mut stream, template, deadline(), trace, watch)?;
             trace.ended_at = stream.time();
@@ -858,7 +856,12 @@ impl Pipeline {
             match self.look(camera, template, color, &recognized.face, ask, trace, watch) {
                 Look::Convincing if !always_turn => return Ok(Verdict::Match),
                 Look::Stranger => return Ok(Verdict::NoMatch),
-                Look::Doubtful(reason) if always_turn => {
+                Look::Blind(_) if ask.color_only => {
+                    return Ok(Verdict::Inconclusive {
+                        reason: NOT_IN_COLOR.into(),
+                    });
+                }
+                Look::Doubtful(reason) if always_turn || ask.color_only => {
                     return Ok(Verdict::Suspicious {
                         reason: reason.into(),
                     });
@@ -1404,6 +1407,7 @@ impl Pipeline {
     ) -> Option<(Vec<(String, Vec<Vec<f32>>)>, Detection)> {
         let ask = Ask {
             always_turn: false,
+            color_only: false,
             halt,
         };
         let largest = |faces: Vec<Detection>| {
@@ -1541,9 +1545,43 @@ pub fn best_similarity(e: &[f32], gallery: &[Vec<f32>]) -> f32 {
     }
 }
 
+/// What a check amounts to in which someone was compared. That was an attempt however it ended. Otherwise a
+/// print could be tried any number of times by cancelling, or taking it away, just before it fails. Being
+/// recognized where it is too dark for color is not a failure: the face did match, and nothing unlocks.
+fn settled(verdict: Result<Verdict>, stopped: bool) -> Verdict {
+    match verdict {
+        Ok(v @ (Verdict::Match | Verdict::NoMatch | Verdict::Suspicious { .. })) => v,
+        _ if stopped => Verdict::Suspicious {
+            reason: "stopped halfway".into(),
+        },
+        Ok(Verdict::Inconclusive { reason }) if reason == NOT_IN_COLOR => {
+            Verdict::Inconclusive { reason }
+        }
+        Ok(Verdict::Inconclusive { reason }) => Verdict::Suspicious { reason },
+        Err(e) => Verdict::Suspicious {
+            reason: e.to_string(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_dark_is_no_failure_once_someone_was_compared() {
+        let unsure = |reason: &str| {
+            Ok(Verdict::Inconclusive {
+                reason: reason.into(),
+            })
+        };
+        let failed = |v| matches!(v, Verdict::Suspicious { .. });
+        assert!(!failed(settled(unsure(NOT_IN_COLOR), false)));
+        assert!(failed(settled(unsure(NOT_IN_COLOR), true)));
+        assert!(failed(settled(unsure("lost sight of your face"), false)));
+        assert!(failed(settled(Err(Error::Stopped), false)));
+        assert!(matches!(settled(Ok(Verdict::Match), true), Verdict::Match));
+    }
 
     #[test]
     fn best_similarity_averages_top_two() {

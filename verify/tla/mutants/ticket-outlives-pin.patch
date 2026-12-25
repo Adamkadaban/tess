@@ -1,0 +1,8 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -463,5 +463,4 @@ impl Engine {
+                 self.passwords.remove(&uid);
+                 // Earned with the PIN that is gone. The next one is a first PIN, and needs the password.
+-                self.tickets.revoke(uid);
+                 self.typed_for_polkit.remove(&uid);
+                 for cancelled in self.enrolling.get(&uid).into_iter().flatten() {

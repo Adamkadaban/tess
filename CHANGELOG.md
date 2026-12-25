@@ -2,6 +2,23 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.6.0 (2026-12-24)
+
+- Pick face, PIN or password at the lock screen, or just start typing.
+- No Enter needed for the PIN there, unless you got it wrong 3 times.
+- The camera stops when you type, or pick PIN or password.
+- Press Enter to try face again.
+- If you lock the screen yourself, face waits for a key press or click. Moving the mouse is not enough.
+- New setting: Always Check in Color. Harder to fool, but won't work in the dark.
+- Use at least 4 digits for a PIN. 6 or more is better.
+- If several people have a PIN, one of them can no longer use up the tries of the others.
+- The camera only looks for you while your session is on screen.
+- The PIN stops working if someone makes the TPM allow more guesses.
+- Many small fixes from security reviews and formal checks. See `verify`.
+- A dark room no longer uses up face tries.
+- With a fingerprint reader set up for `sudo`, the reader goes first and Tess second.
+- After updating, set up your PIN and face again.
+
 ## 0.5.1 (2026-12-24)
 
 - Setting up a face shows the camera picture and which way to turn again. In 0.5.0 the window stayed empty.
