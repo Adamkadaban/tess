@@ -32,6 +32,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.7.1" date="2026-12-25">
+      <description>
+        <p>The lock screen starts with what you unlocked with last.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-12-25">
       <description>
         <p>You sign in with your password after a restart, which opens your saved passwords too. PIN and face are faster.</p>

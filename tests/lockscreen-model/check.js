@@ -18,6 +18,8 @@ const PARTS = {
         {start: ['space', 'open', 'ask:own', 'face:looks'], depth: 5}),
     // Everything tessd and PAM may say, to someone who types a password and whose tessd was not there before.
     answers: () => explore({...everything, known: 'none', usual: 'password'}, {depth: 5}),
+    // Someone who used the PIN last.
+    'pin-last': () => explore({face: false}, {depth: 6}),
     // Locking on purpose, by itself and by going to sleep, waking up, and notifications.
     shield: () => explore({locked: null, session: true, asks: ['own'], answers: ['ready', 'none']}, {depth: 6}),
     // After two wrong PINs.

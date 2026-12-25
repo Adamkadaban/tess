@@ -131,7 +131,8 @@ Face is a **re-authentication convenience**, not a credential:
   for the next few seconds. Otherwise it could unlock halfway through a PIN, and the rest would go to whatever window is
   behind the lock screen. Picking PIN or password stops it too.
 - After someone locked the screen on purpose, or the computer slept, face waits for a key press, a click or a swipe. The
-  mouse alone, or a charger, does not start it. A screen that locked itself starts it as soon as someone wakes it.
+  mouse alone, or a charger, does not start it. A screen that locked itself starts it as soon as
+  someone wakes it. Face only starts by itself if it also unlocked the last time.
 - It is only offered at the lock screen, through its own PAM service, which GNOME runs next to the one
   asking for the PIN. That service cannot open a session. Any program running as the user can call `sudo` or trigger
   polkit, and the user's face would approve that while they simply sit there. Windows asks for a

@@ -29,7 +29,16 @@ locked() { [[ "$(hint)" == yes ]]; }
 unlocks_within() { for _ in $(seq $(($1 * 10))); do [[ "$(hint)" == no ]] && return 0; sleep 0.1; done; return 1; }
 stays_locked() { sleep "$1"; locked; }
 # Locking twice would take the keyboard away from a prompt that is already open.
-lock() { locked && return; sudo loginctl lock-session "$(session)"; for _ in $(seq 50); do locked && break; sleep 0.1; done; sleep 2; }
+lock_now() { locked && return; sudo loginctl lock-session "$(session)"; for _ in $(seq 50); do locked && break; sleep 0.1; done; sleep 2; }
+# The prompt starts with what unlocked last. Most of this is about face, so make that the last one.
+LAST="/home/$U/.local/state/tess/last-unlock.json"
+lock() {
+  if ! locked && sudo grep -q '"face":false' "$LAST" 2>/dev/null; then
+    sudo sed -i 's/"face":false/"face":true/' "$LAST"
+    in_session gnome-extensions disable "$EXT"; in_session gnome-extensions enable "$EXT"; sleep 1
+  fi
+  lock_now
+}
 pin_unlock() { locked || return 0; desk key esc; sleep 1; desk type "$PIN"; unlocks_within 8; }
 since() { sudo journalctl -u tessd --since "@$1" --no-pager; }
 # At the greeter with one user in the list, Enter picks that user.
@@ -172,6 +181,26 @@ cam other; lock; desk key space; sleep 22; shot not-recognized
 check "it gave up" locked
 cam me_still; desk key enter
 check "Enter makes it look again" unlocks_within 8
+
+say "starting with what unlocked last"
+no_face_since() { ! since "$1" | grep -q "op=face "; }
+cam other; lock; desk key space; sleep 1; desk type "$PIN"
+check "the PIN unlocks" unlocks_within 5
+cam me_still; T=$(date +%s); lock_now; desk key space
+check "then the camera stays off the next time" stays_locked 7
+check "and was not even asked" no_face_since "$T"
+shot last-pin; desk key left
+check "face unlocks once it is chosen" unlocks_within 8
+lock_now; desk key space
+check "and then by itself again" unlocks_within 8
+cam other; lock_now; desk key space; sleep 1; desk type "$PIN"
+check "the PIN unlocks" unlocks_within 5
+sudo loginctl terminate-user "$U"; sleep 3; must greet "$PW"
+cam me_still; T=$(date +%s); lock_now; desk key space; sleep 2; shot last-pin-later
+check "signing out does not change that" stays_locked 6
+check "nor does the password at the login screen" no_face_since "$T"
+desk type "$PIN"
+check "the PIN unlocks right away" unlocks_within 5
 
 say "typing right away"
 cam me_still; lock; T=$(date +%s); desk key 4 8

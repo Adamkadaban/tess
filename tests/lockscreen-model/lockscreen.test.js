@@ -4,8 +4,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {explore, run} from './explore.js';
-import {AuthPromptStatus, SERVICE, STATUS} from './room.js';
+import {AuthPromptStatus, LAST, SERVICE, STATUS} from './room.js';
 import {world} from './gi.js';
+import {extensionModule} from './loader.js';
 
 async function after(events, config = {}) {
     const room = await run(config, events.trim().split(/\s+/));
@@ -219,6 +220,51 @@ holds('face unlocks', 'space open face:looks face:wins', {}, ({room}) => assert.
 holds('typing stops face', 'space open face:looks 1 face_cancel:0:ok', {},
     ({room}) => assert.equal(room.face.cancelled, true));
 
+// Locks the screen again after an unlock, and opens the prompt.
+async function next(room, ...events) {
+    while (!room.shield._isLocked || world.timers.length)
+        await room._gnomeTimer();
+    for (const event of ['space', 'open', ...events])
+        await room.apply(event);
+    assert.deepEqual(room.notes, []);
+    return [room.ways._way, !!room.face];
+}
+const kept = () => JSON.parse(world.files.get(LAST));
+holds('after a PIN, the next prompt starts with it, and the camera stays off',
+    'space open ask:own paste ways:200 accept idle', {session: true}, async ({room}) => {
+        assert.deepEqual(kept(), {face: false, typed: 'pin'});
+        assert.deepEqual(await next(room), ['pin', false]);
+        await room.apply('face');
+        for (const answer of ['face_cancel:0:ok', 'face_resume:0:ok']) {
+            if (room.enabled().includes(answer))
+                await room.apply(answer);
+        }
+        assert.equal(!!room.face, true);
+    });
+holds('after a password too', 'space open ask:own a enter accept idle', {session: true}, async ({room}) => {
+    assert.deepEqual(kept(), {face: false, typed: 'password'});
+    assert.deepEqual(await next(room), ['password', false]);
+});
+holds('but not after one that was needed because face was off', 'space open ask:own status:0:noFace paste ways:200 accept',
+    {answers: ['noFace']}, () => assert.deepEqual(kept(), {face: true, typed: 'pin'}));
+holds('after face, the next prompt starts with it', 'space open face face_resume:0:ok face:looks face:wins idle',
+    {session: true, face: false}, async ({room}) => {
+        assert.deepEqual(kept(), {face: true, typed: 'pin'});
+        assert.deepEqual(await next(room), ['face', true]);
+    });
+holds('after a PIN, waking the screen does not open the prompt', 'active', {face: false}, ({room, asked}) => {
+    assert.equal(room.prompt, null);
+    assert.deepEqual(asked, []);
+});
+test('without a file, or with a damaged one, it starts with face', async () => {
+    const {recall, startsWithFace} = await extensionModule('ways.js');
+    for (const text of [null, '', '{', '7', 'null', '{"face": 0, "typed": 5}']) {
+        text === null ? world.files.delete(LAST) : world.files.set(LAST, text);
+        recall();
+        assert.equal(startsWithFace(), true);
+    }
+});
+
 test('all sequences of 2 or 3 events, from several beginnings', async () => {
     const everything = {answers: Object.keys(STATUS), asks: ['own', 'password', 'code', 'name'], info: true};
     for (const [config, start, depth] of [
@@ -231,6 +277,7 @@ test('all sequences of 2 or 3 events, from several beginnings', async () => {
         [{session: true}, 'space open', 2],
         [{session: true}, 'space open face:looks face:ends sleep', 1],
         [{locked: 'lock'}, 'active', 2],
+        [{face: false}, 'space open ask:own', 2],
         [{session: true, locked: null}, '', 3],
     ]) {
         const {found} = await explore(config, {depth, start: start.split(' ').filter(Boolean), stop: true});

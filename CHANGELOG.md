@@ -2,6 +2,11 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.7.1 (2026-12-25)
+
+- The lock screen starts with what you unlocked with last, also after signing out. If that was your PIN, the camera stays off
+  until you pick Face.
+
 ## 0.7.0 (2026-12-25)
 
 - After a restart or logging out, you sign in with your password as usual. That opens your saved passwords too. The PIN and

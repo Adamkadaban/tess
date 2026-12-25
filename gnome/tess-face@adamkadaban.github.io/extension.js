@@ -15,7 +15,7 @@ import * as GdmUtil from 'resource:///org/gnome/shell/gdm/util.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {SERVICE, Ways, ask, remember} from './ways.js';
+import {SERVICE, Ways, ask, recall, remember, startsWithFace} from './ways.js';
 
 // How often to look each time the prompt opens, so that the camera does not stay on for nobody.
 const ROUNDS = 3;
@@ -41,6 +41,7 @@ export default class TessFaceExtension extends Extension {
         const icon = Gio.icon_new_for_string(`${this.path}/face-symbolic.svg`);
         this._injections = new InjectionManager();
         this._live = new Set();
+        recall();
         this._patchPrompt(icon);
         this._patchVerifier();
         this._patchShield();
@@ -106,11 +107,6 @@ export default class TessFaceExtension extends Extension {
             if (service === GdmUtil.PASSWORD_SERVICE_NAME)
                 safely(this, ways => ways.failed());
         });
-
-        override('_onVerificationComplete', complete => function (...args) {
-            safely(this, ways => ways.succeeded());
-            complete.apply(this, args);
-        });
     }
 
     _patchVerifier() {
@@ -160,6 +156,15 @@ export default class TessFaceExtension extends Extension {
                     }
                 }).catch(logError);
             };
+        });
+
+        override('_onVerificationComplete', complete => function (client, service) {
+            try {
+                this.tessWays?.succeeded(service);
+            } catch (e) {
+                logError(e);
+            }
+            complete.call(this, client, service);
         });
 
         override('_onInfo', handle => function (client, service, text) {
@@ -221,8 +226,9 @@ export default class TessFaceExtension extends Extension {
         });
     }
 
-    // Whoever wakes a screen that locked itself wants in, so open the prompt right away if face may do the rest.
-    // Whoever locked it on purpose, or closed the lid, may be leaving. Then face waits for a key, a click or a swipe.
+    // Whoever wakes a screen that locked itself wants in, so open the prompt right away if face did the rest the last time
+    // and may do it again. Whoever locked it on purpose, or closed the lid, may be leaving. Then face waits for a key, a click
+    // or a swipe.
     _patchShield() {
         const shield = Object.getPrototypeOf(Main.screenShield);
         let byNotification = false;
@@ -277,7 +283,7 @@ export default class TessFaceExtension extends Extension {
 
         override('_onUserBecameActive', activate => function () {
             activate.call(this);
-            if (!this._isLocked || !this._tessByItself || byNotification)
+            if (!this._isLocked || !this._tessByItself || byNotification || !startsWithFace())
                 return;
             ask('status').then(status => {
                 // An open prompt has asked itself.

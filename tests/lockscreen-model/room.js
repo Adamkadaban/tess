@@ -14,7 +14,7 @@ const {UnlockDialog} = await gnomeModule('ui/unlockDialog.js');
 const {ScreenShield} = await gnomeModule('ui/screenShield.js');
 await gnomeModule('ui/main.js');
 const {default: TessFace} = await extensionModule('extension.js');
-const {Ways, remember, SERVICE} = await extensionModule('ways.js');
+const {Ways, remember, startsWithFace, SERVICE} = await extensionModule('ways.js');
 
 export {SERVICE};
 const PASSWORD = 'gdm-password';
@@ -25,6 +25,7 @@ const QUESTIONS = {
     code: ['Verification code: ', true],
     name: ['Login name: ', false],
 };
+export const LAST = '/state/tess/last-unlock.json';
 export const GRACE = 200;
 const PAUSE = 1800;
 
@@ -91,10 +92,10 @@ around(Ways.prototype, 'sent', sent => function () {
         room.countedPins++;
     return sent.call(this);
 });
-around(Ways.prototype, 'succeeded', succeeded => function () {
+around(Ways.prototype, 'succeeded', succeeded => function (service) {
     if (room)
         room.countedPins = 0;
-    return succeeded.call(this);
+    return succeeded.call(this, service);
 });
 
 // The steps of one prompt, for verify/lockscreen.py: what a function of ways.js, or GNOME's question, found and left.
@@ -193,11 +194,11 @@ const GNOMES_OWN = /reading '(connectObject'\)\s+at ShellUserVerifier._connectSi
 const drain = () => new Promise(setImmediate);
 
 export class Room {
-    // known: what tessd said before. usual: what was typed last. locked: how it got locked, or null.
+    // known: what tessd said before. face: whether that unlocked last. usual: what was typed last. locked: how it got locked, or null.
     // answers: what tessd may say. faceStarts: whether GDM can start the face service. asks: PAM's questions.
     constructor(config) {
         this.config = {
-            known: 'ready', usual: 'pin', locked: 'idle', answers: ['ready', 'noPin', 'none'], faceStarts: true,
+            known: 'ready', face: true, usual: 'pin', locked: 'idle', answers: ['ready', 'noPin', 'none'], faceStarts: true,
             asks: ['own', 'code'], session: false, info: false, lost: false, rebase: false, ...config,
         };
     }
@@ -237,7 +238,8 @@ export class Room {
         Object.assign(sessionMode, {currentMode: 'user', unlockDialog: UnlockDialog, changed: null});
         this.shield = new ScreenShield();
         Main.useShield(this.shield);
-        Ways.prototype.succeeded.call({_active: true, _tried: this.config.usual, _can: () => true});
+        Ways.prototype.succeeded.call({}); // Forgets the wrong PINs of the room before.
+        world.files.set(LAST, JSON.stringify({face: this.config.face, typed: this.config.usual}));
         remember(STATUS[this.config.known]);
         this.length = STATUS[this.config.known]?.pin_length ?? null;
         this.extension = new TessFace({path: EXTENSION});
@@ -857,5 +859,5 @@ function moduleState() {
         _can: way => way === 'pin',
     });
     probe._apply();
-    return [probe._shown, seen, buttons.face.visible, probe._toType()];
+    return [probe._shown, seen, buttons.face.visible, probe._toType(), startsWithFace()];
 }

@@ -25,8 +25,9 @@ const RING = 184;
 
 // What tessd said last, if a PIN is set up, so that a new prompt looks right at once.
 let known = null;
-// What this person typed last to unlock.
-let usual = 'pin';
+// How this person unlocked last: whether with their face, and what they typed the last time they did. Kept in a file, so that
+// it is still known after signing out.
+let last = {face: true, typed: 'pin'};
 // PINs sent since the screen was last unlocked. Each counts as wrong until then, because whoever closes the prompt early
 // never hears that it was.
 let wrongPins = 0;
@@ -34,6 +35,37 @@ let wrongPins = 0;
 export function remember(status) {
     known = status?.result === 'status' && status.enrolled ? status : null;
 }
+
+const lastFile = () => GLib.build_filenamev([GLib.get_user_state_dir(), 'tess', 'last-unlock.json']);
+
+export function recall() {
+    last = {face: true, typed: 'pin'};
+    try {
+        const {face, typed} = JSON.parse(new TextDecoder().decode(GLib.file_get_contents(lastFile())[1]));
+        last = {face: face !== false, typed: typed === 'password' ? 'password' : 'pin'};
+    } catch {
+        // There is none yet, or it is damaged.
+    }
+}
+
+function keep(change) {
+    const now = {...last, ...change};
+    if (now.face === last.face && now.typed === last.typed)
+        return;
+    last = now;
+    const file = Gio.File.new_for_path(lastFile());
+    GLib.mkdir_with_parents(GLib.path_get_dirname(lastFile()), 0o700);
+    file.replace_contents_bytes_async(new GLib.Bytes(new TextEncoder().encode(JSON.stringify(last))), null, false,
+        Gio.FileCreateFlags.PRIVATE, null, (_, result) => {
+            try {
+                file.replace_contents_finish(result);
+            } catch (e) {
+                logError(e);
+            }
+        });
+}
+
+export const startsWithFace = () => last.face;
 
 // One request to tessd. Resolves to its answer, or to null if there is none.
 export function ask(op) {
@@ -117,8 +149,10 @@ export class Ways {
         this.foreign = false;
         // PAM asks for the PIN. Only that question gets a PIN without Enter.
         this._pinAsked = false;
-        // Whoever typed something in this prompt, or chose to, does not want face to start by itself.
+        // Whoever typed something in this prompt, chose to, or did so last time, does not want face to start by itself.
         this.touched = false;
+        // Someone typed or chose in this prompt, so nothing else is chosen for them.
+        this._picked = false;
         this._timer = 0;
 
         this._note = new St.Label({
@@ -225,7 +259,8 @@ export class Ways {
         this._tried = null;
         this.foreign = false;
         this._pinAsked = false;
-        this.touched = this.typed;
+        this.touched = this.typed || !last.face;
+        this._picked = false;
         this.say('');
         this._addRing();
         this._apply();
@@ -251,7 +286,7 @@ export class Ways {
             this._allow('pin', known.boot_state_ok && known.pin_available && known.pin_length > 0);
             if (this._way === null)
                 this.choose(this._first());
-            else if (!this._can(this._way))
+            else if (!this._can(this._way) || !this._picked && this._way === 'password' && this._toType() === 'pin')
                 this.choose(this._toType());
             if (known.face_enrolled && !known.face_ready && known.face_note && this._note.text === '')
                 this.say(known.face_note);
@@ -266,7 +301,7 @@ export class Ways {
     }
 
     _toType() {
-        return this._can('pin') && usual === 'pin' ? 'pin' : 'password';
+        return this._can('pin') && last.typed === 'pin' ? 'pin' : 'password';
     }
 
     choose(way) {
@@ -337,13 +372,13 @@ export class Ways {
         const {text} = entry;
         if (text === '')
             return;
-        this.touched = true;
+        this.touched = this._picked = true;
         // The rest of a PIN must not end up in a window behind the lock screen.
         this._verifier.tessStop?.();
         if (!this._active)
             return;
         if (this._way === 'face')
-            this.choose(/^\d+$/.test(text) && usual === 'pin' && this._can('pin') ? 'pin' : 'password');
+            this.choose(/^\d+$/.test(text) ? this._toType() : 'password');
         if (this._way === 'pin' && (/\D/.test(text) || text.length > known.pin_length))
             this.choose('password');
         this.say(this._hint);
@@ -400,6 +435,7 @@ export class Ways {
     // The user chose. PIN or password stops face, just as typing does.
     _pick(way) {
         this.choose(way);
+        this._picked = true;
         this.touched = way !== 'face';
         if (way === 'face')
             this._lookAgain();
@@ -429,11 +465,17 @@ export class Ways {
         }).catch(logError);
     }
 
-    succeeded() {
+    succeeded(service) {
         wrongPins = 0;
-        // A password that was needed because the PIN is off for now does not say what they like.
-        if (this._active && (this._tried === 'pin' || this._tried && this._can('pin')))
-            usual = this._tried;
+        if (service === SERVICE) {
+            keep({face: true});
+        } else if (this._active && this._tried) {
+            // What was needed because the other is off for now does not say what they like.
+            keep({
+                face: last.face && !this._can('face'),
+                typed: this._tried === 'pin' || this._can('pin') ? this._tried : last.typed,
+            });
+        }
     }
 
     // The camera

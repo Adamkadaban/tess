@@ -14,7 +14,7 @@ trap '[[ -n "$PASSED" ]] && echo "lock screen: all checks passed" || echo "lock 
 echo "== tests"
 node --test --test-reporter=dot "$MODEL/lockscreen.test.js"
 echo "== all short sequences, and long random ones"
-printf "%s\n" prompt shield asked answers wrong-pins unheard-pins no-face-service plain long-prompt long-shield |
+printf "%s\n" prompt pin-last shield asked answers wrong-pins unheard-pins no-face-service plain long-prompt long-shield |
   xargs -P 2 -I {} node "$MODEL/check.js" {}
 echo "== proof"
 python3 verify/lockscreen.py "$OUT"/*.json

@@ -16,6 +16,7 @@ export const world = {
     problems: [],
     spoken: [], // by the screen reader
     gdm: null,
+    files: new Map(),
     origin: '',
     problem(kind, detail) {
         this.problems.push({kind, detail: String(detail?.stack ?? detail)});
@@ -205,6 +206,20 @@ export const GLib = {
         return at >= 0;
     },
     get_user_name: () => 'me',
+    get_user_state_dir: () => '/state',
+    build_filenamev: parts => parts.join('/'),
+    path_get_dirname: path => path.slice(0, path.lastIndexOf('/')),
+    mkdir_with_parents: () => 0,
+    file_get_contents(path) {
+        if (!world.files.has(path))
+            throw new GLibError('file', 4, `${path} does not exist`);
+        return [true, new TextEncoder().encode(world.files.get(path))];
+    },
+    Bytes: class {
+        constructor(data) {
+            this.data = data;
+        }
+    },
     get_monotonic_time: () => world.now * 1000,
     dgettext: (domain, text) => text,
     unichar_isgraph: c => /[^\s]/u.test(c),
@@ -281,6 +296,16 @@ export const Gio = {
     SocketClient,
     DataInputStream,
     UnixSocketAddress: {new: path => ({path})},
+    FileCreateFlags: {PRIVATE: 1},
+    File: {
+        new_for_path: path => ({
+            replace_contents_bytes_async({data}, ...args) {
+                world.files.set(path, new TextDecoder().decode(data));
+                args.at(-1)(this, null);
+            },
+            replace_contents_finish: () => [true, ''],
+        }),
+    },
     icon_new_for_string: path => ({path}),
 };
 

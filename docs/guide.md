@@ -18,9 +18,9 @@ answer is good for five minutes. `tessctl` asks in the terminal.
 
 ## The lock screen
 
-Click **Face**, **PIN** or **Password**, use the arrow keys, or just start typing. Digits go to the PIN, unless you used
-your password last time. No Enter needed for the PIN, unless you got it wrong 3 times. The camera stops when you type, or
-pick PIN or Password.
+The lock screen starts with whatever you unlocked with last. To switch, click **Face**, **PIN** or **Password**, use the
+arrow keys, or just start typing. Digits go to the PIN, unless your password was the last thing you typed there. No Enter
+needed for the PIN, unless you got it wrong 3 times. The camera stops when you type, or pick PIN or Password.
 
 After too many wrong PINs, use your password for a while. `sudo` has one field for both, and needs Enter.
 
@@ -46,7 +46,7 @@ Your login password always signs you in and unlocks your saved passwords.
 Choose **Set Up Face** in Tess. The first time, it downloads the recognition models (68 MB).
 Then look straight at the camera and turn your head as it asks. No pictures are stored.
 
-If the screen locked itself, wake it and look at the camera. If you locked it, or the computer slept, press a key or click
+If the screen locked itself, and you used your face last time, wake it and look at the camera. If you locked it, or the computer slept, press a key or click
 first. Otherwise it could unlock while you walk away. Start typing to use the PIN instead.
 
 Face works after you signed in with your password. It asks for your PIN or password again after 72 hours, or after five
