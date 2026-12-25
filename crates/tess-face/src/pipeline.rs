@@ -242,6 +242,8 @@ pub struct Ask<'a> {
     pub always_turn: bool,
     /// Never accept a head turn instead of a look in color, for which it may be too dark.
     pub color_only: bool,
+    /// Be content with infrared. Faster, but a good infrared print can pass.
+    pub skip_color: bool,
     pub halt: &'a dyn Fn() -> Halt,
 }
 
@@ -835,10 +837,15 @@ impl Pipeline {
     ) -> Result<Verdict> {
         let deadline = || Instant::now() + Duration::from_millis(self.config.verify_deadline_ms);
         let always_turn = ask.always_turn || self.config.liveness == Liveness::Turn;
-        let color = template
-            .color
-            .as_ref()
-            .filter(|_| ask.color_only || self.config.liveness != Liveness::Passive);
+        if ask.skip_color && !always_turn {
+            let mut stream = self.open(camera, template, ask)?;
+            let recognized = self.recognize(&mut stream, template, deadline(), trace, watch)?;
+            trace.ended_at = stream.time();
+            return Ok(recognized.map_or_else(|verdict| verdict, |_| Verdict::Match));
+        }
+        let color = template.color.as_ref().filter(|_| {
+            ask.color_only || !ask.skip_color && self.config.liveness != Liveness::Passive
+        });
         if ask.color_only && color.is_none() {
             return Ok(Verdict::Inconclusive {
                 reason: NOT_IN_COLOR.into(),
@@ -1408,6 +1415,7 @@ impl Pipeline {
         let ask = Ask {
             always_turn: false,
             color_only: false,
+            skip_color: false,
             halt,
         };
         let largest = |faces: Vec<Detection>| {

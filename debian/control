@@ -12,8 +12,8 @@ Architecture: amd64 arm64
 Depends: ${shlibs:Depends}, ${misc:Depends}, curl, gir1.2-adw-1 (>= 1.6), gir1.2-gtk-4.0,
  libpam-runtime, pkexec, python3, python3-gi, tpm-udev
 Enhances: gnome-shell
-Description: sign in with a PIN checked by the TPM, unlock with your face
- Tess signs you in with a PIN. Your computer's TPM 2.0 security chip checks it
+Description: unlock with a PIN checked by the TPM, or with your face
+ Tess unlocks your computer with a PIN. Your computer's TPM 2.0 security chip checks it
  and limits wrong guesses. Your login password keeps working everywhere.
  .
  With an infrared camera, such as the Logitech Brio, the GNOME 48 lock screen

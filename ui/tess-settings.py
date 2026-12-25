@@ -58,10 +58,6 @@ def connected():
     return text is None or "pam_tess.so" in text
 
 
-def home_needs_password():
-    return any(module in (pam_text() or "") for module in ("pam_fscrypt", "pam_ecryptfs", "pam_mount"))
-
-
 def shell_extensions(method):
     try:
         return Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
@@ -412,20 +408,21 @@ class Window(Adw.ApplicationWindow):
 
         self.face = Adw.PreferencesGroup(title="Face")
         self.face_row = self.row(self.face, "", self.set_up_face)
-        self.turn = self.switch("always_turn", "Always Ask for a Head Turn", "Slower, but harder to fool.")
+        self.skip = self.switch("skip_color", "Skip Color Check", "Faster and works in the dark, but an infrared photo of you may fool it.", weaker=True)
         self.color = self.switch("color_only", "Always Check in Color", "Harder to fool, but won't work in the dark.")
+        self.turn = self.switch("always_turn", "Always Ask for a Head Turn", "Slower, but harder to fool.")
         self.remove = self.row(self.face, "Remove Face", self.remove_face, leads_on=False)
         page.add(self.face)
 
         end = Adw.PreferencesGroup()
-        self.row(end, "Turn Off PIN Sign-In", self.turn_off, "Also removes face unlock. Your password stays the same.")
+        self.row(end, "Turn Off PIN", self.turn_off, "Also removes face unlock. Your password stays the same.")
         page.add(end)
         return page
 
-    def switch(self, setting, title, subtitle):
-        """One that makes face harder to fool, so only switching it off needs approval."""
+    def switch(self, setting, title, subtitle, weaker=False):
+        """Whatever makes face easier to fool needs approval: switching it on if `weaker`, otherwise switching it off."""
         row = Adw.SwitchRow(title=title, subtitle=subtitle)
-        row.changed = row.connect("notify::active", lambda *_: self.on_switch(row, setting))
+        row.changed = row.connect("notify::active", lambda *_: self.on_switch(row, setting, weaker))
         self.face.add(row)
         return row
 
@@ -451,15 +448,10 @@ class Window(Adw.ApplicationWindow):
             return
         self.status = s
         if not s["enrolled"]:
-            if home_needs_password():
-                title = "Unlock your screen with a PIN"
-                text = "Use your password at login for your encrypted home folder, and your PIN to unlock the screen."
-            else:
-                title = "Sign in with a PIN"
-                text = "Use a PIN instead of your password. GNOME may still ask for your password to unlock the keyring."
+            text = "Use a PIN instead of your password. You still need your password after restarting or logging out."
             if s["face_available"] or s["face_models_missing"]:
                 text += "\n\nYou can also set up face unlock afterwards."
-            self.begin(title, text, "Set Up PIN", self.set_up_pin)
+            self.begin("Unlock with a PIN", text, "Set Up PIN", self.set_up_pin)
             self.banner.set_revealed(False)
             return
         self.stack.set_visible_child_name("settings")
@@ -469,7 +461,7 @@ class Window(Adw.ApplicationWindow):
             problem = "PIN stopped working, likely after a system update. Your password still works."
             button = "Set New PIN"
         elif not connected():
-            problem = f"PIN sign-in is off because PAM settings were edited. Reset with “sudo pam-auth-update {FORCE}”."
+            problem = f"Your PIN is off because PAM settings were edited. Reset with “sudo pam-auth-update {FORCE}”."
         self.banner.set_title(problem or "")
         self.banner.set_button_label(button)
         self.banner.set_revealed(problem is not None)
@@ -479,12 +471,10 @@ class Window(Adw.ApplicationWindow):
             pin = "Locked after too many wrong attempts. Use your password for now."
         elif not connected():
             pin = "Set up, but disabled in PAM."
-        elif home_needs_password():
-            pin = "On for screen unlock. Use your password at login."
         else:
-            pin = "On for sign-in and screen unlock."
+            pin = "On for screen unlock and password prompts."
         if works and s["tpm_resettable"]:
-            pin += " If your disk is not encrypted, a thief can reset the limit on wrong PINs."
+            pin += " If your disk is not encrypted, a thief could keep guessing your PIN."
         self.pin.set_description(pin)
         self.pin_row.set_title("Change PIN" if works else "Set New PIN")
         self.pin_row.set_subtitle("Use your password if you forgot it." if works else "")
@@ -498,7 +488,7 @@ class Window(Adw.ApplicationWindow):
             about = "Downloads 68\u00a0MB of face models"
         elif enrolled and not s["face_in_color"] and s["face_color_only"]:
             about = "Set up again with more light"
-        elif enrolled and not s["face_in_color"]:
+        elif enrolled and not s["face_in_color"] and not s["face_skip_color"]:
             about = "Head turn required (enrolled in low light)"
         else:
             about = ""
@@ -515,9 +505,11 @@ class Window(Adw.ApplicationWindow):
         else:
             face = "GNOME extension is off."
         self.face.set_description(face)
-        self.turn.set_visible(enrolled and s["face_in_color"])
-        self.color.set_visible(enrolled and (s["face_in_color"] or s["face_color_only"]))
+        self.skip.set_visible(enrolled)
+        self.turn.set_visible(enrolled and (s["face_in_color"] or s["face_skip_color"]))
+        self.color.set_visible(enrolled and s["face_in_color"] and not s["face_skip_color"] or s["face_color_only"])
         self.remove.set_visible(enrolled)
+        self.set_switch(self.skip, s["face_skip_color"])
         self.set_switch(self.turn, s["face_always_turn"])
         self.set_switch(self.color, s["face_color_only"])
 
@@ -581,8 +573,8 @@ class Window(Adw.ApplicationWindow):
         Call({"op": "turn_off", "user": USER}, lambda _: self.refresh())
 
     def turn_off(self):
-        self.confirm("Turn Off PIN Sign-In?", "This removes your PIN and face. You will sign in with your password.", "Turn Off",
-                     "turn_off", "PIN sign-in turned off")
+        self.confirm("Turn Off PIN?", "This removes your PIN and face. You will unlock with your password.", "Turn Off",
+                     "turn_off", "PIN turned off")
 
     def set_up_face(self):
         if self.status.get("face_models_missing"):
@@ -628,7 +620,7 @@ class Window(Adw.ApplicationWindow):
             row.set_active(on)
             row.handler_unblock(row.changed)
 
-    def on_switch(self, row, setting):
+    def on_switch(self, row, setting, weaker):
         on = row.get_active()
         if on == self.status.get(f"face_{setting}"):
             return
@@ -642,9 +634,9 @@ class Window(Adw.ApplicationWindow):
                 if answer["message"]:
                     self.toast(sentence(answer["message"]))
         row.set_sensitive(False)
-        if not on:
-            self.set_switch(row, True)  # Follows once that is approved.
-        (Call if on else Approved)({"op": "face_settings", "user": USER, setting: on}, answered)
+        if on == weaker:
+            self.set_switch(row, not on)  # Follows once that is approved.
+        (Approved if on == weaker else Call)({"op": "face_settings", "user": USER, setting: on}, answered)
 
 
 class App(Adw.Application):

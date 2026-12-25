@@ -151,7 +151,7 @@ What this does **not** settle:
 The FLIR anti-spoofing model stays enabled but scores synthetic prints and real faces alike, so
 nothing here shows that it helps.
 
-**Look in color** (the default, `liveness = "color"`). After recognizing you in infrared, tess switches
+**Look in color** (`liveness = "color"`, for users who turned off "Skip Color Check"). After recognizing you in infrared, tess switches
 to the color sensor for up to a second and a half and averages three pictures. To skip the head turn, the
 face must be where infrared saw it, look like you in color, and have the small color differences that
 skin, lips and eyes have. If anything is missing, the head turn is asked for instead, so a mistake here

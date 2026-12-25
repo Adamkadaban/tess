@@ -34,6 +34,12 @@ pub struct UserState {
     pub face_in_color: bool,
     pub face_always_turn: bool,
     pub face_color_only: bool,
+    #[serde(default = "yes")]
+    pub face_skip_color: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub struct Store {
@@ -76,7 +82,9 @@ impl Store {
                 if serde_json::from_slice::<Version>(&bytes)?.version != STATE_VERSION {
                     return Ok(None); // From another version of tess, so the PIN has to be set up again.
                 }
-                let state: UserState = serde_json::from_slice(&bytes)?;
+                let mut state: UserState = serde_json::from_slice(&bytes)?;
+                // From before there was a choice to skip it.
+                state.face_skip_color &= !state.face_color_only;
                 anyhow::ensure!(state.uid == uid, "state file uid mismatch");
                 Ok(Some(state))
             }
@@ -142,6 +150,7 @@ mod tests {
             face_in_color: false,
             face_always_turn: false,
             face_color_only: false,
+            face_skip_color: true,
         }
     }
 
@@ -157,6 +166,16 @@ mod tests {
         old["version"] = 3.into();
         fs::write(store.path(1001), old.to_string()).unwrap();
         assert!(store.load(1001, "alice").unwrap().is_none());
+
+        // Version 0.6.0 did not know `face_skip_color`.
+        for color_only in [true, false] {
+            let mut old = serde_json::to_value(state(1001, "alice")).unwrap();
+            old.as_object_mut().unwrap().remove("face_skip_color");
+            old["face_color_only"] = color_only.into();
+            fs::write(store.path(1001), old.to_string()).unwrap();
+            let loaded = store.load(1001, "alice").unwrap().unwrap();
+            assert_eq!(loaded.face_skip_color, !color_only);
+        }
 
         fs::write(store.path(1001), b"{").unwrap();
         assert!(store.load(1001, "alice").is_err());

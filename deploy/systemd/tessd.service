@@ -24,6 +24,8 @@ UMask=0077
 # Holds typed PINs and passwords for a moment: keep it out of swap and core dumps.
 LimitMEMLOCK=infinity
 LimitCORE=0
+# The TPM library frees what a PIN became without wiping it. Overwrite everything that is freed, at once.
+Environment=GLIBC_TUNABLES=glibc.malloc.perturb=165:glibc.malloc.tcache_count=0
 
 # Root only to own what it reads: /etc/shadow, /var/lib/tess and the devices.
 CapabilityBoundingSet=

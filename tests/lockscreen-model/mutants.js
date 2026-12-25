@@ -82,8 +82,8 @@ for (const [name, reason, file, ...changes] of MUTANTS) {
     // One that is not even JavaScript shows nothing.
     if (spawnSync(process.execPath, ['--input-type=module', '--check'], {input: text}).status !== 0)
         throw new Error(`"${name}" is not JavaScript`);
-    const {status, stdout} = spawnSync(process.execPath, ['--test', path.join(import.meta.dirname, 'lockscreen.test.js')],
-        {env: {...process.env, TESS_EXTENSION: dir}, encoding: 'utf8'});
+    const {status, stdout} = spawnSync(process.execPath, ['--test', '--test-reporter=tap', path.join(import.meta.dirname, 'lockscreen.test.js')],
+        {env: {...process.env, TESS_EXTENSION: dir}, encoding: 'utf8', maxBuffer: 2 ** 27});
     const caught = status !== 0 && reason.test(stdout);
     console.log(`${caught ? 'caught' : 'MISSED'}: ${name}`);
     if (!caught) {

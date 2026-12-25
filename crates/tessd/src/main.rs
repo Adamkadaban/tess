@@ -22,7 +22,7 @@ use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use nix::sys::socket::{MsgFlags, getsockopt, recv, sockopt::PeerCredentials};
@@ -35,6 +35,9 @@ use crate::system::{Computer, System as _};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const STATE_DIR: &str = "/var/lib/tess";
+
+/// How long the TPM stays ready for a PIN. Whoever takes longer waits a little more.
+const EXPECTED: Duration = Duration::from_secs(60);
 
 fn main() -> anyhow::Result<()> {
     harden::apply();
@@ -181,6 +184,14 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>, waiting: &Callers) -> a
         }
     };
     let op = op_name(&request);
+    let began = Instant::now();
+    let types_next = match &request {
+        Request::Status {
+            user,
+            service: Some(service),
+        } if peer.uid() == 0 => Some((user.clone(), service.clone())),
+        _ => None,
+    };
     let asks_for_camera = matches!(&request, Request::Status { service: None, .. });
     let mut out = stream.try_clone()?;
     let (step, face_policy) = {
@@ -237,12 +248,24 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>, waiting: &Callers) -> a
         }
     };
     eprintln!(
-        "tessd: uid={} pid={} op={op} -> {}",
+        "tessd: uid={} pid={} op={op} -> {} after {} ms",
         peer.uid(),
         peer.pid(),
-        outcome(&response)
+        outcome(&response),
+        began.elapsed().as_millis()
     );
     write_message(&mut stream, &response)?;
+    if let (Some((user, service)), Response::Status(status)) = (types_next, &response)
+        && status.pin_available
+    {
+        drop(stream);
+        let engine = || engine.lock().unwrap_or_else(|p| p.into_inner());
+        let ready = engine().expect_pin(&user, &service);
+        if ready {
+            std::thread::sleep(EXPECTED);
+            engine().stop_expecting();
+        }
+    }
     Ok(())
 }
 

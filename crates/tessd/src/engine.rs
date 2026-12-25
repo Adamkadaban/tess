@@ -30,6 +30,9 @@ const PIN_MAX: usize = 16;
 /// one that the typing was meant to stop.
 const TYPING: Duration = Duration::from_secs(4);
 
+/// PAM services that start a session, unless they unlock the one in front.
+const SIGN_IN: [&str; 6] = ["gdm-password", "greetd", "lightdm", "login", "lxdm", "sddm"];
+
 /// How long someone may take to authenticate for their first PIN.
 const PREPARED: Duration = Duration::from_secs(120);
 /// The PAM service of the authentication window.
@@ -142,6 +145,8 @@ pub struct Engine {
     /// By [`System::awake`].
     started: Duration,
     tpm: Option<Box<dyn Sealer>>,
+    /// How long the computer had slept in all when the TPM was last made ready for a PIN.
+    slept: Duration,
     face: Option<SharedFace>,
     face_policy: Option<FacePolicy>,
     /// Users who proved PIN or password since tessd started (i.e. this boot). Face is only
@@ -243,6 +248,7 @@ impl Engine {
             started: system.awake(),
             system,
             tpm: None,
+            slept: Duration::ZERO,
             face_policy: None,
             face: None,
             established: HashMap::new(),
@@ -408,7 +414,8 @@ impl Engine {
                 let uid = self.authorize(peer, &user, Access::RootOnly)?;
                 // The check may take long, and the typing was before it.
                 let typed = self.system.since_boot();
-                let answer = self.authenticate(uid, &user, &token)?;
+                let pin = !self.signs_in(uid, service.as_deref());
+                let answer = self.authenticate(uid, &user, &token, pin)?;
                 // Only for the app, not for whatever else asked for this just now.
                 if service.as_deref() == Some(POLKIT) && self.is_prepared(uid) {
                     self.typed_for_polkit.insert(uid, typed);
@@ -491,13 +498,15 @@ impl Engine {
                 user,
                 always_turn,
                 color_only,
+                skip_color,
                 proof,
             } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
                 let mut state = self.require_state(uid, &user)?;
                 // An unlocked session alone must not be enough to make face easier to fool.
                 let weaker = state.face_always_turn && always_turn == Some(false)
-                    || state.face_color_only && color_only == Some(false);
+                    || state.face_color_only && color_only == Some(false)
+                    || !state.face_skip_color && skip_color == Some(true);
                 if weaker {
                     let proof = proof
                         .ok_or_else(|| deny(DenyReason::NotAuthorized, "PIN or password needed"))?;
@@ -506,6 +515,13 @@ impl Engine {
                 }
                 state.face_always_turn = always_turn.unwrap_or(state.face_always_turn);
                 state.face_color_only = color_only.unwrap_or(state.face_color_only);
+                state.face_skip_color = skip_color.unwrap_or(state.face_skip_color);
+                // They exclude each other, and the one just chosen counts.
+                if color_only == Some(true) {
+                    state.face_skip_color = false;
+                } else if skip_color == Some(true) {
+                    state.face_color_only = false;
+                }
                 self.save(&state)?;
                 Ok(Response::Ok)
             }
@@ -573,6 +589,14 @@ impl Engine {
         if service.is_some() && (state.is_none() || !matches!(account, Account::Usable)) {
             return Ok(Status::default());
         }
+        // Asks for the password only, and must not wait for the TPM either.
+        if self.signs_in(uid, service) {
+            return Ok(Status {
+                enrolled: true,
+                boot_state_ok: true,
+                ..Status::default()
+            });
+        }
         let pcrs = state.as_ref().map_or_else(Vec::new, |s| s.pcrs.clone());
         // The first request after the computer slept can fail, because the TPM forgot what was loaded.
         let tpm = self
@@ -620,8 +644,44 @@ impl Engine {
             face_models_missing: false,
             face_always_turn: state.as_ref().is_some_and(|s| s.face_always_turn),
             face_color_only: state.as_ref().is_some_and(|s| s.face_color_only),
+            face_skip_color: state.as_ref().is_none_or(|s| s.face_skip_color),
             face_in_color: state.as_ref().is_some_and(|s| s.face_in_color),
         })
+    }
+
+    /// While someone types, get the TPM ready for their PIN. If so, [`Engine::stop_expecting`] has to follow.
+    pub fn expect_pin(&mut self, user: &str, service: &str) -> bool {
+        let Some(uid) = self.system.uid(user) else {
+            return false;
+        };
+        let Ok(Some(state)) = self.load(uid, user) else {
+            return false;
+        };
+        if self.signs_in(uid, Some(service)) || self.usable(user).is_err() {
+            return false;
+        }
+        // The TPM may have forgotten everything while the computer slept.
+        let slept = self.system.since_boot().saturating_sub(self.system.awake());
+        if slept.abs_diff(self.slept) > Duration::from_secs(1) {
+            self.slept = slept;
+            let _ = self.tpm_call(|t| {
+                t.forget();
+                Ok(())
+            });
+        }
+        for _ in 0..2 {
+            let ready = self.tpm_call(|t| t.prepare(&state.pin));
+            if ready.is_ok() || self.tpm.is_some() {
+                return ready.unwrap_or(false);
+            }
+        }
+        false
+    }
+
+    pub fn stop_expecting(&mut self) {
+        if let Some(tpm) = &mut self.tpm {
+            tpm.relax();
+        }
     }
 
     fn is_prepared(&self, uid: u32) -> bool {
@@ -658,7 +718,7 @@ impl Engine {
     fn prove(&mut self, uid: u32, user: &str, proof: &Proof) -> Result<(), Response> {
         self.usable(user)?;
         match proof {
-            Proof::Typed(token) => self.authenticate(uid, user, token).map(drop),
+            Proof::Typed(token) => self.authenticate(uid, user, token, true).map(drop),
             Proof::Ticket(ticket) if self.tickets.valid(uid, ticket, self.system.since_boot()) => {
                 Ok(())
             }
@@ -669,7 +729,20 @@ impl Engine {
         }
     }
 
-    fn authenticate(&mut self, uid: u32, user: &str, token: &str) -> Result<Response, Response> {
+    /// Whether `service` is about to start a session. That takes the password, which also opens the user's saved
+    /// passwords. The PIN is for the session that is then in front, also while it is locked.
+    fn signs_in(&self, uid: u32, service: Option<&str>) -> bool {
+        service.is_some_and(|s| SIGN_IN.contains(&s)) && !self.system.is_active(uid)
+    }
+
+    /// `pin` is whether a PIN is good enough here.
+    fn authenticate(
+        &mut self,
+        uid: u32,
+        user: &str,
+        token: &str,
+        pin: bool,
+    ) -> Result<Response, Response> {
         let state = self.load(uid, user)?;
         if state.is_none() && !self.is_prepared(uid) {
             return Err(deny(DenyReason::NotEnrolled, "no PIN is set up"));
@@ -682,9 +755,9 @@ impl Engine {
                 Some(locked) => vault::unlock_key(token, uid, locked).map_err(error)?,
                 None => None,
             },
-            Some(s) => Some(self.key_from_pin(uid, s, token)?),
+            Some(s) if pin => Some(self.key_from_pin(uid, s, token)?),
             None if is_password => None,
-            None => {
+            _ => {
                 return Err(deny(
                     DenyReason::WrongCredential,
                     "login password is incorrect",
@@ -740,6 +813,23 @@ impl Engine {
                 "incorrect PIN or password",
             ));
         }
+        let auth = auth_value("pin", uid, pin.as_bytes());
+        // The first request after the computer slept can fail, because the TPM forgot what was loaded.
+        let mut again = true;
+        loop {
+            let key = self.key_from_tpm(uid, state, &auth);
+            if self.tpm.is_some() || !std::mem::take(&mut again) {
+                return key;
+            }
+        }
+    }
+
+    fn key_from_tpm(
+        &mut self,
+        uid: u32,
+        state: &UserState,
+        auth: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, Response> {
         let lockout = self.tpm_call(|t| t.lockout_state())?;
         if !pin_attempt_allowed(&lockout) || self.used_their_share(uid, &lockout) {
             return Err(deny(
@@ -754,8 +844,7 @@ impl Engine {
                 "the PIN stopped working because the TPM allows more guesses now; set a new PIN",
             ));
         }
-        let auth = auth_value("pin", uid, pin.as_bytes());
-        let key = self.tpm_call(|t| t.unseal(&state.pin, &auth));
+        let key = self.tpm_call(|t| t.unseal(&state.pin, auth));
         let wrong = DenyReason::WrongCredential;
         if matches!(&key, Err(Response::Denied { reason, .. }) if *reason == wrong) {
             self.wrong_pins.add(uid, &lockout, self.system.awake());
@@ -876,6 +965,7 @@ impl Engine {
             face_in_color: before.as_ref().is_some_and(|s| s.face_in_color),
             face_always_turn: before.as_ref().is_some_and(|s| s.face_always_turn),
             face_color_only: before.as_ref().is_some_and(|s| s.face_color_only),
+            face_skip_color: before.as_ref().is_none_or(|s| s.face_skip_color),
             face: before.and_then(|s| s.face),
         })?;
         self.passwords.remove(&uid);
@@ -1017,6 +1107,7 @@ impl Engine {
                 strict: Strict {
                     always_turn: state.face_always_turn,
                     color_only: state.face_color_only,
+                    skip_color: state.face_skip_color,
                 },
             },
         })
@@ -1128,6 +1219,7 @@ mod tests {
             face_in_color: false,
             face_always_turn: false,
             face_color_only: false,
+            face_skip_color: true,
         };
         let refused = |engine: &mut Engine, pin| match engine.key_from_pin(1000, &state, pin) {
             Err(Response::Denied { reason, .. }) => {

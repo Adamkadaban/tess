@@ -5,7 +5,7 @@ claim here is backed by a test in `tests/` that runs against a real TPM (Azure T
 
 ## What is being protected
 
-**Signing in without the password.** A PIN is short, so on its own anyone could try them all. tess makes the TPM check
+**Unlocking without the password.** A PIN is short, so on its own anyone could try them all. tess makes the TPM check
 it, which works only on this computer and stops after a few wrong tries.
 
 tess never stores the login password, not even encrypted. In `/var/lib/tess`, readable only by root, it keeps:
@@ -15,7 +15,11 @@ tess never stores the login password, not even encrypted. In `/var/lib/tess`, re
 3. the face, if there is one, encrypted with a key derived from `K`
 
 `K` opens nothing but the face. The GNOME keyring, with the passwords that apps keep, stays encrypted with the login
-password. tess neither changes nor opens it, so after a PIN sign-in GNOME has to ask for the password.
+password. tess neither changes nor opens it.
+
+After a restart or logging out, only the password signs anyone in, which also opens the keyring. The PIN
+unlocks a session that is running, and works for `sudo` and the like. On a display manager that `tessd` does not know (it
+knows GDM, SDDM, LightDM, LXDM, greetd and the text console), the PIN signs in too.
 
 The first PIN needs the login password. The PIN is good for `sudo`, so otherwise any program running as the user could
 choose a PIN and become root with it. Replacing the PIN, adding a face or making face easier to fool needs the current PIN
@@ -73,8 +77,8 @@ replace disk encryption.** Without it, the thief can read everything else on the
 password without any limit, from `/etc/shadow`, the keyring, or the second item above. All three take the same
 guess. With LUKS, none of them can be read.
 
-**A thief who also knows the PIN**, and has the computer, can sign in and use `sudo`. They cannot learn the login password
-from tess or open the keyring with the PIN. Do not use a PIN that others see you type.
+**A thief who also knows the PIN** can unlock a computer that is on and locked, and use `sudo`. After a restart they need
+the password. They cannot learn it from tess, or open the keyring with the PIN. Do not use a PIN that others see you type.
 
 **An attacker who boots a different OS on the laptop.** If that changes PCR 7 (Secure Boot off,
 other keys), the TPM refuses to unseal at all. A different OS that boots under the same Secure Boot
@@ -111,7 +115,7 @@ without either.
 **Malware that already runs as the user** can read every saved password through the unlocked keyring, with or without tess.
 On its own it cannot choose a PIN, make `tessd` accept a weaker face setting or a new face, or get past the PIN after a restart.
 
-After a PIN sign-in, `pam_tess` clears the typed PIN from the PAM stack. Otherwise `pam_gnome_keyring` would take it for
+After a PIN, `pam_tess` clears the typed PIN from the PAM stack. Otherwise `pam_gnome_keyring` would take it for
 the password, and could protect a new keyring with nothing but the PIN.
 
 ## Face
@@ -140,14 +144,14 @@ Face is a **re-authentication convenience**, not a credential:
   Someone who has learned the camera's USB serial number can build a device that copies it. A camera
   without a serial number is only tied to its model and USB port.
 - In the mock evaluation about 1 in 375,000 attempts by another person was accepted, from 197 people.
-  When the color sensor sees the face well enough, it must not contradict that. Someone who darkens the room
-  or covers the color lens avoids this check and faces the head turn instead.
+  With the color check, when the color sensor sees the face well enough, it must not contradict that. Someone who darkens the
+  room or covers the color lens avoids this check and faces the head turn instead.
   See `docs/face-evaluation.md` for what that does and does not show. Close relatives are more likely
   to pass.
 - The models and all of this code are public, so an attacker can compute a disguise against them. Ones
   that cover a single part of the face rarely work. Glasses together with a mouth mask succeeded in
-  about a third of simulated cases, and a picture covering the whole face nearly always matches, which
-  leaves only the head turn in the way. **Do not enable face if someone with a photo of you, time, and
+  about a third of simulated cases, and a picture covering the whole face nearly always matches, which leaves only the head turn in the
+  way, if that is asked for. **Do not enable face if someone with a photo of you, time, and
   access to your locked computer is a threat you worry about.** The PIN, checked by the TPM, does not
   depend on any of this.
 - With Enhanced Sign-in Security, Windows Hello's face path runs inside VBS with a protected camera link.
@@ -155,15 +159,16 @@ Face is a **re-authentication convenience**, not a credential:
   On Linux the camera frames and the matcher run in ordinary root userspace.
 - Presentation attacks: a phone screen, a visible-light photo print, and an empty scene were
   rejected in 100% of evaluated sessions. A near-infrared print passes the single-view checks about
-  1 time in 10. It then has to look like the user in color too, where such prints are gray, or pass the
-  head turn, which it does only at a lucky angle or bent like a head. Someone who overprints one picture
-  for both infrared and color, or swaps two prints at the right moment, gets past the look in color.
-  "Always ask for a head turn" demands both, but in the dark only the head turn. An infrared video of someone
-  turning their head may pass that. Such videos fooled Windows Hello cameras in 2025 (Red Bleed, USENIX Security).
-  "Always check in color" refuses face in the dark instead. There is no depth sensor, so a determined attacker with a
-  good print or a mask may succeed.
+  1 time in 10. **That is enough to unlock, unless the user turns off "Skip Color Check".** It is on at first, because
+  the color check more than doubles the time that face takes. With the color check, a print also has to look like the user
+  in color, where such prints are gray, or pass the head turn, which it does only at a lucky angle or bent like a head.
+  Someone who overprints one picture for both infrared and color, or swaps two prints at the right moment, gets past the
+  look in color. "Always Ask for a Head Turn" demands the turn as well, but in the dark, or without the color check, only
+  that. An infrared video of someone turning their head may pass it. Such videos fooled Windows Hello cameras in 2025
+  (Red Bleed, USENIX Security). "Always Check in Color" refuses face in the dark instead. There is no depth sensor, so a
+  determined attacker with a good print or a mask may succeed.
 - Windows Hello has had the same gap: in 2017 an infrared print unlocked it (SYSS-2017-027), and since
-  April 2025 it requires the color camera to see a face as well.
+  April 2025 it requires the color camera to see a face as well. tess does so only with "Skip Color Check" off.
   This is why face is limited to re-authentication after a knowledge-factor sign-in.
 
 ## When something breaks

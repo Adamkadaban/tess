@@ -20,7 +20,7 @@ not() { ! "$@"; }
 as_user() {
   sudo -u "$U" env HOME="/home/$U" XDG_RUNTIME_DIR="$RUN" DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN/bus" "$@"
 }
-status_has() { sudo -u "$U" tessctl status --json | grep -q "$1"; }
+status_has() { grep -q "$1" <<<"$(sudo -u "$U" tessctl status --json)"; }
 
 da_counter() { printf '%d' "$(sudo tpm2_getcap properties-variable | awk '/TPM2_PT_LOCKOUT_COUNTER/{print $2}')"; }
 da_clear() { sudo tpm2_dictionarylockout --clear-lockout >/dev/null; }

@@ -13,6 +13,38 @@ t_pin_login() {
   check "the keyring stays locked, because it needs the password" keyring_locked
 }
 
+t_login_screen() {
+  say "the login screen takes the password, not the PIN"
+  local before; before="$(da_counter)"
+  gdm() { printf '%s\n' "$@" | sudo timeout 40 pamtester gdm-password "$U" authenticate 2>&1; }
+  leave_seat
+  check "it asks for the password only" bash -c "! grep -q PIN <<<\"$(gdm "$PW")\""
+  check "the PIN is refused" grep -qi fail <<<"$(gdm "$PIN" "$PIN")"
+  check "without asking the TPM" test "$(da_counter)" -eq "$before"
+  check "the password signs in" grep -q successfully <<<"$(gdm "$PW")"
+  take_seat
+  check "at the lock screen the PIN works" grep -q successfully <<<"$(gdm "$PIN")"
+}
+
+# tessd gets the TPM ready while someone types. None of this may cost a sign-in or a try.
+t_ready_ahead() {
+  say "the TPM is ready before the PIN is typed"
+  local before; before="$(da_counter)"
+  ask() { user_socket_call root "{\"op\":\"status\",\"user\":\"$U\",\"service\":\"sudo\"}" >/dev/null; sleep 0.3; }
+  type_in() { user_socket_call root "{\"op\":\"authenticate\",\"user\":\"$U\",\"token\":\"$1\",\"service\":\"sudo\"}"; }
+  ask; sudo tpm2_pcrextend 23:sha256="$(printf 'ab%.0s' {1..32})"
+  check "a PCR that does not matter changed while typing" grep -q authenticated <<<"$(type_in "$PIN")"
+  check "without asking first" grep -q authenticated <<<"$(type_in "$PIN")"
+  ask; ask
+  check "after asking twice" grep -q authenticated <<<"$(type_in "$PIN")"
+  check "150 times in a row" bash -c "$(declare -f ask type_in user_socket_call); U=$U; for i in \$(seq 150); do [[ \$((i % 3)) == 0 ]] || ask; type_in $PIN | grep -q authenticated || { echo \"stopped at \$i\"; exit 1; }; done"
+  check "no try was used" test "$(da_counter)" -eq "$before"
+  ask; type_in 000000 >/dev/null
+  check "a wrong PIN uses one" test "$(da_counter)" -eq "$((before + 1))"
+  check "and the right one still works" grep -q authenticated <<<"$(type_in "$PIN")"
+  da_clear
+}
+
 t_password_login() {
   say "password login opens the keyring, as without tess"
   start_keyring_locked
@@ -376,6 +408,8 @@ t_turn_off() {
 setup
 t_enroll
 t_pin_login
+t_login_screen
+t_ready_ahead
 t_password_login
 t_no_keyring_yet
 t_change_pin

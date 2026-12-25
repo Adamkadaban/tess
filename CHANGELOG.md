@@ -2,6 +2,14 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.7.0 (2026-12-25)
+
+- After a restart or logging out, you sign in with your password as usual. That opens your saved passwords too. The PIN and
+  face work once you are signed in.
+- The PIN is faster, because tess asks the TPM for less. The camera starts sooner too.
+- New setting: Skip Color Check. Face is faster and works in the dark, but is easier to fool with an infrared photo. It is on
+  unless you turn it off, also if you already use face. Always Check in Color stays on if you had it on.
+
 ## 0.6.0 (2026-12-24)
 
 - Pick face, PIN or password at the lock screen, or just start typing.

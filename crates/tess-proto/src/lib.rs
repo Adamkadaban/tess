@@ -90,13 +90,15 @@ pub enum Request {
         #[serde(default)]
         pictures: bool,
     },
-    /// What makes face harder to fool. Only switching something off needs a proof.
+    /// How hard face is to fool. Only making it easier needs a proof.
     FaceSettings {
         user: String,
         #[serde(default)]
         always_turn: Option<bool>,
         #[serde(default)]
         color_only: Option<bool>,
+        #[serde(default)]
+        skip_color: Option<bool>,
         #[serde(default)]
         proof: Option<Proof>,
     },
@@ -239,6 +241,9 @@ pub struct Status {
     /// Face never falls back to a head turn when it is too dark for color.
     #[serde(default)]
     pub face_color_only: bool,
+    /// Face is not checked in color, which is faster but easier to fool.
+    #[serde(default)]
+    pub face_skip_color: bool,
     /// The enrolled face can be checked in color, so that the head turn can often be skipped.
     #[serde(default)]
     pub face_in_color: bool,

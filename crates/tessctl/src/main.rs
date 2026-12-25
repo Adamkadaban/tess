@@ -61,6 +61,11 @@ enum FaceCmd {
         #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
         on: bool,
     },
+    /// Skip the color check. Faster, but easier to fool with an infrared photo.
+    SkipColor {
+        #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+        on: bool,
+    },
     /// Always check in color. Harder to fool, but won't work in the dark.
     ColorOnly {
         #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
@@ -150,7 +155,7 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::TurnOff => {
             expect_ok(call(&Request::TurnOff { user }, TIMEOUT)?)?;
-            println!("PIN sign-in is off. Your password is unchanged.");
+            println!("Your PIN is off. Your password is unchanged.");
             Ok(())
         }
         Cmd::Face {
@@ -189,29 +194,33 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Face {
             cmd: FaceCmd::AlwaysTurn { on },
-        } => face_setting(&input, user, Some(on), None, on),
+        } => face_setting(&input, user, [Some(on), None, None], on, !on),
         Cmd::Face {
             cmd: FaceCmd::ColorOnly { on },
-        } => face_setting(&input, user, None, Some(on), on),
+        } => face_setting(&input, user, [None, Some(on), None], on, !on),
+        Cmd::Face {
+            cmd: FaceCmd::SkipColor { on },
+        } => face_setting(&input, user, [None, None, Some(on)], on, on),
     }
 }
 
 fn face_setting(
     input: &Input,
     user: String,
-    always_turn: Option<bool>,
-    color_only: Option<bool>,
+    [always_turn, color_only, skip_color]: [Option<bool>; 3],
     on: bool,
+    weaker: bool,
 ) -> anyhow::Result<()> {
-    let proof = if on {
-        None
-    } else {
+    let proof = if weaker {
         Some(Proof::Typed(input.secret("PIN or login password: ")?))
+    } else {
+        None
     };
     let request = Request::FaceSettings {
         user,
         always_turn,
         color_only,
+        skip_color,
         proof,
     };
     expect_ok(call(&request, TIMEOUT)?)?;

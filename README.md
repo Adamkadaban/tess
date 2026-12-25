@@ -4,7 +4,7 @@
 
 # tess
 
-Sign in to Linux with a PIN. Unlock the screen with your face.
+Unlock Linux with a PIN or your face.
 
 [Install](#install) · [Guide](docs/guide.md) · [Security](docs/threat-model.md) · [Contributing](CONTRIBUTING.md)
 
@@ -12,8 +12,7 @@ Sign in to Linux with a PIN. Unlock the screen with your face.
 
 </div>
 
-- **PIN.** Works at the login screen, the lock screen, `sudo` and password dialogs. Your TPM checks it and
-  limits guessing.
+- **PIN.** Works at the lock screen, for `sudo` and in password dialogs. Your TPM checks it and limits guessing.
 - **Face.** Look at an infrared camera to unlock the GNOME lock screen.
 - **Pick one.** Use face, PIN or password at the lock screen. No Enter needed for the PIN.
 - **Your password always works**, even if the PIN, the TPM or tess itself breaks. tess does not store it.
@@ -31,9 +30,8 @@ sudo apt install ./tess_*_amd64.deb
 
 Sign out and back in, open **Tess**, and choose **Set Up PIN**. To uninstall, run `sudo apt remove tess`.
 
-GNOME only unlocks saved passwords (the login keyring) with your login password. If you sign in with a PIN, GNOME
-asks for your password when an app first needs it. To avoid this, sign in with your password once after rebooting,
-then use your PIN or face.
+After a restart or logging out, sign in with your password as usual. That also unlocks your saved passwords (the login
+keyring). From then on, use your PIN or face.
 
 <div align="center">
 <img src="docs/images/settings.png" width="460" alt="Tess with a PIN and face set up">
@@ -41,8 +39,8 @@ then use your PIN or face.
 
 ## Other desktops
 
-tess is made for GNOME. On [KDE Plasma 6](docs/guide.md#other-desktops) the PIN works at the login screen and for
-`sudo`, but not at the lock screen or for KWallet, and there is no face unlock. Other desktops and distributions
+tess is made for GNOME. On [KDE Plasma 6](docs/guide.md#other-desktops) the PIN works for `sudo`, but not at the lock
+screen, and there is no face unlock. Other desktops and distributions
 are untested.
 
 ## How safe is it?
@@ -50,9 +48,9 @@ are untested.
 Your PIN only works on your computer, and the TPM in it blocks repeated guesses. tess does not replace disk
 encryption, so use LUKS if your computer could get stolen.
 
-Face is weaker. In simulated tests, 3 of about 1.1 million attempts by strangers got in, and someone with a good
-infrared photo of you may be able to fool it. It is off until you set it up, never works right after a restart,
-and turns off after five failed tries.
+Face is weaker. In simulated tests, 3 of about 1.1 million attempts by strangers got in, and about 1 in 10 with a good
+infrared photo of you. Turn off **Skip Color Check** to make that much harder. Face is off until you set it up, never works
+right after a restart, and turns off after five failed tries.
 
 No outside audit has been done. See the [threat model](docs/threat-model.md) and
 [how face was tested](docs/face-evaluation.md). Please report problems [privately](SECURITY.md).

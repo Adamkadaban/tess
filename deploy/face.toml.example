@@ -7,7 +7,8 @@ camera = "v4l2:auto"
 # How to tell you from a picture of you. "color" also looks at your face through the camera's color
 # sensor, and asks for a slight head turn if it is too dark for that or the colors look wrong. "turn"
 # always asks for the head turn as well; people can choose that for themselves in the settings.
-# "passive" does neither: a good infrared print of you can pass.
+# "passive" does neither: a good infrared print of you can pass. The same goes for "color" as long as "Skip
+# Color Check" is on, which it is until someone turns it off for themselves.
 liveness = "color"
 
 # PAM services that may use face. Think before adding sudo or polkit-1: any program running as you

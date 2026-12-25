@@ -247,7 +247,8 @@ export class Ways {
         if (known) {
             this._buttons.face.visible = known.face_enrolled;
             this._allow('face', known.face_ready);
-            this._allow('pin', known.boot_state_ok && known.pin_available);
+            // tessd takes no PIN for a session that is not at the computer, and gives no length.
+            this._allow('pin', known.boot_state_ok && known.pin_available && known.pin_length > 0);
             if (this._way === null)
                 this.choose(this._first());
             else if (!this._can(this._way))

@@ -150,6 +150,7 @@ impl Session {
         let ask = Ask {
             always_turn: self.always_turn,
             color_only: false,
+            skip_color: false,
             halt: &halt,
         };
         let mut trace = Trace::default();

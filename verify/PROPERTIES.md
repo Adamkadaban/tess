@@ -29,6 +29,9 @@ is a change of what tess promises, so it needs a person to review it.
   TPM's allowed tries, if it allows 5 or more. The last of these tries is never used (P9). `tessd` counts them from
   its last start.
 
+- **P19 Signing in.** When a display manager or the text console asks and the user's session is
+  not in front, only the password counts, and nothing goes to the TPM. The tests check this, not the models.
+
 ## PAM module
 
 - **P10 Never open.** It returns success only after `tessd` answered that this user is authenticated. With `face_only`,

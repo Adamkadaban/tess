@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Tess
-GenericName=PIN and Face Sign-In
-Comment=Sign in with a PIN, and unlock the screen with your face
+GenericName=PIN and Face Unlock
+Comment=Unlock with a PIN or your face
 Exec=tess-settings
 Icon=io.github.adamkadaban.Tess
 Categories=GNOME;GTK;Settings;Security;

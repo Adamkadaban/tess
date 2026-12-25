@@ -1,4 +1,4 @@
-Name: tess: sign in with a PIN, unlock with your face
+Name: tess: unlock with a PIN or your face
 Default: yes
 Priority: 258
 Auth-Type: Primary

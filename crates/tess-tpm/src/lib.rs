@@ -115,6 +115,18 @@ impl LockoutState {
 pub struct Tpm {
     ctx: Context,
     primary: KeyHandle,
+    /// For reading what anyone may know. Around every command, the kernel loads and saves all that a connection
+    /// has in the TPM, which is slow on a real one. This connection has nothing there.
+    reads: Option<Context>,
+    ready: Option<Ready>,
+}
+
+/// All that comes before the PIN when unsealing, done ahead.
+struct Ready {
+    blob: SealedBlob,
+    object: ObjectHandle,
+    /// Good for one attempt.
+    session: Option<AuthSession>,
 }
 
 impl Tpm {
@@ -122,9 +134,25 @@ impl Tpm {
     pub fn open() -> Result<Self> {
         let conf = std::env::var(TCTI_ENV).unwrap_or_else(|_| DEFAULT_TCTI.to_string());
         let tcti = TctiNameConf::from_str(&conf).map_err(tpm_err("parse TCTI"))?;
+        // A software TPM takes one connection at a time.
+        let reads = match &tcti {
+            TctiNameConf::Device(_) => {
+                Some(Context::new(tcti.clone()).map_err(tpm_err("open context"))?)
+            }
+            _ => None,
+        };
         let mut ctx = Context::new(tcti).map_err(tpm_err("open context"))?;
         let primary = create_primary(&mut ctx)?;
-        Ok(Self { ctx, primary })
+        Ok(Self {
+            ctx,
+            primary,
+            reads,
+            ready: None,
+        })
+    }
+
+    fn reads(&mut self) -> &mut Context {
+        self.reads.as_mut().unwrap_or(&mut self.ctx)
     }
 
     pub fn primary_name(&mut self) -> Result<Vec<u8>> {
@@ -173,7 +201,7 @@ impl Tpm {
         for chunk in sorted.chunks(8) {
             let selection = pcr_selection(chunk)?;
             let (_, _, digests) = self
-                .ctx
+                .reads()
                 .execute_without_session(|ctx| ctx.pcr_read(selection))
                 .map_err(tpm_err("PCR_Read"))?;
             if digests.value().len() != chunk.len() {
@@ -211,7 +239,8 @@ impl Tpm {
         let sensitive = SensitiveData::try_from(secret.to_vec()).map_err(tpm_err("sensitive"))?;
         let primary_name = self.primary_name()?;
 
-        let session = self.hmac_session()?;
+        self.forget();
+        let session = self.salted_session(SessionType::Hmac, true)?;
         let created = self.ctx.execute_with_session(Some(session), |ctx| {
             ctx.create(
                 self.primary,
@@ -237,6 +266,48 @@ impl Tpm {
         })
     }
 
+    /// Do everything that [`Tpm::unseal`] needs before the PIN, so that it is fast once someone typed it. Says whether
+    /// that opened a session.
+    pub fn prepare(&mut self, blob: &SealedBlob) -> Result<bool> {
+        if blob.primary_name.is_empty() || self.primary_name()? != blob.primary_name {
+            return Err(Error::PrimaryMismatch);
+        }
+        if self.ready.as_ref().is_none_or(|r| r.blob != *blob) {
+            self.forget();
+            let object = self.load(blob)?;
+            self.ready = Some(Ready {
+                blob: blob.clone(),
+                object,
+                session: None,
+            });
+        }
+        if self.ready.as_ref().is_some_and(|r| r.session.is_some()) {
+            return Ok(false);
+        }
+        let session = self.approved_session(blob)?;
+        if let Some(ready) = &mut self.ready {
+            ready.session = Some(session);
+        }
+        Ok(true)
+    }
+
+    /// End a session that nobody used. While one is open, a TPM can only save so many others for other programs.
+    pub fn relax(&mut self) {
+        if let Some(session) = self.ready.as_mut().and_then(|r| r.session.take()) {
+            self.flush(SessionHandle::from(session).into());
+        }
+    }
+
+    /// Take what [`Tpm::prepare`] left in the TPM out again.
+    pub fn forget(&mut self) {
+        if let Some(ready) = self.ready.take() {
+            self.flush(ready.object);
+            if let Some(session) = ready.session {
+                self.flush(SessionHandle::from(session).into());
+            }
+        }
+    }
+
     /// Release a sealed secret. Checks the pinned primary Name and the PCR digest before any
     /// authorization is attempted, so neither a substituted primary nor a changed boot state costs
     /// a dictionary-attack attempt.
@@ -247,53 +318,86 @@ impl Tpm {
         if self.pcr_digest(&blob.pcrs)? != blob.pcr_digest {
             return Err(Error::BootStateChanged);
         }
+        let auth = Auth::try_from(auth.to_vec()).map_err(tpm_err("authValue"))?;
+        // Any PCR that changed since the session was approved, also one that does not matter here, makes the TPM
+        // refuse it before it looks at the PIN.
+        match self.unseal_once(blob, auth.clone())? {
+            Some(secret) => Ok(secret),
+            None => self.unseal_once(blob, auth)?.ok_or(Error::BootStateChanged),
+        }
+    }
+
+    /// The sealed object, loaded. ESAPI checks its Name against the public part, and nothing in it is secret.
+    fn load(&mut self, blob: &SealedBlob) -> Result<ObjectHandle> {
         let public = Public::unmarshall(&blob.public).map_err(|e| Error::Blob(e.to_string()))?;
         let private =
             Private::try_from(blob.private.clone()).map_err(|e| Error::Blob(e.to_string()))?;
 
-        let session = self.hmac_session()?;
-        let loaded = self
-            .ctx
-            .execute_with_session(Some(session), |ctx| ctx.load(self.primary, private, public));
-        self.flush(SessionHandle::from(session).into());
-        let object: ObjectHandle = loaded
+        self.ctx
+            .execute_with_nullauth_session(|ctx| ctx.load(self.primary, private, public))
+            .map(ObjectHandle::from)
             .map_err(|e| match rc_kind(&e) {
                 Some(Tss2ResponseCodeKind::Lockout) => Error::Lockout,
                 _ => tpm_err("Load")(e),
-            })?
-            .into();
-
-        let result = self.unseal_loaded(object, blob, auth);
-        self.flush(object);
-        result
+            })
     }
 
-    fn unseal_loaded(
-        &mut self,
-        object: ObjectHandle,
-        blob: &SealedBlob,
-        auth: &[u8],
-    ) -> Result<Zeroizing<Vec<u8>>> {
-        let auth = Auth::try_from(auth.to_vec()).map_err(tpm_err("authValue"))?;
+    /// A session for which the boot state was checked, and which still needs the PIN.
+    fn approved_session(&mut self, blob: &SealedBlob) -> Result<AuthSession> {
+        let selection = pcr_selection(&blob.pcrs)?;
+        let expected = Digest::try_from(blob.pcr_digest.clone()).map_err(tpm_err("digest"))?;
+        let session = self.policy_session()?;
+        let approved = (|| {
+            let policy = PolicySession::try_from(session)?;
+            self.ctx.policy_pcr(policy, expected, selection)?;
+            self.ctx.policy_auth_value(policy)
+        })();
+        match approved {
+            Ok(()) => Ok(session),
+            Err(e) => {
+                self.flush(SessionHandle::from(session).into());
+                Err(match rc_kind(&e) {
+                    // The PCRs no longer have the expected digest.
+                    Some(Tss2ResponseCodeKind::Value) => Error::BootStateChanged,
+                    _ => tpm_err("approve session")(e),
+                })
+            }
+        }
+    }
+
+    /// `None` if the TPM did not look at the PIN, because some PCR changed since [`Tpm::prepare`].
+    fn unseal_once(&mut self, blob: &SealedBlob, auth: Auth) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.prepare(blob)?;
+        let Some((object, session)) = self
+            .ready
+            .as_mut()
+            .and_then(|r| Some((r.object, r.session.take()?)))
+        else {
+            return Ok(None);
+        };
         self.ctx
             .tr_set_auth(object, auth)
             .map_err(tpm_err("set authValue"))?;
-        let selection = pcr_selection(&blob.pcrs)?;
-        let expected = Digest::try_from(blob.pcr_digest.clone()).map_err(tpm_err("digest"))?;
-
-        let session = self.policy_session()?;
-        let result = (|| {
-            let policy = PolicySession::try_from(session)?;
-            self.ctx.policy_pcr(policy, expected, selection)?;
-            self.ctx.policy_auth_value(policy)?;
-            self.ctx
-                .execute_with_session(Some(session), |ctx| ctx.unseal(object))
-        })();
-        self.flush(SessionHandle::from(session).into());
+        let result = self
+            .ctx
+            .execute_with_session(Some(session), |ctx| ctx.unseal(object));
+        // The object stays loaded, and must not remember the PIN.
+        self.ctx
+            .tr_set_auth(object, Auth::default())
+            .map_err(tpm_err("clear authValue"))?;
+        let mut session: ObjectHandle = SessionHandle::from(session).into();
+        if result.is_ok() {
+            // The TPM ended the session, but the library still has it, with what the PIN became. It complains that
+            // this should have been a flush, and forgets it all the same.
+            let _ = self.ctx.tr_close(&mut session);
+        } else {
+            self.flush(session);
+        }
 
         match result {
-            Ok(data) => Ok(Zeroizing::new(data.value().to_vec())),
+            Ok(data) => Ok(Some(Zeroizing::new(data.value().to_vec()))),
             Err(e) => Err(match rc_kind(&e) {
+                Some(Tss2ResponseCodeKind::PcrChanged) => return Ok(None),
                 Some(Tss2ResponseCodeKind::AuthFail) | Some(Tss2ResponseCodeKind::BadAuth) => {
                     Error::WrongAuth
                 }
@@ -309,20 +413,12 @@ impl Tpm {
     }
 
     pub fn lockout_state(&mut self) -> Result<LockoutState> {
-        Ok(LockoutState {
-            counter: self.property(PropertyTag::LockoutCounter)?,
-            max_auth_fail: self.property(PropertyTag::MaxAuthFail)?,
-            interval_secs: self.property(PropertyTag::LockoutInterval)?,
-            recovery_secs: self.property(PropertyTag::LockoutRecovery)?,
-            // TPMA_PERMANENT, lockoutAuthSet
-            resettable: self.property(PropertyTag::Permanent)? & 0b100 == 0,
-        })
-    }
-
-    fn property(&mut self, tag: PropertyTag) -> Result<u32> {
+        // All of them in one command, from the first to the last.
+        let first = u32::from(PropertyTag::Permanent);
+        let count = u32::from(PropertyTag::LockoutRecovery) - first + 1;
         let (data, _) = self
-            .ctx
-            .get_capability(CapabilityType::TpmProperties, u32::from(tag), 1)
+            .reads()
+            .get_capability(CapabilityType::TpmProperties, first, count)
             .map_err(tpm_err("GetCapability"))?;
         let CapabilityData::TpmProperties(props) = data else {
             return Err(Error::Tpm {
@@ -330,14 +426,24 @@ impl Tpm {
                 detail: "unexpected capability type".into(),
             });
         };
-        props
-            .iter()
-            .find(|p| p.property() == tag)
-            .map(|p| p.value())
-            .ok_or(Error::Tpm {
-                op: "GetCapability",
-                detail: format!("property {tag:?} missing"),
-            })
+        let property = |tag: PropertyTag| {
+            props
+                .iter()
+                .find(|p| p.property() == tag)
+                .map(|p| p.value())
+                .ok_or(Error::Tpm {
+                    op: "GetCapability",
+                    detail: format!("property {tag:?} missing"),
+                })
+        };
+        Ok(LockoutState {
+            counter: property(PropertyTag::LockoutCounter)?,
+            max_auth_fail: property(PropertyTag::MaxAuthFail)?,
+            interval_secs: property(PropertyTag::LockoutInterval)?,
+            recovery_secs: property(PropertyTag::LockoutRecovery)?,
+            // TPMA_PERMANENT, lockoutAuthSet
+            resettable: property(PropertyTag::Permanent)? & 0b100 == 0,
+        })
     }
 
     fn trial_policy(&mut self, pcrs: &[u8], pcr_digest: &[u8]) -> Result<Digest> {
@@ -370,17 +476,14 @@ impl Tpm {
         digest.map_err(tpm_err("compute policy"))
     }
 
-    fn hmac_session(&mut self) -> Result<AuthSession> {
-        self.salted_session(SessionType::Hmac)
-    }
-
+    /// Ends with the command that it authorizes.
     fn policy_session(&mut self) -> Result<AuthSession> {
-        self.salted_session(SessionType::Policy)
+        self.salted_session(SessionType::Policy, false)
     }
 
     /// `nonce_caller` stays `None`: tss-esapi < 7.1.0 had a use-after-free (GHSA-w3vw-ccc5-qr8v)
     /// reachable only through an explicit caller nonce.
-    fn salted_session(&mut self, kind: SessionType) -> Result<AuthSession> {
+    fn salted_session(&mut self, kind: SessionType, stays: bool) -> Result<AuthSession> {
         let session = self
             .ctx
             .start_auth_session(
@@ -399,7 +502,7 @@ impl Tpm {
         let (attrs, mask) = SessionAttributesBuilder::new()
             .with_decrypt(true)
             .with_encrypt(true)
-            .with_continue_session(true)
+            .with_continue_session(stays)
             .build();
         self.ctx
             .tr_sess_set_attributes(session, attrs, mask)

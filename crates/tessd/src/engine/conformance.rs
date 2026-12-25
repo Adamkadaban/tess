@@ -50,6 +50,9 @@ struct World {
     lock_at: Option<(usize, Moment)>,
     /// How long the next right PIN or password takes to check.
     slow: Option<u64>,
+    /// The next PIN finds the TPM without what was loaded into it, as after sleep. Meanwhile someone else may
+    /// have used up tries.
+    forgot: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -72,6 +75,7 @@ impl Fake {
             tries_left: Vec::new(),
             lock_at: None,
             slow: None,
+            forgot: None,
         })))
     }
 
@@ -176,6 +180,14 @@ impl Sealer for Fake {
         Ok(self.working()?.lockout())
     }
 
+    fn prepare(&mut self, _: &SealedBlob) -> tess_tpm::Result<bool> {
+        self.working().map(|_| true)
+    }
+
+    fn relax(&mut self) {}
+
+    fn forget(&mut self) {}
+
     fn primary_name(&mut self) -> tess_tpm::Result<Vec<u8>> {
         self.working().map(|_| b"primary".to_vec())
     }
@@ -205,6 +217,13 @@ impl Sealer for Fake {
 
     fn unseal(&mut self, blob: &SealedBlob, auth: &[u8]) -> tess_tpm::Result<Zeroizing<Vec<u8>>> {
         let mut world = self.working()?;
+        if let Some(others) = world.forgot.take() {
+            (0..others).for_each(|_| world.fails(None));
+            return Err(TpmError::Tpm {
+                op: "Unseal",
+                detail: "nothing is loaded".into(),
+            });
+        }
         if blob.pcr_digest != [world.boot_state] {
             return Err(TpmError::BootStateChanged);
         }
@@ -610,7 +629,7 @@ impl Sim {
             Authenticate(_, u, s, polkit) => Some(Request::Authenticate {
                 user: name(u),
                 token: self.text(u, s),
-                service: Some(if polkit { POLKIT } else { "gdm-password" }.into()),
+                service: Some(if polkit { POLKIT } else { "sudo" }.into()),
             }),
             PasswordChanged(_, u, old, new) => Some(Request::PasswordChanged {
                 user: name(u),
@@ -634,6 +653,7 @@ impl Sim {
                 user: name(u),
                 always_turn: Some(always_turn),
                 color_only: None,
+                skip_color: None,
                 proof: (s != Nothing).then(|| self.proof(u, s)),
             }),
             FaceCancel(_, u) => Some(Request::FaceCancel { user: name(u) }),
@@ -1320,33 +1340,41 @@ fn p3_turning_off_ends_an_enrollment() {
     assert_eq!(sim.step(Act::Finish(0, Seen::Match)), "face_not_seen");
 }
 
-/// The model has one setting that makes face harder to fool. This is about the other one.
+/// The model has one setting that makes face harder to fool. This is about the others.
 #[test]
 fn p3_only_checking_less_in_color_needs_a_proof() {
     let mut sim = with_face("color");
     let uid = sim.fake.uid(USERS[ANN]).unwrap();
-    let mut set = |always_turn, color_only, pin: Option<&str>| {
+    let mut set = |always_turn, color_only, skip_color, pin: Option<&str>| {
         let request = Request::FaceSettings {
             user: USERS[ANN].into(),
             always_turn,
             color_only,
+            skip_color,
             proof: pin.map(|p| Proof::Typed(Zeroizing::new(p.into()))),
         };
         match sim.engine.begin(uid, request) {
             Step::Done(Response::Ok) => {
                 let s = sim.engine.require_state(uid, USERS[ANN]).unwrap();
-                Some((s.face_always_turn, s.face_color_only))
+                Some((s.face_always_turn, s.face_color_only, s.face_skip_color))
             }
             _ => None,
         }
     };
     let pin = sim.facts[ANN].pin.clone().unwrap();
-    assert_eq!(set(None, Some(true), None), Some((false, true)));
-    assert_eq!(set(Some(true), None, None), Some((true, true)));
-    assert_eq!(set(None, Some(false), None), None);
-    assert_eq!(set(Some(true), Some(false), None), None);
-    assert_eq!(set(None, Some(false), Some("5550")), None);
-    assert_eq!(set(None, Some(false), Some(&pin)), Some((true, false)));
+    let (yes, no) = (Some(true), Some(false));
+    assert_eq!(set(None, yes, None, None), Some((false, true, false)));
+    assert_eq!(set(yes, None, None, None), Some((true, true, false)));
+    assert_eq!(set(None, no, None, None), None);
+    assert_eq!(set(yes, no, None, None), None);
+    assert_eq!(set(None, None, yes, None), None);
+    assert_eq!(set(None, yes, yes, None), None);
+    assert_eq!(set(None, no, None, Some("5550")), None);
+    assert_eq!(set(None, no, None, Some(&pin)), Some((true, false, false)));
+    assert_eq!(set(None, None, yes, None), None);
+    assert_eq!(set(None, None, yes, Some(&pin)), Some((true, false, true)));
+    assert_eq!(set(None, None, yes, None), Some((true, false, true)));
+    assert_eq!(set(None, None, no, None), Some((true, false, false)));
 }
 
 #[test]
@@ -1507,4 +1535,66 @@ fn p17_three_tries_are_too_few_to_share() {
     let (mut sim, wrong) = after_wrong_pins("few", 3, true);
     assert_eq!(wrong, 2);
     assert!(!pin_available(&mut sim, BOB));
+}
+
+fn asks(sim: &mut Sim, service: &str, shown: Shown) -> (bool, String) {
+    let (user, service) = (String::from(USERS[ANN]), Some(service.into()));
+    let status = Request::Status {
+        user: user.clone(),
+        service: service.clone(),
+    };
+    let super::Step::Done(Response::Status(s)) = sim.engine.begin(0, status) else {
+        panic!("no status")
+    };
+    let typed = Request::Authenticate {
+        user,
+        token: sim.text(ANN, shown),
+        service,
+    };
+    let super::Step::Done(r) = sim.engine.begin(0, typed) else {
+        panic!("no answer")
+    };
+    assert!(s.enrolled, "pam_tess would step aside");
+    (s.pin_available, answer(&r))
+}
+
+#[test]
+fn p19_a_pin_does_not_start_a_session() {
+    let mut sim = with_face("sign-in");
+    let no = |a: &str| (false, a.to_owned());
+    let yes = |a: &str| (true, a.to_owned());
+    // Locked, or switched to: it is in front.
+    assert_eq!(asks(&mut sim, "gdm-password", Pin), yes("pin"));
+    for front in [None, Some(BOB)] {
+        sim.step(Act::SitsDown(front));
+        for service in SIGN_IN {
+            assert_eq!(asks(&mut sim, service, Pin), no("wrong_credential"));
+            assert_eq!(asks(&mut sim, service, Digits), no("wrong_credential"));
+            assert_eq!(asks(&mut sim, service, Password(0)), no("password"));
+        }
+        assert_eq!(asks(&mut sim, "sudo", Pin), yes("pin"));
+    }
+    assert!(sim.fake.world().failures.is_empty(), "the TPM was asked");
+}
+
+#[test]
+fn p19_the_password_at_the_login_screen_turns_on_face() {
+    let mut sim = with_face("first-sign-in");
+    sim.step(Act::Restart);
+    sim.step(Act::Tick(4));
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "face_not_established");
+    sim.step(Act::SitsDown(None));
+    assert_eq!(asks(&mut sim, "gdm-password", Password(0)).1, "password");
+    sim.step(Act::SitsDown(ME));
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+}
+
+#[test]
+fn p9_a_second_try_after_sleep_looks_at_the_limit_again() {
+    let mut sim = with_face("slept");
+    sim.fake.world().forgot = Some(1);
+    assert_eq!(tries(&mut sim, ANN, Pin), "pin");
+    sim.fake.world().forgot = Some(1);
+    assert_eq!(tries(&mut sim, ANN, Pin), "pin_throttled");
+    assert!(sim.fake.world().tries_left.iter().all(|left| *left >= 2));
 }

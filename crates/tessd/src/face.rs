@@ -58,11 +58,12 @@ pub struct FacePolicy {
     pub reauth_after: Duration,
 }
 
-/// What the user turned on to make face harder to fool.
+/// What the user chose: harder to fool, or faster.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Strict {
     pub always_turn: bool,
     pub color_only: bool,
+    pub skip_color: bool,
 }
 
 pub trait FaceEngine: Send {
@@ -203,13 +204,23 @@ impl FaceEngine for TessFace {
         let ask = Ask {
             always_turn: strict.always_turn,
             color_only: strict.color_only,
+            skip_color: strict.skip_color,
             halt: client.halt,
         };
         (client.report)(Progress::Looking, &[]);
         let (pipeline, camera) = self.parts()?;
-        match pipeline.check(camera, template, &ask, &mut Trace::default(), &mut |e| {
+        let mut trace = Trace::default();
+        let verdict = pipeline.check(camera, template, &ask, &mut trace, &mut |e| {
             report(e, false, client.report)
-        }) {
+        });
+        // Where the time goes on a real camera, to make it faster.
+        eprintln!(
+            "tessd: face took {:.1?}: compared after {:.1?} of infrared, color {:.1?}",
+            trace.took,
+            trace.compared_at.unwrap_or_default(),
+            Duration::from_secs_f32(trace.color.as_ref().map_or(0.0, |c| c.seconds)),
+        );
+        match verdict {
             Ok(Verdict::Match) => Ok(()),
             Ok(Verdict::NoMatch) => Err(FaceError::NoMatch("face did not match".into())),
             Ok(Verdict::Suspicious { reason }) if reason == tess_face::pipeline::NOT_TURNED => {

@@ -29,6 +29,10 @@ pub trait Sealer: Send {
     fn pcr_digest(&mut self, pcrs: &[u8]) -> Result<Vec<u8>>;
     fn random_key(&mut self) -> Result<Zeroizing<Vec<u8>>>;
     fn seal(&mut self, secret: &[u8], auth: &[u8], pcrs: &[u8]) -> Result<SealedBlob>;
+    /// Everything that [`Sealer::unseal`] can do before the PIN is known.
+    fn prepare(&mut self, blob: &SealedBlob) -> Result<bool>;
+    fn relax(&mut self);
+    fn forget(&mut self);
     fn unseal(&mut self, blob: &SealedBlob, auth: &[u8]) -> Result<Zeroizing<Vec<u8>>>;
 }
 
@@ -51,6 +55,18 @@ impl Sealer for Tpm {
 
     fn seal(&mut self, secret: &[u8], auth: &[u8], pcrs: &[u8]) -> Result<SealedBlob> {
         self.seal(secret, auth, pcrs)
+    }
+
+    fn prepare(&mut self, blob: &SealedBlob) -> Result<bool> {
+        self.prepare(blob)
+    }
+
+    fn relax(&mut self) {
+        self.relax();
+    }
+
+    fn forget(&mut self) {
+        self.forget();
     }
 
     fn unseal(&mut self, blob: &SealedBlob, auth: &[u8]) -> Result<Zeroizing<Vec<u8>>> {

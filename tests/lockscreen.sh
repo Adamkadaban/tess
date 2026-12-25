@@ -73,20 +73,31 @@ echo "$PIN" | in_session tessctl --stdin face enroll
 check "face is set up, in color too" status_has '"face_in_color": true'
 in_session gnome-extensions enable "$EXT"
 
-say "signing in after a restart needs the PIN"
+say "the login screen takes the password only"
 sudo loginctl terminate-user "$U"; sleep 3; sudo systemctl restart tessd; wait_face
 cam me_still; T=$(date +%s)
-must greet "$PIN"
-ok "PIN signs in at the greeter"
-check "the login keyring stays locked" keyring_locked
-check "face was not tried at the greeter" bash -c "! sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face '"
-shot signed-in-with-pin
-sudo loginctl terminate-user "$U"; sleep 3; sudo systemctl restart tessd; wait_face
+greet "$PIN" && bad "the PIN signed in" || ok "the PIN does not sign in"
+desk key esc; sleep 2
 must greet "$PW"
-check "a password sign-in opens the keyring" keyring_unlocked
+ok "the password does"
+check "and opens the keyring" keyring_unlocked
+check "face was not tried at the greeter" bash -c "! sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face '"
+shot signed-in
+
+say "without the color check, as it comes"
+check "it is skipped" status_has '"face_skip_color": true'
+cam me_dark_still; lock; desk key space; T=$(date +%s%3N)
+check "looking is enough in the dark too" unlocks_within 8
+echo "unlocked after $(( $(date +%s%3N) - T )) ms"
+cam other; lock; desk key space
+check "someone else stays locked out" stays_locked 5
+pin_unlock
+check "the color check is switched on" in_session tessctl face skip-color false
+check "skipping it again needs the PIN" not bash -c "echo 5555 | sudo -u $U tessctl --stdin face skip-color true >/dev/null 2>&1"
+da_clear
 
 say "face at the lock screen"
-lock; desk key space; sleep 0.4; shot looking
+cam me_still; lock; desk key space; sleep 0.4; shot looking
 check "looking at the camera unlocks, with nothing typed" unlocks_within 8
 cam other; lock; T=$(date +%s); desk key space
 check "someone else stays locked out" stays_locked 4
