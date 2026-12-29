@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write # GitHub shows drafts only to tokens that may write. The step that reads them has no token.
     outputs:
       assets: ${{ steps.receipt.outputs.assets }}
       commit: ${{ steps.receipt.outputs.commit }}
@@ -22,18 +22,23 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          mkdir "$RUNNER_TEMP/assets"
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/assets"
       - id: receipt
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
           PUBLIC_KEY: ${{ vars.TESS_RELEASE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -n "$PUBLIC_KEY" ]]
+          test -n "$PUBLIC_KEY"
           commit=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
-          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
-          mkdir "$RUNNER_TEMP/assets"
-          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/assets"
           printf '%s\n' "$PUBLIC_KEY" | gpg --batch --dearmor --output "$RUNNER_TEMP/release.gpg"
           python3 tools/check-release.py "$RUNNER_TEMP/assets" "$RELEASE_TAG" "$commit" "$RUNNER_TEMP/release.gpg" >"$RUNNER_TEMP/digests"
           echo "assets=$(sha256sum "$RUNNER_TEMP/digests" | cut -d' ' -f1)" >>"$GITHUB_OUTPUT"
