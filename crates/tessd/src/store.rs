@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tess_tpm::{LockoutState, SealedBlob};
 
+use crate::boot::Record;
 use crate::face::SealedTemplate;
 use crate::vault::Locked;
 
@@ -33,6 +34,9 @@ pub struct UserState {
     pub pcrs: Vec<u8>,
     /// A random key, sealed in the TPM under the PIN.
     pub pin: SealedBlob,
+    /// What was measured in the boot state that the PIN is good for, to compare the next one with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<Record>,
     /// How slowly the TPM let anyone guess when the PIN was set.
     pub limits: LockoutState,
     /// How many digits the PIN has.
@@ -182,7 +186,9 @@ mod tests {
                 primary_name: vec![],
                 pcrs: vec![7],
                 pcr_digest: vec![],
+                approval: None,
             },
+            boot: None,
             limits: LockoutState {
                 counter: 0,
                 max_auth_fail: 32,

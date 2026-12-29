@@ -1,5 +1,6 @@
 tess (0.8.0) unstable; urgency=medium
 
+  * Keep the PIN after Secure Boot updates that let nothing new start.
   * Preserve face requirements on upgrade and retire stale checks.
   * Check the Rust reserve decision against the Lean model.
 

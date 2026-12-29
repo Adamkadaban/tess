@@ -44,7 +44,7 @@ Until(age, limit) == IF age >= limit THEN None ELSE age
 
 \* `m` is the model's person and `r` the engine's.
 Agrees(m, r) ==
-    /\ m.locked = r.locked /\ m.pin = r.pin /\ m.face = r.face /\ m.turn = r.turn /\ m.linked = r.linked /\ m.fits = r.fits
+    /\ m.locked = r.locked /\ m.pin = r.pin /\ m.face = r.face /\ m.turn = r.turn /\ m.linked = r.linked /\ m.fits = r.fits /\ m.mends = r.mends
     /\ m.session = (IF r.session > Reauth THEN Reauth ELSE r.session)
     /\ m.typedAt = Until(r.typedAt, Reauth + 1)
     /\ m.pending = r.pending /\ m.failures = r.failures

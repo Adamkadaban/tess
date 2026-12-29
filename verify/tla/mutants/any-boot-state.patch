@@ -1,0 +1,11 @@
+--- a/crates/tessd/src/engine.rs
++++ b/crates/tessd/src/engine.rs
+@@ -863,7 +863,7 @@
+         {
+             return Err(unknown);
+         }
+-        boot::compare(&before.events, &measured).map_err(Stopped::Boot)?;
++        let _ = boot::compare(&before.events, &measured).map_err(Stopped::Boot);
+         let (uid, user) = (state.uid, state.user.as_str());
+         let Some(session) = self.established.get(&uid) else {
+             return Err(Stopped::Unapproved);

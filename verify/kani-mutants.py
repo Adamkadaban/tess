@@ -18,6 +18,7 @@ DECIDE = "crates/pam-tess/src/decide.rs"
 MODULE = "crates/pam-tess/src/lib.rs"
 ENGINE = "crates/tessd/src/engine.rs"
 TICKET = "crates/tessd/src/ticket.rs"
+BOOT = "crates/tessd/src/boot.rs"
 V4L2 = "crates/tess-face/src/v4l2_sys.rs"
 
 # name, file, proof, before, after
@@ -61,6 +62,16 @@ MUTANTS = [
      "now.saturating_sub(made) < LIFETIME", "now.saturating_sub(made) <= LIFETIME"),
     ("any-ticket-of-that-length", TICKET, "a_ticket_is_good_for_less_than_five_minutes",
      "known.ct_eq(ticket).into()", "known.len() == ticket.len()"),
+    ("unblocking-is-harmless", BOOT, "a_harmless_change_lets_nothing_new_start",
+     "!before.blocked.iter().all(|b| now.blocked.contains(b))", "false"),
+    ("any-certificate-is-harmless", BOOT, "a_harmless_change_lets_nothing_new_start",
+     "!now.allowed.iter().all(|c| known(&before.allowed, c))", "false"),
+    ("shim-forgets-a-program", BOOT, "a_harmless_change_lets_nothing_new_start",
+     "p == program && f >= from", "f >= from"),
+    ("shim-starts-older-programs", BOOT, "a_harmless_change_lets_nothing_new_start",
+     "p == program && f >= from", "p == program"),
+    ("successor-of-nothing", BOOT, "a_harmless_change_lets_nothing_new_start",
+     "n == new && old.contains(o)", "n == new"),
     ("read-past-the-mapping", V4L2, "only_mapped_memory_is_read",
      "bytesused == expected_len && expected_len <= len", "bytesused == expected_len"),
     ("short-frame-accepted", V4L2, "only_mapped_memory_is_read",

@@ -12,6 +12,7 @@ use tess_proto::{DenyReason, Method, Proof, Request, Response, Status};
 use tess_tpm::{Error as TpmError, LockoutState};
 use zeroize::Zeroizing;
 
+use crate::boot::{self, Event, Reason, Record};
 use crate::face::{
     Client, FaceEngine, FaceError, FacePolicy, FaceTemplate, Strict, open_template, seal_template,
     template_key,
@@ -228,6 +229,88 @@ fn auth_value(kind: &str, uid: u32, secret: &[u8]) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(mac.finalize().into_bytes().to_vec())
 }
 
+/// Lets the TPM accept another boot state for the user's PIN. Only their key makes it, so after a restart only
+/// someone who typed the login password can.
+fn approver(uid: u32, key: &[u8]) -> Zeroizing<Vec<u8>> {
+    auth_value("boot-state", uid, key)
+}
+
+/// Binds what was measured to the PIN that is good for it, and to everything else that approving goes by.
+fn record_mac(state: &UserState, key: &[u8], events: &[Event]) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(&auth_value("boot-record", state.uid, key))
+        .expect("HMAC accepts any key length");
+    let limits = [state.limits.max_auth_fail, state.limits.interval_secs].map(u32::to_le_bytes);
+    let name = state.pin.approval.as_ref().map_or(&[][..], |a| &a.name);
+    for part in [
+        state.user.as_bytes(),
+        &limits.concat(),
+        &state.pin.public,
+        &state.pin.private,
+        &state.pin.primary_name,
+        &state.pin.pcrs,
+        &state.pin.pcr_digest,
+        name,
+        &boot::bytes(events),
+    ] {
+        mac.update(&(part.len() as u64).to_le_bytes());
+        mac.update(part);
+    }
+    mac
+}
+
+fn record(state: &UserState, key: &[u8], events: Vec<Event>) -> Record {
+    let mac = record_mac(state, key, &events).finalize().into_bytes();
+    Record {
+        events,
+        mac: mac.to_vec(),
+    }
+}
+
+/// Why the right PIN would not open the user's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    /// Another TPM, or this one was cleared.
+    Tpm,
+    /// Guessing got easier.
+    Limits,
+    /// The TPM did not answer.
+    Silent,
+    Boot(Reason),
+    /// Harmless, but nobody typed the password since.
+    Unapproved,
+}
+
+impl Stopped {
+    fn note(self) -> &'static str {
+        match self {
+            Self::Tpm => {
+                "Your PIN stopped working because the TPM was reset or replaced. Use your password, then set a new PIN in Tess."
+            }
+            Self::Limits => {
+                "Your PIN stopped working because the TPM allows more guesses now. Use your password, then set a new PIN in Tess."
+            }
+            Self::Silent => {
+                "Your PIN stopped working because the TPM does not answer. Use your password."
+            }
+            Self::Boot(Reason::Off) => {
+                "Your PIN stopped working because Secure Boot is off. Use your password. Turn Secure Boot on again, or set a new PIN in Tess."
+            }
+            Self::Boot(Reason::Owner | Reason::Certificate) => {
+                "Your PIN stopped working because Secure Boot has a new key. Use your password, then set a new PIN in Tess."
+            }
+            Self::Boot(Reason::Unblocked) => {
+                "Your PIN stopped working because Secure Boot blocks less than before. Use your password, then set a new PIN in Tess."
+            }
+            Self::Boot(Reason::Unknown) => {
+                "Your PIN stopped working. Use your password, then set a new PIN in Tess."
+            }
+            Self::Unapproved => {
+                "Your PIN stopped working after an update. Use your password once, and it works again."
+            }
+        }
+    }
+}
+
 /// Digits only: a mistyped password (almost never all digits) is then never sent to the TPM as a
 /// PIN guess, which matters when the TPM allows as few as three failures.
 pub fn valid_pin(pin: &str) -> bool {
@@ -340,10 +423,33 @@ impl Engine {
         result.map_err(map_tpm)
     }
 
-    /// Whether the right PIN would still open `blob`. Costs no attempt.
-    fn can_unseal(&mut self, blob: &tess_tpm::SealedBlob) -> Result<bool, Response> {
-        Ok(self.tpm_call(|t| t.primary_name())? == blob.primary_name
-            && self.tpm_call(|t| t.pcr_digest(&blob.pcrs))? == blob.pcr_digest)
+    /// The measurements that `pcr_digest` stands for, if it is about Secure Boot alone and the log can be believed.
+    fn measured(&self, pcrs: &[u8], pcr_digest: &[u8]) -> Option<Vec<Event>> {
+        let events = (pcrs == DEFAULT_PCRS)
+            .then(|| self.system.boot_log())
+            .flatten()?;
+        (boot::pcr_digest(&events) == pcr_digest).then_some(events)
+    }
+
+    /// The key, sealed for this PIN in this boot state.
+    fn seal(
+        &mut self,
+        uid: u32,
+        key: &[u8],
+        pin: &str,
+        pcrs: &[u8],
+    ) -> Result<(tess_tpm::SealedBlob, Option<Vec<Event>>), Response> {
+        let auth = auth_value("pin", uid, pin.as_bytes());
+        let sealed = self.tpm_call(|t| t.seal(key, &auth, pcrs, &approver(uid, key)))?;
+        // Not even the right PIN is worth the last try.
+        let lockout = self.tpm_call(|t| t.lockout_state())?;
+        if pin_attempt_allowed(&lockout)
+            && self.tpm_call(|t| t.unseal(&sealed, &auth))?.as_slice() != key
+        {
+            return Err(error("sealed key did not round-trip"));
+        }
+        let measured = self.measured(&sealed.pcrs, &sealed.pcr_digest);
+        Ok((sealed, measured))
     }
 
     pub fn face_policy(&self) -> Option<FacePolicy> {
@@ -725,13 +831,100 @@ impl Engine {
         self.store.save(state).map_err(error)
     }
 
-    fn tpm_state(&mut self, state: Option<&UserState>) -> Result<(LockoutState, bool), Response> {
+    fn tpm_state(
+        &mut self,
+        state: Option<&UserState>,
+    ) -> Result<(LockoutState, Option<Stopped>), Response> {
         let lockout = self.tpm_call(|t| t.lockout_state())?;
-        let same = match state {
-            Some(s) => self.can_unseal(&s.pin)? && !lockout.weaker_than(&s.limits),
-            None => true,
+        let Some(state) = state else {
+            return Ok((lockout, None));
         };
-        Ok((lockout, same))
+        let stopped = if self.tpm_call(|t| t.primary_name())? != state.pin.primary_name {
+            Some(Stopped::Tpm)
+        } else if lockout.weaker_than(&state.limits) {
+            Some(Stopped::Limits)
+        } else {
+            let now = self.tpm_call(|t| t.pcr_digest(&state.pin.pcrs))?;
+            match now == state.pin.pcr_digest {
+                true => None,
+                false => self.approve_boot(state, &now).err(),
+            }
+        };
+        Ok((lockout, stopped))
+    }
+
+    /// P31. An update of Secure Boot must not cost anyone their PIN. If it lets nothing new start, and the user typed
+    /// their password since, their PIN is good for the new boot state too. The TPM keeps insisting on the PIN.
+    fn approve_boot(&mut self, state: &UserState, now: &[u8]) -> Result<(), Stopped> {
+        let unknown = Stopped::Boot(Reason::Unknown);
+        let before = state.boot.as_ref().ok_or(unknown)?;
+        let measured = self.measured(&state.pin.pcrs, now).ok_or(unknown)?;
+        if state.pin.approval.is_none() || boot::pcr_digest(&before.events) != *state.pin.pcr_digest
+        {
+            return Err(unknown);
+        }
+        boot::compare(&before.events, &measured).map_err(Stopped::Boot)?;
+        let (uid, user) = (state.uid, state.user.as_str());
+        let Some(session) = self.established.get(&uid) else {
+            return Err(Stopped::Unapproved);
+        };
+        let key = session.key.clone();
+        // Before that, all of it might be made up.
+        record_mac(state, &key, &before.events)
+            .verify_slice(&before.mac)
+            .map_err(|_| unknown)?;
+        let approver = approver(uid, &key);
+        let approved = (|| {
+            self.usable(user)?;
+            let pin = self.tpm_call(|t| t.approve(&state.pin, &approver, now))?;
+            self.same_identity(uid, user)?;
+            self.usable(user)?;
+            let mut new = UserState {
+                pin,
+                ..state.clone()
+            };
+            new.boot = Some(record(&new, &key, measured));
+            self.save(&new)
+        })();
+        match approved {
+            Ok(()) => {
+                eprintln!("tessd: uid={uid} Secure Boot was updated; the PIN stays good");
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("tessd: uid={uid} cannot approve the updated Secure Boot: {e:?}");
+                Err(unknown)
+            }
+        }
+    }
+
+    /// A PIN from before 0.8 is bound to one boot state for good. Only the PIN itself can change that, so this is
+    /// done when it is typed. The sign-in does not depend on it.
+    fn renew_pin(&mut self, state: &mut UserState, key: &[u8], pin: &str) {
+        let (uid, user) = (state.uid, state.user.clone());
+        let pcrs = state.pin.pcrs.clone();
+        let wanted = state.pin.approval.is_none()
+            || state.boot.is_none() && self.measured(&pcrs, &state.pin.pcr_digest).is_some();
+        if !wanted {
+            return;
+        }
+        let renewed = self.seal(uid, key, pin, &pcrs).and_then(|(sealed, boot)| {
+            self.same_identity(uid, &user)?;
+            self.usable(&user)?;
+            let mut new = UserState {
+                pin: sealed,
+                ..state.clone()
+            };
+            new.boot = boot.map(|events| record(&new, key, events));
+            self.save(&new)?;
+            Ok(new)
+        });
+        match renewed {
+            Ok(new) => *state = new,
+            Err(e) => eprintln!(
+                "tessd: uid={uid} the PIN still ends with the next Secure Boot update: {e:?}"
+            ),
+        }
     }
 
     fn status(&mut self, uid: u32, user: &str, service: Option<&str>) -> Result<Status, Response> {
@@ -762,7 +955,7 @@ impl Engine {
         let tpm = self
             .tpm_state(state.as_ref())
             .or_else(|_| self.tpm_state(state.as_ref()));
-        let (lockout, boot_state_ok) = match tpm {
+        let (lockout, stopped) = match tpm {
             // With a PIN set up, a broken TPM must not get in the way of the password.
             Err(_) if state.is_some() => (
                 LockoutState {
@@ -772,7 +965,7 @@ impl Engine {
                     recovery_secs: 0,
                     resettable: false,
                 },
-                false,
+                Some(Stopped::Silent),
             ),
             other => other?,
         };
@@ -791,7 +984,8 @@ impl Engine {
         Ok(Status {
             enrolled: state.is_some(),
             pcrs,
-            boot_state_ok,
+            boot_state_ok: stopped.is_none(),
+            pin_note: stopped.map(|s| s.note().into()),
             tpm_failures: lockout.counter,
             tpm_max_failures: lockout.max_auth_fail,
             pin_available: pin_attempt_allowed(&lockout) && !self.used_their_share(uid, &lockout),
@@ -910,7 +1104,7 @@ impl Engine {
         token: &str,
         pin: bool,
     ) -> Result<Response, Response> {
-        let state = self.load(uid, user)?;
+        let mut state = self.load(uid, user)?;
         if state.is_none() && !self.is_prepared(uid) {
             return Err(deny(DenyReason::NotEnrolled, "no PIN is set up"));
         }
@@ -934,6 +1128,11 @@ impl Engine {
         // All of that took a while, and nobody who locks an account waits for it.
         self.same_identity(uid, user)?;
         self.usable(user)?;
+        if let (false, Some(state), Some(key)) = (is_password, &mut state, &key) {
+            self.renew_pin(state, key, token);
+            self.same_identity(uid, user)?;
+            self.usable(user)?;
+        }
         self.typed.insert(uid, signed_in);
         self.face_failures.remove(&uid);
         if let Some(key) = key {
@@ -1112,27 +1311,21 @@ impl Engine {
             Some((state, key)) => (Some(state), key),
             None => (None, self.tpm_call(|t| t.random_key())?),
         };
-        let auth = auth_value("pin", uid, pin.as_bytes());
-        let sealed = self.tpm_call(|t| t.seal(&key, &auth, &pcrs))?;
-        // Not even the right PIN is worth the last try.
+        let (sealed, boot) = self.seal(uid, &key, pin, &pcrs)?;
         let lockout = self.tpm_call(|t| t.lockout_state())?;
-        if pin_attempt_allowed(&lockout)
-            && self.tpm_call(|t| t.unseal(&sealed, &auth))?.as_slice() != key.as_slice()
-        {
-            return Err(error("sealed key did not round-trip"));
-        }
         let by_password = match self.passwords.get(&uid) {
             Some(password) => Some(password.lock(uid, &key).map_err(error)?),
             None => before.as_ref().and_then(|s| s.key.clone()),
         };
         self.same_identity(uid, user)?;
         self.usable(user)?;
-        self.save(&UserState {
+        let mut new = UserState {
             version: STATE_VERSION,
             uid,
             user: user.to_string(),
             pcrs: sealed.pcrs.clone(),
             pin: sealed,
+            boot: None,
             limits: lockout,
             pin_length: pin.len(),
             key: by_password,
@@ -1141,7 +1334,9 @@ impl Engine {
             face_color_only: color_only,
             face_skip_color: skip_color,
             face: before.and_then(|s| s.face),
-        })?;
+        };
+        new.boot = boot.map(|events| record(&new, &key, events));
+        self.save(&new)?;
         self.passwords.remove(&uid);
         // A ticket is no typing, so the time of that counts.
         if let Some(&signed_in) = self.typed.get(&uid) {
@@ -1378,7 +1573,7 @@ mod tests {
         let tpm = engine.tpm().unwrap();
         let (limits, pin) = (
             tpm.lockout_state().unwrap(),
-            tpm.seal(&key, &auth, &[7]).unwrap(),
+            tpm.seal(&key, &auth, &[7], &approver(1000, &key)).unwrap(),
         );
         let state = UserState {
             version: STATE_VERSION,
@@ -1386,6 +1581,7 @@ mod tests {
             user: "alice".into(),
             pcrs: vec![7],
             pin,
+            boot: None,
             limits,
             pin_length: 4,
             key: None,

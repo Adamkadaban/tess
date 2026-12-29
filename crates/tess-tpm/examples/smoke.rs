@@ -21,7 +21,9 @@ fn main() {
     println!("lockout before: {before:?}");
 
     let key = tpm.random_key().unwrap();
-    let blob = tpm.seal(&key, b"correct-pin-hash", &[7, 16]).unwrap();
+    let blob = tpm
+        .seal(&key, b"correct-pin-hash", &[7, 16], &[7; 32])
+        .unwrap();
     println!(
         "sealed: public {} B, private {} B, pcrs {:?}",
         blob.public.len(),

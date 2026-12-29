@@ -44,7 +44,7 @@ verify/tla/run.sh replay # three fresh Rust engine traces through both Lean and 
 
 The rest changes users, PAM and the TPM. **Never run it on a computer you use.** `deploy/azure/provision.sh` creates a
 VM with a virtual TPM for it, which also needs
-`pamtester tpm2-tools libsecret-tools gnome-keyring libpam-gnome-keyring gnupg gpgv`.
+`pamtester tpm2-tools libsecret-tools gnome-keyring libpam-gnome-keyring gnupg gpgv rsync`.
 
 ```sh
 export TESS_TEST_VM=yes           # inside the disposable VM only
@@ -57,6 +57,7 @@ tests/lockscreen.sh SCENES MODELS   # needs GNOME
 tests/app.sh SCENES MODELS          # after lockscreen.sh
 tests/reboot.sh prepare             # restart, then:
 tests/reboot.sh
+tests/secure-boot.sh                # says how. Updates the VM's Secure Boot, so once per VM
 ```
 
 CI runs device-free Rust checks, ABI comparisons on amd64 and arm64, and implementation-linked proof checks.

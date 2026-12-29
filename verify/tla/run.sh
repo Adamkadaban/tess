@@ -50,6 +50,9 @@ model() {
   say "every state of the model within the bounds"
   holds one-user Tess Tess.cfg
   holds two-users Tess Pair.cfg
+  holds boot-changes Tess Boot.cfg
+  sed 's/Users = .*/Users = {"ann", "bob"}/; s/Askers = .*/Askers = {"root"}/; s/World = .*/World = {"boot"}/; $aCONSTRAINT Short' Boot.cfg >"$OUT/boot-two.cfg"
+  holds boot-changes-for-two Tess "$OUT/boot-two.cfg"
   for tries in 5 6 7; do
     sed "s/MaxTries = .*/MaxTries = $tries/" Tries.cfg >"$OUT/tries.cfg"
     holds "shared-$tries-tries" Tries "$OUT/tries.cfg"
@@ -70,6 +73,8 @@ claims() {
     { cat Small.cfg; echo "PROPERTY $claim"; } >"$OUT/claim.cfg"
     breaks "claim-$claim" "$claim" Claims "$OUT/claim.cfg"
   done
+  { sed 's/World = .*/World = {"boot"}/' Small.cfg; echo "PROPERTY P31Never"; } >"$OUT/claim.cfg"
+  breaks claim-P31Never P31Never Claims "$OUT/claim.cfg"
   # Where the words of P17 say more than what holds, see README.md.
   shared() { # INVARIANT TRIES WORLD [CONSTRAINT]
     sed "/^INVARIANT/d; /^PROPERTIES/d; s/MaxTries = .*/MaxTries = $2/; s/World = .*/World = {$3}/" Tries.cfg
@@ -106,7 +111,7 @@ in_model() {
   [[ "$module" == Tries ]] && config="Tries.cfg"
   if [[ "$module" == Tess ]]; then
     also="PROPERTIES P1_Ticket P2_FirstPin P3_Change P4_OtherUsers P5_Locked P6_FaceNeedsTyping P7_TypingStopsFace
-      P9_LastTpmTry P16_Camera
+      P9_LastTpmTry P16_Camera P31_BootState
       INVARIANT P8_FiveTries"
   fi
   { sed "s/World = .*/World = {$world}/; s/Bugs = .*/Bugs = {\"$name\"}/; s/Jumps = .*/Jumps = {$jumps}/" "$config"; echo "$also"; } >"$OUT/mistake.cfg"

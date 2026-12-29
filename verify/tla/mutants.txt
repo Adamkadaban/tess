@@ -27,3 +27,4 @@ P16 camera stays on               Tess   "seat"                   old
 P16 root looks anywhere           Tess   .                        old
 P17 nobody shares                 Tries  "tries", "others"        old
 P17 signing in clears wrong pins  Tries  "tries", "others"
+P31 any boot state              Tess   "boot"

@@ -219,6 +219,9 @@ pub struct Status {
     /// The TPM works, and it and the boot state are the same as when the PIN was set. Otherwise the PIN
     /// has to be set again.
     pub boot_state_ok: bool,
+    /// Why not, and what helps, in words for the user.
+    #[serde(default)]
+    pub pin_note: Option<String>,
     pub tpm_failures: u32,
     pub tpm_max_failures: u32,
     pub pin_available: bool,

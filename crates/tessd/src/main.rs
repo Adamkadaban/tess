@@ -3,6 +3,7 @@
 
 #![deny(unsafe_code)]
 
+mod boot;
 mod control;
 mod engine;
 mod face;

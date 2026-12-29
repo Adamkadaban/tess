@@ -142,7 +142,11 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
     }
 
     if !status.boot_state_ok && !silent {
-        pam.info("Your PIN stopped working. Use your password, then set a new PIN in Tess.");
+        pam.info(
+            status.pin_note.as_deref().unwrap_or(
+                "Your PIN stopped working. Use your password, then set a new PIN in Tess.",
+            ),
+        );
     }
     let prompt = if status.pin_available && status.boot_state_ok {
         "PIN or password: "

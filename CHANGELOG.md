@@ -4,6 +4,9 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ## 0.8.0 (2026-12-29)
 
+- Your PIN keeps working after most Secure Boot updates. Until now, each of them ended it. For a PIN you already have,
+  this starts once you have used it with this version. If it stopped already, set a new one.
+- When the PIN does stop, the lock screen and Tess say why.
 - Removing a face or changing its settings stops older checks. Updating does not turn on Skip Color Check for you.
 - Always Ask for a Head Turn applies even if the computer is set to passive checks. Face cannot extend the 72-hour limit.
 - The lock screen retires old camera requests when you type or when the extension is disabled.

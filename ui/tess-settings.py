@@ -458,7 +458,7 @@ class Window(Adw.ApplicationWindow):
         works = s["boot_state_ok"]
         problem = button = None
         if not works:
-            problem = "PIN stopped working, likely after a system update. Your password still works."
+            problem = s.get("pin_note") or "Your PIN stopped working. Your password still works."
             button = "Set New PIN"
         elif not connected():
             problem = f"Your PIN is off because PAM settings were edited. Reset with “sudo pam-auth-update {FORCE}”."

@@ -36,8 +36,11 @@ Your login password always signs you in and unlocks your saved passwords.
 - **Tess says that your account has no password on this computer:** accounts from a company server (LDAP, SSSD) and
   systemd-homed are not supported.
 - **You forgot the PIN:** choose **Change PIN** in Tess. When your desktop asks for your PIN or password, use the password.
-- **The PIN stopped working after an update:** set a new one with your password. This happens when an update
-  changes the Secure Boot keys, or when the TPM was cleared.
+- **After an update:** your PIN keeps working if the update only made Secure Boot stricter, or replaced Microsoft's old
+  keys with their new ones. Sign in with your password once, as you do after every restart.
+- **The PIN stopped working:** the lock screen and Tess say why. Set a new one with your password. This happens when
+  Secure Boot was turned off or trusts something new, or when the TPM was cleared. If Secure Boot was only turned off,
+  turning it on again brings the PIN back.
 - **You changed your password:** the PIN keeps working.
 - **An administrator changed your password:** the PIN keeps working too. Face waits until you typed the PIN once. GNOME asks for the old password to open your saved passwords, as it does without tess.
 

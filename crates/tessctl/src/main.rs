@@ -258,7 +258,12 @@ fn status(user: &str, json: bool) -> anyhow::Result<()> {
     if !s.enrolled {
         println!("PIN:           not set up");
     } else if !s.boot_state_ok {
-        println!("PIN:           stopped working; set a new one");
+        println!(
+            "PIN:           {}",
+            s.pin_note
+                .as_deref()
+                .unwrap_or("stopped working; set a new one")
+        );
     } else if !s.pin_available {
         println!("PIN:           paused after too many wrong attempts; use your password");
     } else {

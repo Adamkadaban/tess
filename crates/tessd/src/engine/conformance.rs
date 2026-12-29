@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use tess_face::{CameraId, Halt};
 use tess_proto::Secret;
-use tess_tpm::SealedBlob;
+use tess_tpm::{Approval, SealedBlob};
 
 use super::*;
 
@@ -45,6 +45,7 @@ struct World {
     counted: Duration,
     /// The user whose request is handled.
     asks_for: usize,
+    /// The first bit changes with a harmless update, the second with one that lets something new start.
     boot_state: u8,
     /// How many tries were left each time a PIN reached the TPM.
     tries_left: Vec<u32>,
@@ -107,6 +108,19 @@ impl Fake {
 }
 
 impl World {
+    fn boot_log(&self) -> Vec<boot::Event> {
+        let mut computer = boot::tests::computer();
+        computer.by = [self.boot_state & 1; 16];
+        if self.boot_state & 2 != 0 {
+            computer.owner = b"someone else";
+        }
+        computer.log()
+    }
+
+    fn pcr_digest(&self) -> Vec<u8> {
+        boot::pcr_digest(&self.boot_log()).to_vec()
+    }
+
     fn lockout(&self) -> LockoutState {
         LockoutState {
             counter: self.failures.len() as u32,
@@ -185,6 +199,10 @@ impl System for Fake {
         self.working().map(drop)?;
         Ok(Box::new(self.clone()))
     }
+
+    fn boot_log(&self) -> Option<Vec<boot::Event>> {
+        Some(self.world().boot_log())
+    }
 }
 
 /// A blob holds its PIN and its key as they are.
@@ -210,7 +228,7 @@ impl Sealer for Fake {
     }
 
     fn pcr_digest(&mut self, _: &[u8]) -> tess_tpm::Result<Vec<u8>> {
-        Ok(vec![self.working()?.boot_state])
+        Ok(self.working()?.pcr_digest())
     }
 
     fn random_key(&mut self) -> tess_tpm::Result<Zeroizing<Vec<u8>>> {
@@ -220,7 +238,13 @@ impl Sealer for Fake {
         Ok(key)
     }
 
-    fn seal(&mut self, secret: &[u8], auth: &[u8], pcrs: &[u8]) -> tess_tpm::Result<SealedBlob> {
+    fn seal(
+        &mut self,
+        secret: &[u8],
+        auth: &[u8],
+        pcrs: &[u8],
+        approver: &[u8],
+    ) -> tess_tpm::Result<SealedBlob> {
         let mut world = self.working()?;
         world.sealed_this_step = true;
         world.passes(Moment::Seal);
@@ -229,7 +253,32 @@ impl Sealer for Fake {
             private: secret.to_vec(),
             primary_name: b"primary".to_vec(),
             pcrs: pcrs.to_vec(),
-            pcr_digest: vec![world.boot_state],
+            pcr_digest: world.pcr_digest(),
+            approval: Some(Approval {
+                public: approver.to_vec(),
+                private: vec![],
+                name: vec![],
+                policy: vec![],
+                ticket: vec![],
+            }),
+        })
+    }
+
+    fn approve(
+        &mut self,
+        blob: &SealedBlob,
+        approver: &[u8],
+        pcr_digest: &[u8],
+    ) -> tess_tpm::Result<SealedBlob> {
+        let world = self.working()?;
+        let key = blob.approval.as_ref().ok_or(TpmError::BootStateChanged)?;
+        if key.public != approver {
+            return Err(TpmError::WrongAuth);
+        }
+        assert_eq!(world.pcr_digest(), pcr_digest);
+        Ok(SealedBlob {
+            pcr_digest: pcr_digest.to_vec(),
+            ..blob.clone()
         })
     }
 
@@ -242,7 +291,7 @@ impl Sealer for Fake {
                 detail: "nothing is loaded".into(),
             });
         }
-        if blob.pcr_digest != [world.boot_state] {
+        if blob.pcr_digest != world.pcr_digest() {
             return Err(TpmError::BootStateChanged);
         }
         let left = world.max_tries.saturating_sub(world.failures.len() as u32);
@@ -381,7 +430,8 @@ enum Act {
     /// How many failures the TPM counts now.
     OthersUseTpm(usize),
     TpmBreaks(bool),
-    BootStateChanges,
+    /// Whether that lets nothing new start.
+    BootStateChanges(bool),
 }
 
 struct Attempt {
@@ -540,7 +590,10 @@ impl Sim {
             let all = of.get(&uid).into_iter().flatten();
             all.filter(|c| c.load(Ordering::Relaxed) == stopped).count()
         };
-        let boot_state = self.fake.world().boot_state;
+        let (measured, now) = {
+            let world = self.fake.world();
+            (world.boot_log(), world.pcr_digest())
+        };
         let used = self
             .fake
             .world()
@@ -554,7 +607,13 @@ impl Sim {
             "pin": kept.is_some(),
             "face": kept.as_ref().is_some_and(|s| s.face.is_some()),
             "turn": kept.as_ref().is_some_and(|s| s.face_always_turn),
-            "fits": kept.as_ref().is_none_or(|s| s.pin.pcr_digest == [boot_state]),
+            "fits": kept.as_ref().is_none_or(|s| s.pin.pcr_digest == now),
+            "mends": kept.as_ref().is_some_and(|s| {
+                s.pin.pcr_digest != now
+                    && s.boot
+                        .as_ref()
+                        .is_some_and(|b| boot::compare(&b.events, &measured).is_ok())
+            }),
             "linked": opens(kept.and_then(|s| s.key)),
             "pending": opens(pending),
             "session": age(boot, e.established.get(&uid).map(|s| s.signed_in)),
@@ -849,7 +908,7 @@ impl Sim {
                 (counted..n).for_each(|_| world.fails(None));
             }
             Act::TpmBreaks(works) => world.tpm_works = works,
-            Act::BootStateChanges => world.boot_state = 1 - world.boot_state,
+            Act::BootStateChanges(harmless) => world.boot_state ^= if harmless { 1 } else { 2 },
             _ => unreachable!(),
         }
         "none".into()
@@ -935,6 +994,17 @@ impl Sim {
         if max >= 5 && self.fair && self.facts.iter().all(|f| f.pin.is_some()) {
             let of = |u| failures.iter().filter(|f| **f == Some(u)).count();
             holds("P17", 2 * of(ANN) <= max && 2 * of(BOB) <= max);
+        }
+        if before[u]["fits"] == false && after[u]["fits"] == true && had_pin {
+            let approved = matches!(act, Act::Status(..))
+                && before[u]["mends"] == true
+                && facts.typed.is_some()
+                && !locked;
+            let by_itself = matches!(act, Act::BootStateChanges(_));
+            holds(
+                "P31",
+                approved || by_itself || sets_pin || after[u]["pin"] == false,
+            );
         }
         if ans == "looks"
             || ans == "started"
@@ -1118,7 +1188,7 @@ impl Sim {
             return SitsDown(Some(u));
         }
         if self.state[u]["fits"] == false && dice.one_in(12) {
-            return BootStateChanges;
+            return BootStateChanges(dice.one_in(2));
         }
         if self.plan.is_empty() && dice.one_in(12) {
             let (me, typed) = (Some(u), if has_pin { Pin } else { Password(current) });
@@ -1252,7 +1322,7 @@ impl Sim {
             86 if dice.one_in(3) => Restart,
             87 => OthersUseTpm(dice.below(4).saturating_sub(1) as usize),
             88 if dice.one_in(3) => TpmBreaks(false),
-            89 if dice.one_in(2) => BootStateChanges,
+            89 if dice.one_in(2) => BootStateChanges(!dice.one_in(3)),
             90 => Sleep(dice.time()),
             91..94 => Tick(dice.time()),
             _ => Tick(1),
@@ -1537,6 +1607,121 @@ fn a_tpm_that_allows_more_guesses_stops_the_pin() {
     );
     assert_eq!(sim.step(Act::SetPin(ME, ANN, Password(0), true)), "ok");
     assert_eq!(sim.step(Act::Authenticate(ROOT, ANN, Pin, false)), "pin");
+}
+
+/// What `status` says about the PIN: whether it works, and why not.
+fn pin_works(sim: &mut Sim) -> Result<(), String> {
+    sim.step(Act::Status(ME, ANN));
+    let request = Request::Status {
+        user: USERS[ANN].into(),
+        service: None,
+    };
+    let Step::Done(Response::Status(s)) = sim.engine.begin(UIDS[ANN], request) else {
+        panic!("no status")
+    };
+    assert_eq!(s.boot_state_ok, s.pin_note.is_none());
+    s.pin_note.map_or(Ok(()), Err)
+}
+
+#[test]
+fn p31_an_update_keeps_the_pin_once_the_password_was_typed() {
+    let mut sim = Sim::new("update");
+    sim.step(Act::SetPin(ME, ANN, Password(0), true));
+    for _ in 0..2 {
+        // The boot state only changes with a restart.
+        sim.step(Act::Restart);
+        sim.step(Act::BootStateChanges(true));
+        assert!(pin_works(&mut sim).unwrap_err().contains("password once"));
+        let pin = Act::Authenticate(ROOT, ANN, Pin, false);
+        assert_eq!(sim.step(pin), "boot_state_changed");
+        let password = Act::Authenticate(ROOT, ANN, Password(0), false);
+        assert_eq!(sim.step(password), "password");
+        assert_eq!(pin_works(&mut sim), Ok(()));
+        assert_eq!(sim.step(pin), "pin");
+        // A wrong one is as wrong as before.
+        let wrong = Act::Authenticate(ROOT, ANN, Digits, false);
+        assert_eq!(sim.step(wrong), "wrong_credential");
+        sim.step(Act::OthersUseTpm(0));
+    }
+    // Not when someone else decides about the keys, whatever was typed.
+    sim.step(Act::Restart);
+    sim.step(Act::BootStateChanges(false));
+    sim.step(Act::Authenticate(ROOT, ANN, Password(0), false));
+    assert!(pin_works(&mut sim).unwrap_err().contains("new key"));
+    sim.step(Act::BootStateChanges(false));
+    assert_eq!(pin_works(&mut sim), Ok(()));
+}
+
+#[test]
+fn p31_a_lock_a_broken_tpm_or_an_altered_record_approves_nothing() {
+    let mut sim = Sim::new("no-approval");
+    sim.step(Act::SetPin(ME, ANN, Password(0), true));
+    sim.step(Act::Restart);
+    sim.step(Act::BootStateChanges(true));
+    sim.step(Act::Authenticate(ROOT, ANN, Password(0), false));
+    let (uid, name) = (UIDS[ANN], USERS[ANN]);
+    let good = sim.engine.require_state(uid, name).unwrap();
+
+    sim.fake.world().account[ANN] = Account::Locked;
+    assert!(pin_works(&mut sim).is_err());
+    sim.fake.world().account[ANN] = Account::Usable;
+
+    for spoil in [
+        // The record of another boot state, none at all, or a PIN from before 0.8.
+        (|s: &mut UserState| {
+            let mut other = boot::tests::computer();
+            other.vendor = b"other";
+            s.boot.as_mut().unwrap().events = other.log();
+        }) as fn(&mut UserState),
+        // A made-up past that fits the new boot state, which only the MAC gives away.
+        |s| {
+            let mut weak = boot::tests::computer();
+            weak.by = [77; 16];
+            weak.allowed.push(b"thief");
+            let events = weak.log();
+            s.pin.pcr_digest = boot::pcr_digest(&events).to_vec();
+            s.boot.as_mut().unwrap().events = events;
+        },
+        |s| s.boot.as_mut().unwrap().mac[0] ^= 1,
+        |s| s.limits.max_auth_fail += 1000,
+        |s| s.boot = None,
+        |s| s.pin.approval = None,
+        |s| s.pin.pcrs = vec![7, 16],
+        |s| s.pin.approval.as_mut().unwrap().public = vec![1; 32],
+    ] {
+        let mut spoiled = good.clone();
+        spoil(&mut spoiled);
+        sim.engine.store.save(&spoiled).unwrap();
+        assert!(pin_works(&mut sim).is_err());
+        let kept = sim.engine.require_state(uid, name).unwrap();
+        assert_eq!(kept.pin, spoiled.pin);
+    }
+    sim.engine.store.save(&good).unwrap();
+    assert_eq!(pin_works(&mut sim), Ok(()));
+}
+
+#[test]
+fn p31_a_pin_from_before_is_renewed_when_it_is_typed() {
+    let mut sim = Sim::new("from-before");
+    sim.step(Act::SetPin(ME, ANN, Password(0), true));
+    let (uid, name) = (UIDS[ANN], USERS[ANN]);
+    let mut old = sim.engine.require_state(uid, name).unwrap();
+    (old.pin.approval, old.boot) = (None, None);
+    sim.engine.store.save(&old).unwrap();
+
+    // A password sign-in has no PIN to do it with.
+    sim.step(Act::Authenticate(ROOT, ANN, Password(0), false));
+    let kept = sim.engine.require_state(uid, name).unwrap();
+    assert!(kept.pin.approval.is_none());
+    sim.step(Act::Authenticate(ROOT, ANN, Pin, false));
+    let kept = sim.engine.require_state(uid, name).unwrap();
+    assert!(kept.pin.approval.is_some() && kept.boot.is_some());
+    assert_eq!(sim.step(Act::Authenticate(ROOT, ANN, Pin, false)), "pin");
+
+    sim.step(Act::Restart);
+    sim.step(Act::BootStateChanges(true));
+    sim.step(Act::Authenticate(ROOT, ANN, Password(0), false));
+    assert_eq!(pin_works(&mut sim), Ok(()));
 }
 
 #[test]

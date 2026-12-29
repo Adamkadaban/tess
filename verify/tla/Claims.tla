@@ -21,4 +21,6 @@ NoPinThrottled == [][~(last'.ans = "pin_throttled")]_vars
 NoLockDuringCheck == [][~(last'.ans = "not_permitted" /\ ~Was.locked /\ Is.locked)]_vars
 NoCameraHalts == [][~(About("Look", "halts") /\ ~last'.old)]_vars
 \* run.sh also has P5Literal of Tess.tla refuted: turning off works for a locked account.
+\* An update would end every PIN. Shows that P31 is about something that happens.
+P31Never == [][~(\E u \in Users: last'.op = "Status" /\ ~s[u].fits /\ s'[u].fits)]_vars
 =============================================================================

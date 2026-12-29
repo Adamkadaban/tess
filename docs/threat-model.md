@@ -35,8 +35,9 @@ the PIN or add a face.
 
 ## The TPM gate
 
-The sealed key uses the authorization policy `PolicyPCR(selected PCRs) AND PolicyAuthValue`,
-on a keyedhash object with `userWithAuth` clear and dictionary-attack protection on. Concretely:
+The sealed key uses the authorization policy `PolicyAuthorize(approval key) AND PolicyAuthValue`, and the approval key
+signs one `PolicyPCR(selected PCRs)`. It is a keyedhash object with `userWithAuth` clear and dictionary-attack
+protection on. Concretely:
 
 - The TPM releases `K` only if the caller proves the PIN. The proof is an HMAC inside
   a policy session; the PIN is never sent in the clear.
@@ -51,10 +52,31 @@ on a keyedhash object with `userWithAuth` clear and dictionary-attack protection
   The default is PCR 7, which records Secure Boot policy and keys. Disabling Secure Boot or
   enrolling different keys therefore stops the PIN until a new one is set with the password. A PCR
   mismatch is detected before any authorization is attempted and does not cost a lockout attempt.
+- After an update that lets nothing new start, `tessd` has the approval key sign the new boot state, so the same PIN
+  goes on. The approval key never leaves the TPM. Its password is made from `K`, so after a restart only the login
+  password can use it, and the PIN is never stored. See below for which updates count.
 - All commands carrying secrets run in sessions salted to an ECC P-256 storage primary with
   AES-128-CFB parameter encryption in both directions, so a passive bus sniffer sees nothing
   useful. The primary's Name is pinned at enrollment and checked before every unseal, so an active
   interposer that substitutes its own salt key is detected.
+
+## Updates of Secure Boot
+
+The kernel keeps a log of what was measured into PCR 7. `tessd` believes it only if replaying it gives the value that the
+TPM has. It then compares it with the log of the boot state that the PIN is good for. That one is on the disk, with a MAC
+whose key is made from `K`, so nobody without the PIN or password can make up another. The change is accepted only if all
+of this holds:
+
+- Secure Boot was on and still is, with the same owner key.
+- Every trusted certificate was trusted before, or is one of Microsoft's of 2023 where the one of 2011 that it replaces
+  was trusted. The old ones ran out in 2026. The same goes for what was used to start this computer.
+- Everything that was blocked still is, also by shim, whose own blocklist has a date and the oldest version of each
+  program that may start.
+- Everything else is the same, including the certificate that shim has for the rest of the system.
+
+Otherwise the PIN needs to be set again. So someone who weakens Secure Boot and waits for the user to sign in gains
+nothing. Whoever can sign with a key that was trusted all along could start another system before the update too, and that
+one still faces the PIN and the lockout. A PIN that was set up with other PCRs than 7 is never carried over.
 
 ## Avoiding self-inflicted lockouts
 
@@ -183,8 +205,10 @@ Nothing that happens to tess or the TPM can lock anyone out or lose saved passwo
 opens both on its own.
 
 - Forgotten PIN: set a new one with the login password.
-- Secure Boot keys or settings changed (for example by a firmware, `fwupd` or Windows update), or the TPM was cleared
-  or replaced: the PIN stops working. The prompt says so, and a new PIN fixes it.
+- Secure Boot was updated by firmware, `fwupd` or Windows: the PIN works again after the next password sign-in, if the
+  update let nothing new start.
+- Secure Boot was turned off or trusts something new, or the TPM was cleared or replaced: the PIN stops working. The
+  prompt says why, and a new PIN fixes it.
 - Password changed with `passwd` or in the settings: PIN and face go on as before.
 - Password changed without tess noticing, usually by root: the PIN goes on working. After a restart, face waits for
   the PIN until both the new password and the PIN were used once without a restart in between.

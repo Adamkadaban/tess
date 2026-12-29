@@ -43,6 +43,12 @@ is a change of what tess promises, so it needs a person to review it.
 - **P25 Settings.** Mandatory color and head-turn checks apply in every supported mode. An invalid face configuration
   cannot authorize face or prevent ordinary password authentication.
 
+- **P31 Boot state.** The TPM checks the PIN only in a boot state that `tessd` approved. Setting a PIN approves the present
+  one. Another takes its place only if its user typed their PIN or password since the restart, the log of what was measured
+  is the one that the TPM knows, nobody altered the record of the last one, and nothing can start that could not before,
+  except with a certificate of Microsoft that replaces one which was trusted. No change of the boot state costs a try of
+  the PIN, and approving one signs nobody in.
+
 ## PAM module
 
 - **P10 Never open.** It returns success only after `tessd` answered that this user is authenticated. With `face_only`,
@@ -102,6 +108,10 @@ is a change of what tess promises, so it needs a person to review it.
 - **P22/P23/P26/P30:** Kani checks the PAM decision with stand-ins. The VM checks the real stack, with saved items already
   in the keyring. For P30, `tests/e2e.sh` offers the password as a second answer, which must never be asked for, and
   `tests/lockscreen.sh` types the right PIN right after a wrong one. `tests/package-lifecycle.sh` checks removal, reinstall and purge after reboot.
+- **P31:** `tess_tpm`'s test has a software TPM refuse forged approvals. Kani checks the comparison for all lists of up
+  to two entries, and its tests use the log of a real computer. The TLA+ model and the random steps of the engine check
+  when an approval happens. `tests/secure-boot.sh` updates the real Secure Boot blocklist of a VM. That the log describes
+  what the firmware enforces is up to the firmware.
 - **P24/P27/P29:** directed Rust tests cover account replacement, bounded slots and timeouts. The VM checks synthetic
   credential markers in daemon logs. A marker scan is not a proof of all possible information flows.
 - **P28:** `verify/release.sh`, `tools/sign-release.sh` and the draft publication workflow link checks and the tested

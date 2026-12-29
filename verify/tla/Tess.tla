@@ -65,7 +65,7 @@ CONSTANTS
 
 VARIABLES
     \* @typeAlias: person = {
-    \*   pin: Bool, face: Bool, turn: Bool, color: Int, linked: Str, fits: Bool,
+    \*   pin: Bool, face: Bool, turn: Bool, color: Int, linked: Str, fits: Bool, mends: Bool,
     \*   pw: Str, locked: Bool,
     \*   session: Int, typedAt: Int, pending: Str, failures: Int, typing: Int, prepared: Int,
     \*   typedFor: Int, ticket: Int,
@@ -109,7 +109,8 @@ vars == <<s, tpm, tries, tpmUp, upFor, front, last>>
 
 (* The fields of one person:
    On disk:       pin, face, turn (always ask for a head turn), linked (the password that opens the
-                  key), fits (the PIN was sealed in this boot state)
+                  key), fits (the PIN is good for this boot state), mends (it is not, and what changed
+                  since lets nothing new start)
    Set by root:   pw, locked
    In tessd:      session (age of the sign-in that face builds on), typedAt, pending (a password not
                   linked yet), failures, typing, prepared, typedFor (typed_for_polkit), ticket
@@ -140,7 +141,7 @@ Bug(b) == b \in Bugs
 
 \* @type: $person;
 Fresh == [
-    pin |-> FALSE, face |-> FALSE, turn |-> FALSE, color |-> 1, linked |-> "none", fits |-> TRUE,
+    pin |-> FALSE, face |-> FALSE, turn |-> FALSE, color |-> 1, linked |-> "none", fits |-> TRUE, mends |-> FALSE,
     pw |-> "pw1", locked |-> FALSE,
     session |-> None, typedAt |-> None, pending |-> "none", failures |-> 0, typing |-> None,
     prepared |-> None, typedFor |-> None, ticket |-> None,
@@ -327,11 +328,17 @@ Later(r, d, awake) ==
 -----------------------------------------------------------------------------
 (* Requests *)
 
+\* approve_boot(). The key that approves comes from typing, and a restart takes it away.
+\* @type: ($person) => Bool;
+Approves(r) ==
+    /\ r.pin /\ ~r.fits /\ (r.mends \/ Bug("any boot state"))
+    /\ r.session # None /\ ~r.locked /\ tpmUp
+
 Status(peer, u) ==
-    Say("Status", peer, u, s[u],
-        IF ~Allowed(peer, u, "self") THEN "not_permitted"
-        ELSE IF ~s[u].pin /\ ~tpmUp THEN "error"
-        ELSE "status")
+    LET r == s[u] IN
+    IF ~Allowed(peer, u, "self") THEN Say("Status", peer, u, r, "not_permitted")
+    ELSE IF ~r.pin /\ ~tpmUp THEN Say("Status", peer, u, r, "error")
+    ELSE Say("Status", peer, u, IF Approves(r) THEN [r EXCEPT !.fits = TRUE, !.mends = FALSE] ELSE r, "status")
 
 Authenticate(peer, u, tok, service, lock) ==
     LET r == s[u]
@@ -414,7 +421,7 @@ SetPin(peer, u, proof, good, lock) ==
         kept == r.pin /\ q.session # None
         again == Bug("new pin always tried") \/ tpm + 1 < MaxTries
         done == [q EXCEPT
-            !.pin = TRUE, !.fits = TRUE,
+            !.pin = TRUE, !.fits = TRUE, !.mends = FALSE,
             !.face = kept /\ @,
             !.linked = IF q.pending # "none" THEN q.pending ELSE IF kept THEN @ ELSE "none",
             !.pending = "none",
@@ -443,7 +450,7 @@ TurnOff(peer, u) ==
     LET r == s[u] IN
     IF ~Allowed(peer, u, "self") /\ ~Bug("anyone turns off") THEN Say("TurnOff", peer, u, r, "not_permitted")
     ELSE Say("TurnOff", peer, u, [Retire(r) EXCEPT
-        !.pin = FALSE, !.face = FALSE, !.turn = FALSE, !.color = 1, !.linked = "none", !.fits = TRUE,
+        !.pin = FALSE, !.face = FALSE, !.turn = FALSE, !.color = 1, !.linked = "none", !.fits = TRUE, !.mends = FALSE,
         !.session = None, !.pending = "none",
         !.ticket = IF Bug("ticket outlives pin") THEN @ ELSE None, !.typedFor = None,
         !.given = None, !.givenPw = FALSE], "ok")
@@ -638,10 +645,11 @@ TpmBreaks(up) ==
     /\ tpmUp' = up
     /\ Happens("TpmBreaks", Nobody) /\ UNCHANGED <<s, tpm, tries, upFor, front>>
 
-\* Between two boot states, so what did not fit before does now.
+\* To any other, or back. Whether that is harmless depends on when each PIN was last good.
 BootStateChanges ==
     /\ "boot" \in World
-    /\ s' = [u \in Users |-> [s[u] EXCEPT !.fits = ~s[u].pin \/ ~@]]
+    /\ \E fits \in SUBSET Users: \E mends \in SUBSET (Users \ fits):
+        s' = [u \in Users |-> [s[u] EXCEPT !.fits = ~s[u].pin \/ u \in fits, !.mends = s[u].pin /\ u \in mends]]
     /\ Happens("BootStateChanges", Nobody) /\ UNCHANGED <<tpm, tries, tpmUp, upFor, front>>
 
 -----------------------------------------------------------------------------
@@ -766,6 +774,19 @@ P20_Revocation == [][P20Step]_vars
 \* The engine portion of P21. Replacing a PIN does not reset saved face preferences.
 P21Step == About("SetPin", "ok") /\ Was.pin => Is.turn = Was.turn /\ Is.color = Was.color
 P21_Settings == [][P21Step]_vars
+
+\* What makes a PIN good again without setting a new one: the old boot state is back, or its user typed something since
+\* the restart, and nothing new can start.
+P31Step ==
+    \A u \in Users:
+        s[u].pin /\ s'[u].pin /\ ~s[u].fits /\ s'[u].fits =>
+            \/ last'.op = "BootStateChanges"
+            \/ last'.op = "SetPin" /\ last'.user = u /\ last'.ans = "ok"
+            \/ /\ last'.op = "Status" /\ last'.user = u /\ s[u].mends /\ s[u].session # None /\ ~s[u].locked
+               \* It costs no try, signs nobody in, and changes nothing else.
+               /\ last'.ans = "status" /\ ~last'.sent /\ tpm' = tpm
+               /\ s'[u] = [s[u] EXCEPT !.fits = TRUE, !.mends = FALSE]
+P31_BootState == [][P31Step]_vars
 
 \* How many of the failures that the TPM counts are this user's.
 \* @type: Str => Int;

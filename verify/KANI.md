@@ -8,6 +8,7 @@ from `PROPERTIES.md`. It needs `cargo-kani` 0.69.0, `nightly-2026-12-28` with Mi
 | Proof | What holds | For |
 | --- | --- | --- |
 | `the_last_try_is_never_used` | P9, the arithmetic: a try is allowed exactly if two or more are left | every counter and maximum |
+| `a_harmless_change_lets_nothing_new_start` | P31: whatever `harmless` accepts keeps the owner, trusts nothing new but a successor, and unblocks nothing. What did not change is accepted | Two setups with lists of up to two entries each, and any one successor |
 | `success_only_if_tessd_said_so` | P10/P22/P23/P30: success requires the matching daemon method. An accepted PIN, and digits without a verdict, are never published as a PAM password. What `tessd` refused always is, so that no second question follows. An existing token must be detached before it can authorize a PIN. A non-PIN password can still go to the password stack after a disconnect. Failure to cache a password falls back. With `face_only`, nothing asks for a PIN. | Every answer, reason and method, short text and digit candidates, service/host metadata, and success/failure of PAM token calls |
 | `each_answer_has_its_result` | the same for each decision by itself | the same answers |
 | `only_whole_short_lines_are_read` | A message is exactly one line within the limit. A long or cut off one is an error. What follows is left alone. | a limit of 2, streams of up to 4 bytes, pieces of any size, a failure at any point, one interruption |

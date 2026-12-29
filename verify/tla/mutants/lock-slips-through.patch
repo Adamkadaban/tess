@@ -1,16 +1,18 @@
 --- a/crates/tessd/src/engine.rs
 +++ b/crates/tessd/src/engine.rs
-@@ -883,5 +883,6 @@ impl Engine {
+@@ -1127,6 +1127,7 @@
+         };
          // All of that took a while, and nobody who locks an account waits for it.
          self.same_identity(uid, user)?;
 +        #[cfg(not(test))]
          self.usable(user)?;
-         self.typed.insert(uid, signed_in);
-         self.face_failures.remove(&uid);
-@@ -1076,5 +1077,6 @@ impl Engine {
+         if let (false, Some(state), Some(key)) = (is_password, &mut state, &key) {
+             self.renew_pin(state, key, token);
+@@ -1318,6 +1319,7 @@
+             None => before.as_ref().and_then(|s| s.key.clone()),
          };
          self.same_identity(uid, user)?;
 +        #[cfg(not(test))]
          self.usable(user)?;
-         self.save(&UserState {
+         let mut new = UserState {
              version: STATE_VERSION,
