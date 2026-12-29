@@ -25,7 +25,7 @@ set_option maxRecDepth 2048
 namespace tess_tpm
 
 /-- [tess_tpm::LockoutState]
-    Source: 'crates/tess-tpm/src/lib.rs', lines 93:0-101:1
+    Source: 'crates/tess-tpm/src/lib.rs', lines 122:0-130:1
     Visibility: public -/
 structure LockoutState where
   counter : Std.U32

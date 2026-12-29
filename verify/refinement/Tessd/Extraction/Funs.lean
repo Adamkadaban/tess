@@ -63,7 +63,7 @@ def engine.completion.verify
   else ok (engine.completion.Decision.Retired, false)
 
 /-- [tessd::engine::pin_attempt_allowed]:
-    Source: 'crates/tessd/src/engine.rs', lines 1304:0-1306:1 -/
+    Source: 'crates/tessd/src/engine.rs', lines 1499:0-1501:1 -/
 def engine.pin_attempt_allowed (l : tess_tpm.LockoutState) : RustM Bool := do
   let i ← core.num.U32.saturating_add l.counter 1#u32
   ok (i < l.max_auth_fail)
