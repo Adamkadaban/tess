@@ -30,7 +30,9 @@ pub struct Turn {
 
 impl Turn {
     pub fn shows_depth(&self) -> bool {
-        self.nose_shift >= MIN_NOSE_SHIFT && self.roundness >= MIN_ROUNDNESS
+        self.nose_shift.is_finite()
+            && self.nose_shift >= MIN_NOSE_SHIFT
+            && (MIN_ROUNDNESS..=1.0).contains(&self.roundness)
     }
 }
 
@@ -90,7 +92,7 @@ impl Affine {
         let [a, b, c, d] = self.m;
         let sum = (a + d).hypot(c - b);
         let difference = (a - d).hypot(c + b);
-        ((sum - difference).abs() / (sum + difference).max(f32::EPSILON)).min(1.0)
+        (sum - difference).abs() / (sum + difference).max(f32::EPSILON)
     }
 }
 
@@ -109,10 +111,11 @@ fn shift(map: &Affine, front: &Landmarks, now: &Landmarks) -> Option<(f32, f32)>
     }
     let error = (now[2].0 - predicted.0, now[2].1 - predicted.1);
     let scale = width * width;
-    Some((
+    let (x, y) = (
         (error.0 * eyes.0 + error.1 * eyes.1) / scale,
         (error.1 * eyes.0 - error.0 * eyes.1) / scale,
-    ))
+    );
+    (x.is_finite() && y.is_finite()).then_some((x, y))
 }
 
 pub fn turn(front: &Landmarks, now: &Landmarks) -> Option<Turn> {
@@ -208,5 +211,27 @@ mod tests {
         let leaned = front.map(|(x, y)| (1.4 * (c * x - s * y) + 9.0, 1.4 * (s * x + c * y)));
         let t = turn(&front, &leaned).unwrap();
         assert!(t.nose_shift < 0.01 && t.roundness > 0.99, "{t:?}");
+    }
+
+    #[test]
+    fn depth_needs_two_finite_measurements() {
+        assert!(
+            !Turn {
+                nose_shift: f32::INFINITY,
+                roundness: 1.0
+            }
+            .shows_depth()
+        );
+        assert!(
+            !Turn {
+                nose_shift: 0.5,
+                roundness: f32::INFINITY
+            }
+            .shows_depth()
+        );
+        let front = photograph(&FACE, 0.0, 0.0);
+        let mut now = photograph(&FACE, 30.0, 1.0);
+        now[2].0 = f32::NAN;
+        assert!(turn(&front, &now).is_none());
     }
 }

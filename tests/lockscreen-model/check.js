@@ -35,6 +35,8 @@ const PARTS = {
     }),
     // GDM cannot start the face service.
     'no-face-service': () => explore({faceStarts: false}, {depth: 5}),
+    lifecycle: () => explore({rebase: true, lost: true, session: true},
+        {start: ['space', 'open', 'face:looks'], depth: 3}),
     // Without merging, to see that merging hides nothing.
     plain: async () => {
         const [merged, plain] = [new Set(), new Set()];

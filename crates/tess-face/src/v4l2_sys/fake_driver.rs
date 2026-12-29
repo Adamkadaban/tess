@@ -77,7 +77,7 @@ pub unsafe fn vidioc_querybuf(_: c_int, buf: *mut v4l2_buffer) -> Done {
     let buf = unsafe { &mut *buf };
     is_capture(buf);
     buf.length = driver(|d| d.buffers.get(buf.index as usize).copied()).ok_or(Errno::EINVAL)?;
-    // Only the first half of the union is the offset.
+    // Only the first four bytes of the union are the offset.
     let offset = (4096 * (buf.index + 1)).to_ne_bytes();
     buf.m = u64::from_ne_bytes([offset, [0xff; 4]].concat().try_into().unwrap());
     Ok(0)
@@ -185,6 +185,10 @@ pub fn start(with: Driver) -> std::io::Result<MmapStream> {
 
 fn calls() -> String {
     driver(|d| std::mem::take(&mut d.calls)).join(", ")
+}
+
+pub fn waited() -> Vec<c_int> {
+    driver(|d| d.waited.clone())
 }
 
 fn all_unmapped() -> bool {
@@ -326,6 +330,23 @@ fn only_the_format_that_was_asked_for_is_used() {
 fn a_frame_too_large_to_exist_has_no_length() {
     assert_eq!(frame_len(1 << 31, 1 << 31, 4), usize::MAX);
     assert_eq!(frame_len(640, 480, 2), 614_400);
+}
+
+#[test]
+fn a_driver_cannot_keep_format_discovery_running() {
+    DRIVER.set(Driver {
+        formats: vec![V4L2_PIX_FMT_GREY; 256],
+        ..Driver::default()
+    });
+    assert_eq!(enum_capture_pixelformats(3).unwrap().len(), 256);
+    DRIVER.set(Driver {
+        formats: vec![V4L2_PIX_FMT_GREY; 257],
+        ..Driver::default()
+    });
+    assert_eq!(
+        enum_capture_pixelformats(3).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
 }
 
 /// The kernel promises that a mapping is as long as asked for. This shows that Miri would notice if one was

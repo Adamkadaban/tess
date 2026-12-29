@@ -30,13 +30,34 @@ is a change of what tess promises, so it needs a person to review it.
   its last start.
 
 - **P19 Signing in.** When a display manager or the text console asks and the user's session is
-  not in front, only the password counts, and nothing goes to the TPM. The tests check this, not the models.
+  not in front, only the password counts, and nothing goes to the TPM. The models check the decision.
+  The Rust tests also count calls, including preparation.
+
+- **P20 Revocation.** Once removing a face or turning Tess off succeeds, an older face check cannot sign anyone in or
+  put the face back. A pending check cannot succeed against superseded face settings. The account must still be usable
+  and in front when the daemon accepts the result.
+- **P21 Updates.** Reading or saving older enrollment data must not turn on a weaker face setting. If Tess cannot
+  preserve the old requirements, it refuses the old face. The password still works.
+- **P24 Identity.** A change of account name or UID does not transfer enrollment, a ticket, recent typing, or unfinished
+  work to the new identity. Recreating both the same name and UID requires clearing the old enrollment first.
+- **P25 Settings.** Mandatory color and head-turn checks apply in every supported mode. An invalid face configuration
+  cannot authorize face or prevent ordinary password authentication.
 
 ## PAM module
 
 - **P10 Never open.** It returns success only after `tessd` answered that this user is authenticated. With `face_only`,
   everything else is a refusal. Without it, everything else lets the password module decide.
 - **P11 Never stuck.** Each question to `tessd` ends by its deadline, whatever `tessd` sends or does not send.
+- **P22 Fallback.** For a supported local account and the shipped ordinary PAM profile, a failure of Tess, its state,
+  or the TPM must not stop the normal password stack from deciding. This is not the face-only service.
+- **P23 Keyring.** A PIN must not open the login keyring, change its password, or become the password of a new keyring.
+  Ordinary removal and purge must leave existing keyring items accessible with the same password as without Tess.
+- **P30 One question.** When `tessd` says that what was typed is neither the PIN nor the password, the ordinary PAM
+  stack judges that same text and does not ask a second question in that attempt. So the next PIN goes to `tessd` again.
+  Digits that `tessd` gave no verdict on may be the PIN, and are not shared (P23). If libpam cannot store the text, for
+  example without memory, the attempt is still refused by Tess, and the password module may ask once more.
+- **P26 Locality.** If PAM reports a remote host, or cannot read its service or host metadata, Tess does not offer
+  authentication. A missing or empty remote host is normal for a local PAM transaction.
 
 ## Lock screen
 
@@ -53,3 +74,40 @@ is a change of what tess promises, so it needs a person to review it.
 
 - **P14 Unsafe code.** The `unsafe` code in `pam-tess/src/ffi.rs`, `tessd/src/shadow.rs` and `tess-face/src/v4l2_sys.rs` has no
   undefined behavior for any input that the C side may give it, if the C side keeps its documented promises.
+
+- **P27 Privacy.** The installed authentication service does not write the PIN, login password, or camera pictures to
+  persistent state or logs. An enrollment template is not a picture. The settings app asks for a proposed new PIN,
+  not the current credential.
+
+## Release evidence
+
+- **P28 Release identity.** A verified release names the source commit, architecture, package digest, tool versions,
+  configuration and successful checks. A development `.deb` and a checksum alone are not a verified release.
+
+## Availability
+
+- **P29 Capacity.** At most eight face or enrollment requests occupy camera work slots. Ordinary client connections
+  cannot use the places reserved for root PAM callers. Each incoming request has one ten-second read budget.
+  This bounds work in Tess, not the operating system's scheduling or a PAM conversation.
+
+## What checks the newer promises
+
+- **P20/P25:** `verify/refinement/run.sh` regenerates the Rust completion and reserve functions. Lean compares the
+  actual completion decision and whether it charges a failure with `Tess.finishFace`. Rust conformance tests check
+  which job, identity, seat and camera observations reach the decision. GNOME's live control socket is checked
+  separately, not assumed to be a mathematical proof about GNOME or logind.
+- **P21:** store tests exercise missing fields, normalization, write failures, retries and old-reader behavior.
+  `tests/upgrade.sh` runs a released reader before and after installing the candidate. Once converted to v5, an old
+  reader must refuse the record, not reinterpret it.
+- **P22/P23/P26/P30:** Kani checks the PAM decision with stand-ins. The VM checks the real stack, with saved items already
+  in the keyring. For P30, `tests/e2e.sh` offers the password as a second answer, which must never be asked for, and
+  `tests/lockscreen.sh` types the right PIN right after a wrong one. `tests/package-lifecycle.sh` checks removal, reinstall and purge after reboot.
+- **P24/P27/P29:** directed Rust tests cover account replacement, bounded slots and timeouts. The VM checks synthetic
+  credential markers in daemon logs. A marker scan is not a proof of all possible information flows.
+- **P28:** `verify/release.sh`, `tools/sign-release.sh` and the draft publication workflow link checks and the tested
+  package to a single commit and architecture. Model builds alone do not constitute release evidence.
+
+`Tess.shared_charge_bound` also checks a part of P17 beyond the small TLC configurations: for any maximum of five or
+more, charging an admitted attempt while several users are enrolled does not put more than half the allowed failures
+in that user's current accounting window. It does not make a counter read atomic with other TPM clients, or recover
+per-user TPM history lost at restart.

@@ -1,0 +1,600 @@
+{"ev": "start", "tpm": {"fails": 0, "max": 3}, "services": ["gdm-tess-face"], "users": {"ann": {"uid": 1000, "password": "Correct-Horse-9"}, "bob": {"uid": 1001, "password": "Correct-Horse-9"}}}
+{"ev": "face_ready"}
+{"ev": "seat", "user": "ann"}
+{"ev": "request", "id": 1, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 1, "result": "denied", "reason": "not_authorized"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 2, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 2, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 3, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 3, "result": "denied", "reason": "not_authorized"}
+{"ev": "pass", "ms": 3000, "asleep": false}
+{"ev": "request", "id": 4, "peer": 1001, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 4, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 120000, "asleep": true}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 5, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 5, "result": "denied", "reason": "not_enrolled"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 6, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"typed": "Correct-Horse-9"}}
+{"ev": "answer", "id": 6, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 7, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"ticket": ""}, "pin": "991001"}
+{"ev": "answer", "id": 7, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 8, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 8, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 9, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 9, "result": "denied", "reason": "not_authorized"}
+{"ev": "pass", "ms": 4000, "asleep": true}
+{"ev": "request", "id": 10, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 10, "result": "ok"}
+{"ev": "request", "id": 11, "peer": 0, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 11, "result": "authenticated", "method": "password"}
+{"ev": "request", "id": 12, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 12, "result": "ticket", "ticket": "ticket 1"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 13, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 13, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 14, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"typed": "Correct-Horse-9"}, "pin": "991002"}
+{"ev": "answer", "id": 14, "result": "ok"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 15, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 15, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 16, "peer": 1001, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 16, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 17, "peer": 1000, "op": "face_settings", "user": "ann", "always_turn": false, "proof": null}
+{"ev": "answer", "id": 17, "result": "ok"}
+{"ev": "pass", "ms": 4000, "asleep": false}
+{"ev": "request", "id": 18, "peer": 0, "op": "face_settings", "user": "ann", "always_turn": true, "proof": {"ticket": "made up"}}
+{"ev": "answer", "id": 18, "result": "ok"}
+{"ev": "request", "id": 19, "peer": 0, "op": "authenticate", "user": "ann", "token": "991002", "service": "gdm-password"}
+{"ev": "answer", "id": 19, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 20, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 20, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 21, "peer": 1000, "op": "face_cancel", "user": "ann"}
+{"ev": "answer", "id": 21, "result": "ok"}
+{"ev": "request", "id": 22, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 22, "result": "denied", "reason": "face_not_seen"}
+{"ev": "request", "id": 23, "peer": 0, "op": "authenticate", "user": "bob", "token": "Correct-Horse-9", "service": "gdm-password"}
+{"ev": "answer", "id": 23, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 24, "peer": 0, "op": "authenticate", "user": "ann", "token": "991002", "service": "polkit-1"}
+{"ev": "answer", "id": 24, "result": "authenticated", "method": "pin"}
+{"ev": "seat", "user": "ann"}
+{"ev": "request", "id": 25, "peer": 0, "op": "authenticate", "user": "ann", "token": "991002", "service": "polkit-1"}
+{"ev": "answer", "id": 25, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 26, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 26, "result": "denied", "reason": "face_not_seen"}
+{"ev": "request", "id": 27, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 27, "result": "ok"}
+{"ev": "request", "id": 28, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"typed": "Correct-Horse-9"}, "pin": "991003"}
+{"ev": "account", "user": "ann", "status": "locked", "password": "Correct-Horse-9"}
+{"ev": "answer", "id": 28, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 29, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 29, "result": "denied", "reason": "not_enrolled"}
+{"ev": "tpm", "fails": 0, "max": 3}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "seat", "user": "bob"}
+{"ev": "request", "id": 30, "peer": 1001, "op": "face_enroll", "user": "bob", "proof": {"typed": "Correct-Horse-9"}}
+{"ev": "answer", "id": 30, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 31, "peer": 0, "op": "face", "user": "ann", "service": "sudo"}
+{"ev": "answer", "id": 31, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 32, "peer": 0, "op": "authenticate", "user": "ann", "token": "991002", "service": "gdm-password"}
+{"ev": "answer", "id": 32, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 33, "peer": 1001, "op": "face_cancel", "user": "bob"}
+{"ev": "answer", "id": 33, "result": "ok"}
+{"ev": "request", "id": 34, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 34, "result": "denied", "reason": "not_permitted"}
+{"ev": "restart"}
+{"ev": "face_ready"}
+{"ev": "request", "id": 35, "peer": 0, "op": "authorize", "user": "bob"}
+{"ev": "answer", "id": 35, "result": "denied", "reason": "not_authorized"}
+{"ev": "account", "user": "ann", "status": "usable", "password": "Correct-Horse-9"}
+{"ev": "request", "id": 36, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 36, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 37, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 37, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 38, "peer": 0, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 38, "result": "authenticated", "method": "password"}
+{"ev": "request", "id": 39, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"ticket": "ticket 1"}}
+{"ev": "answer", "id": 39, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 40, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 40, "result": "denied", "reason": "not_authorized"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "tpm", "fails": 0, "max": 3}
+{"ev": "request", "id": 41, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 41, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 42, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 42, "result": "denied", "reason": "not_authorized"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 43, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 43, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 44, "peer": 0, "op": "face_enroll", "user": "ann", "proof": {"ticket": "ticket 1"}}
+{"ev": "answer", "id": 44, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 45, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 45, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 46, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 46, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 47, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 47, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 48, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 48, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 49, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 49, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 50, "peer": 0, "op": "authorize", "user": "bob"}
+{"ev": "answer", "id": 50, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 51, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 51, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 52, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"typed": "991002"}}
+{"ev": "answer", "id": 52, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 53, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 53, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 54, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 54, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 55, "peer": 1000, "op": "authenticate", "user": "ann", "token": "991002", "service": "gdm-password"}
+{"ev": "answer", "id": 55, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 56, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 56, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 57, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"typed": "991002"}, "pin": "991004"}
+{"ev": "answer", "id": 57, "result": "ok"}
+{"ev": "request", "id": 58, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 58, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 59, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 59, "result": "denied", "reason": "not_enrolled"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 60, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 60, "result": "denied", "reason": "not_enrolled"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 61, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 61, "result": "denied", "reason": "not_permitted"}
+{"ev": "tpm", "fails": 0, "max": 3}
+{"ev": "request", "id": 62, "peer": 1001, "op": "prepare", "user": "bob"}
+{"ev": "answer", "id": 62, "result": "ok"}
+{"ev": "seat", "user": "ann"}
+{"ev": "request", "id": 63, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"typed": "991004"}}
+{"ev": "answer", "id": 63, "result": "started"}
+{"ev": "request", "id": 64, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 64, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 65, "peer": 1000, "op": "status", "user": "ann"}
+{"ev": "answer", "id": 65, "result": "status"}
+{"ev": "answer", "id": 63, "result": "ok"}
+{"ev": "request", "id": 66, "peer": 0, "op": "password_changed", "user": "ann", "old": "Correct-Horse-9", "new": "Correct-Horse-9"}
+{"ev": "answer", "id": 66, "result": "ok"}
+{"ev": "request", "id": 67, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"typed": "Correct-Horse-9"}, "pin": "991005"}
+{"ev": "answer", "id": 67, "result": "ok"}
+{"ev": "request", "id": 68, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 68, "result": "ok"}
+{"ev": "request", "id": 69, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 69, "result": "ok"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 70, "peer": 1000, "op": "face_cancel", "user": "ann"}
+{"ev": "answer", "id": 70, "result": "ok"}
+{"ev": "request", "id": 71, "peer": 0, "op": "authenticate", "user": "ann", "token": "991005", "service": "polkit-1"}
+{"ev": "answer", "id": 71, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 72, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 72, "result": "ticket", "ticket": "ticket 2"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 73, "peer": 1001, "op": "face_resume", "user": "ann"}
+{"ev": "answer", "id": 73, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 74, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 74, "result": "ok"}
+{"ev": "request", "id": 75, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"ticket": "ticket 2"}, "pin": "991006"}
+{"ev": "answer", "id": 75, "result": "ok"}
+{"ev": "pass", "ms": 4000, "asleep": false}
+{"ev": "request", "id": 76, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 76, "result": "denied", "reason": "not_authorized"}
+{"ev": "pass", "ms": 300000, "asleep": false}
+{"ev": "request", "id": 77, "peer": 0, "op": "authenticate", "user": "ann", "token": "991006", "service": "gdm-password"}
+{"ev": "answer", "id": 77, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 78, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 78, "result": "started"}
+{"ev": "request", "id": 79, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 79, "result": "started"}
+{"ev": "pass", "ms": 290000, "asleep": true}
+{"ev": "request", "id": 80, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 80, "result": "started"}
+{"ev": "answer", "id": 78, "result": "authenticated", "method": "face"}
+{"ev": "request", "id": 81, "peer": 1000, "op": "face_resume", "user": "ann"}
+{"ev": "answer", "id": 81, "result": "ok"}
+{"ev": "tpm", "fails": 0, "max": 3}
+{"ev": "answer", "id": 79, "result": "denied", "reason": "face_no_match"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "seat", "user": "ann"}
+{"ev": "request", "id": 82, "peer": 0, "op": "authenticate", "user": "ann", "token": "991006", "service": "gdm-password"}
+{"ev": "answer", "id": 82, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 83, "peer": 1001, "op": "face_resume", "user": "bob"}
+{"ev": "answer", "id": 83, "result": "ok"}
+{"ev": "request", "id": 84, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"typed": "991006"}}
+{"ev": "answer", "id": 84, "result": "started"}
+{"ev": "request", "id": 85, "peer": 0, "op": "authenticate", "user": "bob", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 85, "result": "denied", "reason": "not_enrolled"}
+{"ev": "answer", "id": 80, "result": "denied", "reason": "face_no_match"}
+{"ev": "request", "id": 86, "peer": 0, "op": "face_resume", "user": "ann"}
+{"ev": "answer", "id": 86, "result": "ok"}
+{"ev": "request", "id": 87, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 87, "result": "started"}
+{"ev": "request", "id": 88, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 88, "result": "ok"}
+{"ev": "request", "id": 89, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 89, "result": "denied", "reason": "not_authorized"}
+{"ev": "answer", "id": 87, "result": "denied", "reason": "face_no_match"}
+{"ev": "request", "id": 90, "peer": 0, "op": "authenticate", "user": "ann", "token": "991006", "service": "gdm-password"}
+{"ev": "answer", "id": 90, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 91, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 91, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 92, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"ticket": "ticket 2"}}
+{"ev": "answer", "id": 92, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 93, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 93, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 94, "peer": 0, "op": "authenticate", "user": "ann", "token": "991006", "service": "polkit-1"}
+{"ev": "answer", "id": 94, "result": "denied", "reason": "boot_state_changed"}
+{"ev": "seat", "user": "bob"}
+{"ev": "request", "id": 95, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 95, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 96, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"ticket": "ticket 2"}, "pin": "991007"}
+{"ev": "answer", "id": 96, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 97, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 97, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 98, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 98, "result": "denied", "reason": "not_permitted"}
+{"ev": "account", "user": "ann", "status": "usable", "password": "Battery-Staple-7"}
+{"ev": "request", "id": 99, "peer": 0, "op": "turn_off", "user": "bob"}
+{"ev": "answer", "id": 99, "result": "ok"}
+{"ev": "answer", "id": 84, "result": "ok"}
+{"ev": "request", "id": 100, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 100, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 101, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 101, "result": "ok"}
+{"ev": "request", "id": 102, "peer": 0, "op": "authenticate", "user": "ann", "token": "Battery-Staple-7", "service": "gdm-password"}
+{"ev": "answer", "id": 102, "result": "authenticated", "method": "password"}
+{"ev": "request", "id": 103, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"typed": "991006"}, "pin": "991008"}
+{"ev": "answer", "id": 103, "result": "denied", "reason": "boot_state_changed"}
+{"ev": "request", "id": 104, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 104, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 105, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 105, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 106, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 106, "result": "ok"}
+{"ev": "request", "id": 107, "peer": 0, "op": "prepare", "user": "bob"}
+{"ev": "answer", "id": 107, "result": "ok"}
+{"ev": "tpm", "fails": 3, "max": 3}
+{"ev": "seat", "user": null}
+{"ev": "request", "id": 108, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 108, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 109, "peer": 0, "op": "password_changed", "user": "ann", "old": "Correct-Horse-9", "new": "Correct-Horse-9"}
+{"ev": "answer", "id": 109, "result": "denied", "reason": "wrong_credential"}
+{"ev": "request", "id": 110, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 110, "result": "denied", "reason": "not_permitted"}
+{"ev": "account", "user": "ann", "status": "usable", "password": "Correct-Horse-9"}
+{"ev": "account", "user": "ann", "status": "usable", "password": "Battery-Staple-7"}
+{"ev": "request", "id": 111, "peer": 1000, "op": "status", "user": "ann"}
+{"ev": "answer", "id": 111, "result": "status"}
+{"ev": "request", "id": 112, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 112, "result": "ok"}
+{"ev": "request", "id": 113, "peer": 0, "op": "authenticate", "user": "ann", "token": "991006", "service": "polkit-1"}
+{"ev": "answer", "id": 113, "result": "denied", "reason": "pin_throttled"}
+{"ev": "request", "id": 114, "peer": 0, "op": "authenticate", "user": "ann", "token": "Battery-Staple-7", "service": "polkit-1"}
+{"ev": "answer", "id": 114, "result": "authenticated", "method": "password"}
+{"ev": "request", "id": 115, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 115, "result": "ticket", "ticket": "ticket 3"}
+{"ev": "pass", "ms": 300000, "asleep": true}
+{"ev": "request", "id": 116, "peer": 1001, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 116, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 117, "peer": 1001, "op": "prepare", "user": "bob"}
+{"ev": "answer", "id": 117, "result": "ok"}
+{"ev": "request", "id": 118, "peer": 0, "op": "authenticate", "user": "bob", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 118, "result": "authenticated", "method": "password"}
+{"ev": "request", "id": 119, "peer": 1000, "op": "face_settings", "user": "ann", "always_turn": false, "proof": {"typed": "991006"}}
+{"ev": "answer", "id": 119, "result": "denied", "reason": "pin_throttled"}
+{"ev": "request", "id": 120, "peer": 0, "op": "authorize", "user": "bob"}
+{"ev": "answer", "id": 120, "result": "ticket", "ticket": "ticket 4"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "seat", "user": "ann"}
+{"ev": "request", "id": 121, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 121, "result": "ok"}
+{"ev": "request", "id": 122, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 122, "result": "denied", "reason": "not_authorized"}
+{"ev": "tpm", "fails": 0, "max": 3}
+{"ev": "seat", "user": "ann"}
+{"ev": "request", "id": 123, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"typed": "991006"}}
+{"ev": "answer", "id": 123, "result": "started"}
+{"ev": "request", "id": 124, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 124, "result": "ok"}
+{"ev": "request", "id": 125, "peer": 0, "op": "authenticate", "user": "ann", "token": "Battery-Staple-7", "service": "polkit-1"}
+{"ev": "answer", "id": 125, "result": "authenticated", "method": "password"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 126, "peer": 1001, "op": "set_pin", "user": "bob", "proof": {"ticket": "ticket 4"}, "pin": "991009"}
+{"ev": "answer", "id": 126, "result": "ok"}
+{"ev": "pass", "ms": 4000, "asleep": false}
+{"ev": "request", "id": 127, "peer": 0, "op": "authenticate", "user": "bob", "token": "Correct-Horse-9", "service": "gdm-password"}
+{"ev": "answer", "id": 127, "result": "authenticated", "method": "password"}
+{"ev": "request", "id": 128, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 128, "result": "denied", "reason": "not_permitted"}
+{"ev": "answer", "id": 123, "result": "denied", "reason": "face_not_seen"}
+{"ev": "request", "id": 129, "peer": 1001, "op": "face_cancel", "user": "bob"}
+{"ev": "answer", "id": 129, "result": "ok"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 130, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 130, "result": "started"}
+{"ev": "request", "id": 131, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 131, "result": "denied", "reason": "not_permitted"}
+{"ev": "seat", "user": "bob"}
+{"ev": "request", "id": 132, "peer": 1001, "op": "face_enroll", "user": "bob", "proof": {"typed": "Battery-Staple-7"}}
+{"ev": "answer", "id": 132, "result": "denied", "reason": "wrong_credential"}
+{"ev": "answer", "id": 130, "result": "denied", "reason": "face_no_match"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "account", "user": "ann", "status": "usable", "password": "Correct-Horse-9"}
+{"ev": "request", "id": 133, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"ticket": "ticket 3"}, "pin": "991010"}
+{"ev": "answer", "id": 133, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 134, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"ticket": "ticket 3"}}
+{"ev": "answer", "id": 134, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 135, "peer": 1001, "op": "face_settings", "user": "ann", "always_turn": false, "proof": {"typed": "991006"}}
+{"ev": "answer", "id": 135, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 136, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 136, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 137, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 137, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 138, "peer": 0, "op": "authenticate", "user": "bob", "token": "991009", "service": "polkit-1"}
+{"ev": "answer", "id": 138, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 139, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 139, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 140, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 140, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 141, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 141, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 142, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 142, "result": "denied", "reason": "face_unavailable"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 143, "peer": 1001, "op": "turn_off", "user": "ann"}
+{"ev": "answer", "id": 143, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 144, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 144, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 145, "peer": 1000, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 145, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 4000, "asleep": false}
+{"ev": "request", "id": 146, "peer": 0, "op": "authenticate", "user": "ann", "token": "991006", "service": "gdm-password"}
+{"ev": "answer", "id": 146, "result": "authenticated", "method": "pin"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 147, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 147, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 290000, "asleep": false}
+{"ev": "request", "id": 148, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 148, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 149, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 149, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 150, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 150, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 151, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 151, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 152, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 152, "result": "denied", "reason": "face_unavailable"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 153, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 153, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 154, "peer": 0, "op": "face", "user": "ann", "service": "sudo"}
+{"ev": "answer", "id": 154, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 155, "peer": 1001, "op": "face_enroll", "user": "bob", "proof": {"ticket": "ticket 4"}}
+{"ev": "answer", "id": 155, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 156, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 156, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 157, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"typed": "Battery-Staple-7"}, "pin": "991011"}
+{"ev": "answer", "id": 157, "result": "denied", "reason": "wrong_credential"}
+{"ev": "request", "id": 158, "peer": 0, "op": "face_cancel", "user": "ann"}
+{"ev": "answer", "id": 158, "result": "ok"}
+{"ev": "request", "id": 159, "peer": 1000, "op": "face_enroll", "user": "bob", "proof": {"typed": "991009"}}
+{"ev": "answer", "id": 159, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 160, "peer": 1000, "op": "authenticate", "user": "ann", "token": "991006", "service": "gdm-password"}
+{"ev": "answer", "id": 160, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 161, "peer": 0, "op": "authenticate", "user": "ann", "token": "991006", "service": "gdm-password"}
+{"ev": "answer", "id": 161, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 162, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"ticket": "made up"}, "pin": "991012"}
+{"ev": "answer", "id": 162, "result": "denied", "reason": "not_authorized"}
+{"ev": "tpm", "fails": 0, "max": 3}
+{"ev": "request", "id": 163, "peer": 0, "op": "face", "user": "ann", "service": "sudo"}
+{"ev": "answer", "id": 163, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 164, "peer": 0, "op": "authenticate", "user": "ann", "token": "991006", "service": "polkit-1"}
+{"ev": "answer", "id": 164, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 165, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"ticket": "ticket 3"}, "pin": "991013"}
+{"ev": "answer", "id": 165, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 166, "peer": 0, "op": "authorize", "user": "bob"}
+{"ev": "answer", "id": 166, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 167, "peer": 0, "op": "face", "user": "ann", "service": "sudo"}
+{"ev": "answer", "id": 167, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 168, "peer": 0, "op": "authenticate", "user": "bob", "token": "Battery-Staple-7", "service": "polkit-1"}
+{"ev": "answer", "id": 168, "result": "denied", "reason": "wrong_credential"}
+{"ev": "request", "id": 169, "peer": 1000, "op": "face_settings", "user": "ann", "always_turn": false, "proof": {"ticket": "ticket 3"}}
+{"ev": "answer", "id": 169, "result": "denied", "reason": "not_authorized"}
+{"ev": "seat", "user": "bob"}
+{"ev": "request", "id": 170, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 170, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 171, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 171, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 172, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 172, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 173, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"ticket": "ticket 3"}}
+{"ev": "answer", "id": 173, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 174, "peer": 1000, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 174, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 175, "peer": 1001, "op": "face_settings", "user": "bob", "always_turn": false, "proof": {"ticket": "ticket 4"}}
+{"ev": "answer", "id": 175, "result": "ok"}
+{"ev": "request", "id": 176, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 176, "result": "denied", "reason": "face_unavailable"}
+{"ev": "request", "id": 177, "peer": 1001, "op": "set_pin", "user": "bob", "proof": {"typed": "Correct-Horse-9"}, "pin": "991014"}
+{"ev": "answer", "id": 177, "result": "ok"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 178, "peer": 1000, "op": "face_settings", "user": "ann", "always_turn": true, "proof": {"typed": "991006"}}
+{"ev": "answer", "id": 178, "result": "ok"}
+{"ev": "request", "id": 179, "peer": 0, "op": "turn_off", "user": "ann"}
+{"ev": "answer", "id": 179, "result": "ok"}
+{"ev": "request", "id": 180, "peer": 1000, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 180, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 181, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"ticket": "ticket 3"}, "pin": "1234"}
+{"ev": "answer", "id": 181, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 182, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"ticket": "ticket 3"}, "pin": "991015"}
+{"ev": "answer", "id": 182, "result": "denied", "reason": "not_authorized"}
+{"ev": "tpm", "fails": 0, "max": 3}
+{"ev": "seat", "user": "ann"}
+{"ev": "pass", "ms": 258900000, "asleep": true}
+{"ev": "request", "id": 183, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"typed": "Correct-Horse-9"}}
+{"ev": "answer", "id": 183, "result": "denied", "reason": "not_enrolled"}
+{"ev": "seat", "user": null}
+{"ev": "seat", "user": "ann"}
+{"ev": "request", "id": 184, "peer": 1000, "op": "face_settings", "user": "ann", "always_turn": true, "proof": {"ticket": "made up"}}
+{"ev": "answer", "id": 184, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 185, "peer": 0, "op": "status", "user": "ann"}
+{"ev": "answer", "id": 185, "result": "status"}
+{"ev": "request", "id": 186, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 186, "result": "denied", "reason": "not_enrolled"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 187, "peer": 1000, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 187, "result": "ok"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 300000, "asleep": false}
+{"ev": "request", "id": 188, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 188, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 189, "peer": 1001, "op": "prepare", "user": "bob"}
+{"ev": "answer", "id": 189, "result": "ok"}
+{"ev": "request", "id": 190, "peer": 0, "op": "authenticate", "user": "bob", "token": "991014", "service": "polkit-1"}
+{"ev": "answer", "id": 190, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 191, "peer": 0, "op": "authorize", "user": "bob"}
+{"ev": "answer", "id": 191, "result": "ticket", "ticket": "ticket 5"}
+{"ev": "request", "id": 192, "peer": 0, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 192, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 193, "peer": 0, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "gdm-password"}
+{"ev": "answer", "id": 193, "result": "denied", "reason": "not_enrolled"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 194, "peer": 1001, "op": "prepare", "user": "bob"}
+{"ev": "answer", "id": 194, "result": "ok"}
+{"ev": "request", "id": 195, "peer": 1001, "op": "face_enroll", "user": "bob", "proof": {"ticket": "ticket 5"}}
+{"ev": "answer", "id": 195, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 196, "peer": 1001, "op": "prepare", "user": "bob"}
+{"ev": "answer", "id": 196, "result": "ok"}
+{"ev": "request", "id": 197, "peer": 1001, "op": "prepare", "user": "bob"}
+{"ev": "answer", "id": 197, "result": "ok"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 198, "peer": 0, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 198, "result": "denied", "reason": "not_enrolled"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 199, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 199, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 200, "peer": 0, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 200, "result": "denied", "reason": "not_enrolled"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 201, "peer": 0, "op": "prepare", "user": "ann"}
+{"ev": "answer", "id": 201, "result": "ok"}
+{"ev": "request", "id": 202, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 202, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 203, "peer": 1000, "op": "face_resume", "user": "ann"}
+{"ev": "answer", "id": 203, "result": "ok"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 204, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"typed": "Correct-Horse-9"}}
+{"ev": "answer", "id": 204, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 205, "peer": 1000, "op": "face_cancel", "user": "ann"}
+{"ev": "answer", "id": 205, "result": "ok"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 206, "peer": 1000, "op": "status", "user": "ann"}
+{"ev": "answer", "id": 206, "result": "status"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "tpm", "fails": 0, "max": 3}
+{"ev": "request", "id": 207, "peer": 1001, "op": "status", "user": "bob"}
+{"ev": "answer", "id": 207, "result": "status"}
+{"ev": "seat", "user": "ann"}
+{"ev": "request", "id": 208, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"typed": "Correct-Horse-9"}}
+{"ev": "answer", "id": 208, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 209, "peer": 1001, "op": "set_pin", "user": "bob", "proof": {"ticket": "ticket 5"}, "pin": "991016"}
+{"ev": "answer", "id": 209, "result": "ok"}
+{"ev": "request", "id": 210, "peer": 1001, "op": "prepare", "user": "bob"}
+{"ev": "answer", "id": 210, "result": "ok"}
+{"ev": "request", "id": 211, "peer": 0, "op": "authenticate", "user": "bob", "token": "991016", "service": "polkit-1"}
+{"ev": "answer", "id": 211, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 212, "peer": 0, "op": "authorize", "user": "bob"}
+{"ev": "answer", "id": 212, "result": "ticket", "ticket": "ticket 6"}
+{"ev": "request", "id": 213, "peer": 1001, "op": "face_enroll", "user": "bob", "proof": {"ticket": "ticket 6"}}
+{"ev": "answer", "id": 213, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 214, "peer": 0, "op": "face", "user": "ann", "service": "sudo"}
+{"ev": "answer", "id": 214, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 215, "peer": 0, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 215, "result": "denied", "reason": "not_enrolled"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 216, "peer": 1001, "op": "prepare", "user": "bob"}
+{"ev": "answer", "id": 216, "result": "ok"}
+{"ev": "request", "id": 217, "peer": 1000, "op": "face_resume", "user": "ann"}
+{"ev": "answer", "id": 217, "result": "ok"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 218, "peer": 0, "op": "authenticate", "user": "bob", "token": "991016", "service": "polkit-1"}
+{"ev": "answer", "id": 218, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 219, "peer": 0, "op": "authorize", "user": "bob"}
+{"ev": "answer", "id": 219, "result": "ticket", "ticket": "ticket 7"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 220, "peer": 1000, "op": "set_pin", "user": "ann", "proof": {"ticket": "ticket 3"}, "pin": "991017"}
+{"ev": "answer", "id": 220, "result": "denied", "reason": "not_authorized"}
+{"ev": "request", "id": 221, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 221, "result": "denied", "reason": "not_enrolled"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 222, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 222, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 223, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 223, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 224, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 224, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 225, "peer": 1000, "op": "face_resume", "user": "ann"}
+{"ev": "answer", "id": 225, "result": "ok"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 226, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"typed": "Correct-Horse-9"}}
+{"ev": "answer", "id": 226, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 227, "peer": 1000, "op": "face_enroll", "user": "ann", "proof": {"ticket": "made up"}}
+{"ev": "answer", "id": 227, "result": "denied", "reason": "not_enrolled"}
+{"ev": "pass", "ms": 9000, "asleep": false}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 228, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 228, "result": "denied", "reason": "not_permitted"}
+{"ev": "request", "id": 229, "peer": 0, "op": "face", "user": "ann", "service": "sudo"}
+{"ev": "answer", "id": 229, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 230, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 230, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 231, "peer": 0, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 231, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 232, "peer": 0, "op": "face", "user": "bob", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 232, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 233, "peer": 0, "op": "face", "user": "ann", "service": "gdm-tess-face"}
+{"ev": "answer", "id": 233, "result": "denied", "reason": "not_enrolled"}
+{"ev": "request", "id": 234, "peer": 1000, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 234, "result": "denied", "reason": "not_permitted"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 235, "peer": 0, "op": "authorize", "user": "ann"}
+{"ev": "answer", "id": 235, "result": "denied", "reason": "not_authorized"}
+{"ev": "seat", "user": "bob"}
+{"ev": "request", "id": 236, "peer": 0, "op": "authenticate", "user": "bob", "token": "90210", "service": "gdm-password"}
+{"ev": "answer", "id": 236, "result": "denied", "reason": "wrong_credential"}
+{"ev": "request", "id": 237, "peer": 1001, "op": "prepare", "user": "bob"}
+{"ev": "answer", "id": 237, "result": "ok"}
+{"ev": "tpm", "fails": 0, "max": 3}
+{"ev": "seat", "user": "bob"}
+{"ev": "request", "id": 238, "peer": 0, "op": "authenticate", "user": "ann", "token": "Correct-Horse-9", "service": "polkit-1"}
+{"ev": "answer", "id": 238, "result": "denied", "reason": "not_enrolled"}
+{"ev": "pass", "ms": 1000, "asleep": false}
+{"ev": "request", "id": 239, "peer": 0, "op": "authenticate", "user": "bob", "token": "991016", "service": "polkit-1"}
+{"ev": "answer", "id": 239, "result": "authenticated", "method": "pin"}
+{"ev": "request", "id": 240, "peer": 1001, "op": "face_enroll", "user": "bob", "proof": {"typed": "991016"}}

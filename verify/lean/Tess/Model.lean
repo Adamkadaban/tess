@@ -59,13 +59,48 @@ structure Face where
   who : Nat
 deriving DecidableEq, Repr
 
+inductive ColorPref
+  | normal | required | skip
+deriving DecidableEq, Repr
+
+def ColorPref.strength : ColorPref → Nat
+  | .required => 2
+  | .normal => 1
+  | .skip => 0
+
+structure FacePrefs where
+  turn : Bool := false
+  color : ColorPref := .normal
+deriving DecidableEq, Repr
+
+def FacePrefs.easier (old new : FacePrefs) : Bool :=
+  (old.turn && !new.turn) || new.color.strength < old.color.strength
+
+@[simp] theorem FacePrefs.not_easier (p : FacePrefs) : p.easier p = false := by simp [FacePrefs.easier]
+
+structure FaceEdit where
+  turn : Option Bool := none
+  colorOnly : Option Bool := none
+  skipColor : Option Bool := none
+deriving DecidableEq, Repr
+
+def FaceEdit.apply (e : FaceEdit) (p : FacePrefs) : FacePrefs :=
+  ⟨e.turn.getD p.turn,
+    if e.colorOnly == some true then .required else if e.skipColor == some true then .skip
+    else if e.colorOnly.getD (p.color == .required) then .required
+    else if e.skipColor.getD (p.color == .skip) then .skip else .normal⟩
+
+def FaceEdit.needsProof (e : FaceEdit) (p : FacePrefs) : Bool :=
+  (p.turn && e.turn == some false) || (p.color == .required && e.colorOnly == some false) ||
+    (p.color != .skip && e.skipColor == some true)
+
 /-- `store::UserState`, the file in `/var/lib/tess/users`. -/
 structure Disk where
   blob : Blob
   /-- The key, encrypted with a login password. -/
   byPassword : Option (Secret × Key)
   face : Option Face
-  alwaysTurn : Bool
+  prefs : FacePrefs
 deriving DecidableEq, Repr
 
 structure World where
@@ -75,9 +110,16 @@ structure World where
   awake : Time
   account : Uid → Account
   disk : Uid → Option Disk
-  /-- The TPM's count of wrong tries, and how many it takes to lock. 0 means that it never locks. -/
+  /-- The TPM's counter and limit. A zero limit allows no try. -/
   tpmFails : Nat
   tpmMax : Nat
+  /-- Failure recovery interval, in milliseconds. Zero means no timed recovery. -/
+  interval : Time := 1000 * second
+  /-- Enumeration of local identities, including the owners of initial disk files. -/
+  uids : List Nat := []
+  /-- The loaded policy may choose a shorter expiry. An invalid policy does not start face. -/
+  faceLifetime : Option Time := none
+  validServices : Bool := true
   /-- Whose session is in front of the screen. -/
   seat : Option Uid
   /-- Requests are numbered in the order in which tessd starts on them. -/
@@ -91,6 +133,8 @@ structure Service where
   polkit : Bool
   /-- `face.toml` lists it. -/
   face : Bool
+  /-- A display manager or console that needs the password when starting a session. -/
+  signIn : Bool := false
 deriving DecidableEq, Repr
 
 inductive Proof
@@ -109,7 +153,7 @@ inductive Request
   | setPin (u : Uid) (proof : Proof) (pin : Secret) (pcrsOk : Bool)
   | turnOff (u : Uid)
   | faceEnroll (u : Uid) (proof : Proof)
-  | faceSettings (u : Uid) (alwaysTurn : Bool) (proof : Option Proof)
+  | faceSettings (u : Uid) (edit : FaceEdit) (proof : Option Proof)
   | faceRemove (u : Uid)
   | faceCancel (u : Uid)
   | faceResume (u : Uid)
@@ -144,6 +188,8 @@ inductive Seen
   | matched
   /-- `FaceNoMatch` or `FaceNotTurned`. -/
   | mismatch
+  /-- The worker failed after comparing a face. Its reservation must still be charged. -/
+  | comparedError
   /-- Nobody in view, stopped, no camera, a crash. -/
   | nothing
   | enrolled (who : Nat)
@@ -239,7 +285,7 @@ deriving DecidableEq, Repr
 inductive Change
   | setPin (pin : Secret) (pcrsOk : Bool)
   | enroll
-  | easier
+  | easier (prefs : FacePrefs)
 deriving DecidableEq, Repr
 
 inductive Next
@@ -273,10 +319,15 @@ structure State where
   /-- `face` and `face_policy` are set. -/
   faceOn : Bool
   busy : Option Busy
+  /-- `wrong_pins.by`, oldest first, and the awake time of the last wrong PIN. -/
+  wrong : List Nat := []
+  lastWrong : Time := 0
+  /-- Request IDs below this per-user cutoff belong to a retired face policy or enrollment. -/
+  cutoff : Uid → ReqId := fun _ => 0
 
 /-! ## The code, with a switch for each line that a property needs
 
-The default is the fixed code. `Code.old` is the code at the base commit. The other switches exist only to show that
+The default is the fixed code. `Code.old` reintroduces historical decisions from the base commit. The switches show that
 the properties notice when a check is missing. -/
 
 structure Code where
@@ -325,6 +376,8 @@ def Code.old : Code :=
     countLate := false, ageAgain := false, sleepCounts := false, stampFirst := false, onlyAppPrepares := false,
     quietStart := false, carefulTry := false, frontOnly := false }
 
+def expiry (c : Code) (w : World) : Time := min c.reauthAfter (w.faceLifetime.getD c.reauthAfter)
+
 /-- tessd has just started. -/
 def freshState (c : Code) (w : World) : State where
   world := w
@@ -358,7 +411,17 @@ def obviousPin : Secret → Bool
 def goodNewPin (p : Secret) : Bool := validPin p && !obviousPin p
 
 /-- `pin_attempt_allowed` -/
-def attemptAllowed (c : Code) (w : World) : Bool := w.tpmMax = 0 || w.tpmFails + c.tpmReserve < w.tpmMax
+def attemptAllowed (c : Code) (w : World) : Bool := w.tpmFails + c.tpmReserve < w.tpmMax
+
+/-- `WrongPins::counted`: keep only the suffix that both clocks and the TPM counter permit. -/
+def countedWrong (s : State) : List Nat :=
+  let aged := (s.world.awake - s.lastWrong) / s.world.interval
+  let keep := min (s.wrong.length - aged) s.world.tpmFails
+  s.wrong.drop (s.wrong.length - keep)
+
+def usedShare (s : State) (u : Uid) : Bool :=
+  (countedWrong s).count u ≥ max 2 (s.world.tpmMax / 2) &&
+    (s.world.uids.eraseDups.filter fun v => (s.world.disk v).isSome && (s.world.account v).status != .missing).length > 1
 
 /-- `is_prepared` -/
 def isPrepared (w : World) (m : User) : Bool :=
@@ -392,8 +455,9 @@ namespace State
 
 def setUser (s : State) (u : Uid) (m : User) : State := { s with users := upd s.users u m }
 
-def setDisk (s : State) (u : Uid) (d : Option Disk) : State :=
-  { s with world := { s.world with disk := upd s.world.disk u d } }
+def setDisk (s : State) (u : Uid) (d : Option Disk) (retire : Bool := false) : State :=
+  { s with world := { s.world with disk := upd s.world.disk u d }
+           cutoff := if retire then upd s.cutoff u s.world.nextId else s.cutoff }
 
 def setBusy (s : State) (b : Option Busy) : State := { s with busy := b }
 
@@ -407,7 +471,7 @@ end State
 /-! ## Before the slow work -/
 
 /-- The start of `authenticate`, up to the TPM or Argon2. `prepared` is what `is_prepared` says. -/
-def startCheck (c : Code) (s : State) (u : Uid) (token : Secret) (prepared : Bool) (io : Io) : Except Out How :=
+def startCheck (c : Code) (s : State) (u : Uid) (token : Secret) (prepared : Bool) (io : Io) (pin : Bool) : Except Out How :=
   match s.world.disk u with
   | none =>
     if !prepared then .error (.denied .notEnrolled)
@@ -418,9 +482,9 @@ def startCheck (c : Code) (s : State) (u : Uid) (token : Secret) (prepared : Boo
     if !usable s.world u then .error (.denied .notPermitted)
     else if token = (s.world.account u).password then .ok .password
     -- `key_from_pin`
-    else if !validPin token then .error (.denied .wrongCredential)
+    else if !pin || !validPin token then .error (.denied .wrongCredential)
     else if io = .tpmFails then .error .error
-    else if !attemptAllowed c s.world then .error (.denied .pinThrottled)
+    else if !attemptAllowed c s.world || usedShare s u then .error (.denied .pinThrottled)
     else .ok .pin
 
 /-- A password is checked here, a PIN by the TPM. -/
@@ -433,9 +497,13 @@ def How.method : How → Method
   | .pin => .pin
 
 /-- `authenticate` until it waits. -/
+def pinEnabled (s : State) (u : Uid) : Next → Bool
+  | .answer svc => !svc.signIn || s.world.seat == some u
+  | .change _ => true
+
 def beginCheck (c : Code) (s : State) (id : ReqId) (u : Uid) (token : Secret) (prepared : Bool) (next : Next)
     (io : Io) : State × Out :=
-  match startCheck c s u token prepared io with
+  match startCheck c s u token prepared io (pinEnabled s u next) with
   | .error out => (s, out)
   | .ok how =>
     (s.setBusy (some ⟨id, u, .check token how ⟨s.world.now, s.world.awake⟩ next⟩), how.out)
@@ -446,11 +514,11 @@ def startEnroll (s : State) (id : ReqId) (u : Uid) : State × Out :=
   | none => (s, .denied .faceNotEstablished)
   | some _ => ({ s with attempts := ⟨id, u, true, s.world.now, false⟩ :: s.attempts }, .started)
 
-/-- Save `face_always_turn`. -/
-def setTurn (s : State) (u : Uid) (on : Bool) (io : Io) : State × Out :=
+/-- Save the effective turn and color preferences. -/
+def setPrefs (s : State) (u : Uid) (prefs : FacePrefs) (io : Io) : State × Out :=
   match s.world.disk u with
   | none => (s, .denied .notEnrolled)
-  | some d => if io = .diskFails then (s, .error) else (s.setDisk u (some { d with alwaysTurn := on }), .ok)
+  | some d => if io = .diskFails then (s, .error) else (s.setDisk u (some { d with prefs }) (prefs != d.prefs), .ok)
 
 /-- `prove`, followed at once by what needs no slow work. -/
 def beginChange (c : Code) (s : State) (id : ReqId) (u : Uid) (proof : Proof) (prepared : Bool) (ch : Change) (io : Io) :
@@ -463,7 +531,7 @@ def beginChange (c : Code) (s : State) (id : ReqId) (u : Uid) (proof : Proof) (p
     match ch with
     | .setPin _ _ => (s.setBusy (some ⟨id, u, .change ch⟩), .wait)
     | .enroll => startEnroll s id u
-    | .easier => setTurn s u false io
+    | .easier prefs => setPrefs s u prefs io
 
 /-- `face_verify_job` with `face_allowed`. -/
 def startFace (c : Code) (s : State) (id : ReqId) (u : Uid) (service : Service) : State × Out :=
@@ -482,7 +550,7 @@ def startFace (c : Code) (s : State) (id : ReqId) (u : Uid) (service : Service) 
       else match m.session with
       | none => (s, .denied .faceNotEstablished)
       | some ses =>
-        if c.reauthAfter ≤ s.world.now - ses.signedIn then (s, .denied .faceNotEstablished)
+        if expiry c s.world ≤ s.world.now - ses.signedIn then (s, .denied .faceNotEstablished)
         else if 5 ≤ m.failures + (if c.countRunning then running s.attempts u else 0) then
           (s, .denied .faceNotEstablished)
         else if ses.key ≠ f.key then (s, .denied .faceOutdated)
@@ -510,7 +578,7 @@ def turnOff (c : Code) (s : State) (u : Uid) (io : Io) : State × Out :=
     session := none, password := none
     ticket := if c.turnOffRevokes then none else m.ticket
     typedForPolkit := if c.turnOffRevokes then none else m.typedForPolkit }
-  let s := (s.setUser u m').setDisk u none
+  let s := (s.setUser u m').setDisk u none c.turnOffStopsEnroll
   (if c.turnOffStopsEnroll then s.cancel u true else s, .ok)
 
 /-- `begin` and `dispatch`, for a caller who may ask this. -/
@@ -542,19 +610,20 @@ def start (c : Code) (s : State) (id : ReqId) (peer : Uid) (r : Request) (io : I
     else match s.world.disk u with
     | none => (s, .denied .notEnrolled)
     | some _ => beginChange c s id u proof false .enroll io
-  | .faceSettings u on proof =>
+  | .faceSettings u edit proof =>
     match s.world.disk u with
     | none => (s, .denied .notEnrolled)
     | some d =>
-      if c.proofForEasier && d.alwaysTurn && !on then
+      let prefs := edit.apply d.prefs
+      if c.proofForEasier && edit.needsProof d.prefs then
         match proof with
         | none => (s, .denied .notAuthorized)
-        | some p => beginChange c s id u p false .easier io
-      else setTurn s u on io
+        | some p => beginChange c s id u p false (.easier prefs) io
+      else setPrefs s u prefs io
   | .faceRemove u =>
     match s.world.disk u with
     | none => (s, .denied .notEnrolled)
-    | some d => if io = .diskFails then (s, .error) else (s.setDisk u (some { d with face := none }), .ok)
+    | some d => if io = .diskFails then (s, .error) else (s.setDisk u (some { d with face := none }) true, .ok)
   | .faceCancel u =>
     let s := s.setUser u { s.users u with typing := some s.world.awake }
     (if c.cancelStops then s.cancel u false else s, .ok)
@@ -583,9 +652,10 @@ def openKey (s : State) (u : Uid) (token : Secret) (how : How) (io : Io) : State
     | none => (s, .ok none)
   | .pin, none => (s, .error .error)
   | .pin, some d =>
-    if s.world.tpmMax ≠ 0 && s.world.tpmMax ≤ s.world.tpmFails then (s, .error (.denied .tpmLockout))
+    if s.world.tpmMax ≤ s.world.tpmFails then (s, .error (.denied .tpmLockout))
     else if d.blob.pin = token then (s, .ok (some d.blob.key))
-    else ({ s with world := { s.world with tpmFails := s.world.tpmFails + 1 } }, .error (.denied .wrongCredential))
+    else ({ s with world := { s.world with tpmFails := s.world.tpmFails + 1 },
+                   wrong := countedWrong s ++ [u], lastWrong := s.world.awake }, .error (.denied .wrongCredential))
 
 /-- What `authenticate` remembers when the secret was right. -/
 def remember (c : Code) (s : State) (u : Uid) (token : Secret) (key : Option Key) (stamp : Stamp) : User :=
@@ -615,7 +685,7 @@ def endCheck (c : Code) (s : State) (b : Busy) (token : Secret) (how : How) (sta
       (s, .signedIn how.method)
 
 /-- What `set_pin` writes. `kept` is the old file and the user's key, if both are there. -/
-def newDisk (m : User) (kept : Option (Disk × Key)) (pin : Secret) (random : Nat) : Disk :=
+def newDisk (m : User) (kept : Option (Disk × Key)) (pin : Secret) (random : Nat) (prefs : FacePrefs) : Disk :=
   match kept with
   | some (d, k) =>
     { d with
@@ -625,7 +695,7 @@ def newDisk (m : User) (kept : Option (Disk × Key)) (pin : Secret) (random : Na
     { blob := ⟨pin, random, random⟩
       byPassword := m.password.map (·, random)
       face := none
-      alwaysTurn := false }
+      prefs := prefs }
 
 /-- `set_pin` after `prove`, until the new PIN is sealed. -/
 def sealPin (c : Code) (s : State) (b : Busy) (pin : Secret) (pcrsOk : Bool) (io : Io) (random : Nat) : State × Out :=
@@ -644,7 +714,7 @@ def savePin (c : Code) (s : State) (u : Uid) (pin : Secret) (io : Io) (random : 
     let kept := match s.world.disk u, m.session with
       | some d, some ses => some (d, ses.key)
       | _, _ => none
-    let d := newDisk m kept pin random
+    let d := newDisk m kept pin random (((s.world.disk u).map (·.prefs)).getD {})
     let session := if c.keepTypedTime then m.typedAt.map (⟨d.blob.key, ·⟩) else some ⟨d.blob.key, s.world.now⟩
     ((s.setUser u { m with
         password := none, session := session
@@ -670,7 +740,7 @@ def go (c : Code) (s : State) (b : Busy) (io : Io) (random : Nat) : State × Out
   | .change (.setPin pin pcrsOk) => sealPin c (s.setBusy none) b pin pcrsOk io random
   | .save pin random => savePin c (s.setBusy none) b.user pin io random
   | .change .enroll => startEnroll (s.setBusy none) b.id b.user
-  | .change .easier => setTurn (s.setBusy none) b.user false io
+  | .change (.easier prefs) => setPrefs (s.setBusy none) b.user prefs io
   | .rewrap old new => endRewrap (s.setBusy none) b.user old new io
 
 /-- `finish_face`. -/
@@ -680,30 +750,32 @@ def finishFace (c : Code) (s : State) (a : Attempt) (seen : Seen) (io : Io) : St
   let m := s.users u
   match seen with
   | .matched =>
-    if a.cancelled then (s, .denied .faceNotSeen)
-    else if !usable s.world u then (s, .denied .notPermitted)
+    let charged := s.setUser u { m with failures := m.failures + 1 }
+    if a.cancelled || a.id < s.cutoff u then (charged, .denied .faceNotSeen)
+    else if !usable s.world u || s.world.seat != some u then (charged, .denied .notPermitted)
     else if c.ageAgain && (match m.session with
-      | some ses => decide (c.reauthAfter ≤ s.world.now - ses.signedIn)
-      | none => true) then (s, .denied .faceNotEstablished)
+      | some ses => decide (expiry c s.world ≤ s.world.now - ses.signedIn)
+      | none => true) then (charged, .denied .faceNotEstablished)
     else (s.setUser u { m with failures := 0 }, .signedIn .face)
   | .mismatch =>
     let typedSince := match m.session with | some ses => decide (a.started < ses.signedIn) | none => false
     (if c.countLate || !typedSince then s.setUser u { m with failures := m.failures + 1 } else s, .denied .faceNoMatch)
+  | .comparedError => (s.setUser u { m with failures := m.failures + 1 }, .denied .faceUnavailable)
   | .nothing => (s, .denied .faceNotSeen)
   | .enrolled who =>
-    if a.cancelled then (s, .denied .faceNotSeen)
-    else if !usable s.world u then (s, .denied .notPermitted)
+    if a.cancelled || a.id < s.cutoff u then (s, .denied .faceNotSeen)
+    else if !usable s.world u || s.world.seat != some u then (s, .denied .notPermitted)
     else match s.world.disk u, m.session with
     | none, _ => (s, .denied .notEnrolled)
     | _, none => (s, .denied .faceNotEstablished)
     | some d, some ses =>
-      if io = .diskFails then (s, .error) else (s.setDisk u (some { d with face := some ⟨ses.key, who⟩ }), .ok)
+      if io = .diskFails then (s, .error) else (s.setDisk u (some { d with face := some ⟨ses.key, who⟩ }) true, .ok)
 
 /-! ## One step -/
 
 /-- An enrollment never says who someone is, and a look never makes a new face. -/
 def fits (a : Attempt) : Seen → Bool
-  | .matched | .mismatch => !a.enroll
+  | .matched | .mismatch | .comparedError => !a.enroll
   | .enrolled _ => a.enroll
   | .nothing => true
 
@@ -712,11 +784,13 @@ def step (c : Code) (s : State) (e : Event) : Option (State × Out) :=
   match e with
   | .pass d asleep => some ({ s with world := { w with
       now := w.now + d, awake := if asleep then w.awake else w.awake + d } }, .quiet)
-  | .account u a => some ({ s with world := { w with account := upd w.account u a } }, .quiet)
+  | .account u a => some ({ s with world := { w with account := upd w.account u a, uids := w.uids.insert u } }, .quiet)
   | .tpm fails max => some ({ s with world := { w with tpmFails := fails, tpmMax := max } }, .quiet)
   | .seat who => some ({ s with world := { w with seat := who } }, .quiet)
   | .restart => some (freshState c w, .quiet)
-  | .faceReady => if s.busy.isSome then none else some ({ s with faceOn := true }, .quiet)
+  | .faceReady => if s.busy.isSome then none else some ({ s with
+      faceOn := w.validServices && w.faceLifetime.getD c.reauthAfter ≤ c.reauthAfter
+      cutoff := fun _ => w.nextId }, .quiet)
   | .request id peer r io random =>
     if s.busy.isSome || id ≠ w.nextId then none else
     let s := { s with world := { w with nextId := id + 1 } }

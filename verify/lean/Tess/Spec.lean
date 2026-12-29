@@ -129,10 +129,10 @@ def FaceAdded (u : Uid) (e : Entry) : Prop :=
   | some new => (e.before.disk u).bind (·.face) ≠ some new
   | none => False
 
-/-- The head turn is no longer always asked for. -/
+/-- A head turn is no longer required, color is no longer required, or color checks may now be skipped. -/
 def FaceEasier (u : Uid) (e : Entry) : Prop :=
   match e.before.disk u, e.after.disk u with
-  | some old, some new => old.alwaysTurn = true ∧ new.alwaysTurn = false
+  | some old, some new => old.prefs.easier new.prefs = true
   | _, _ => False
 
 /-- tessd says that `u` is authenticated. -/
@@ -224,8 +224,8 @@ def mismatches (u : Uid) : Trace → Nat
 /-- **P8 Five tries.** -/
 def P8 (e : Entry) (past : Trace) : Prop := ∀ u, mismatches u (e :: past) ≤ 5
 
-/-- At least two tries are left, or the TPM never locks. -/
-def TwoTriesLeft (w : World) : Prop := w.tpmMax = 0 ∨ w.tpmFails + 2 ≤ w.tpmMax
+/-- At least two tries are left. A zero limit refuses every try. -/
+def TwoTriesLeft (w : World) : Prop := w.tpmFails + 2 ≤ w.tpmMax
 
 /-- **P9 Last TPM try.** When tessd reads the counter and sends a PIN, at least two tries are left. A step of tessd that
 costs a try is the end of such a request. -/
@@ -253,6 +253,6 @@ def P4Memory (s s' : State) (e : Event) (past : Trace) : Prop :=
       | .request _ p _ _ _ => p = peer
       | _ => Once (fun e _ => ∃ v, Asks id v (fun p _ => p = peer) e) past) →
     s'.users u = s.users u ∧ (s'.attempts.filter (·.user = u)) = s.attempts.filter (·.user = u) ∧
-      s'.world.disk u = s.world.disk u
+      s'.world.disk u = s.world.disk u ∧ s'.cutoff u = s.cutoff u
 
 end Tess

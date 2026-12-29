@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Give recorded infrared sessions a color sensor.
 
-    color.py PHOTO SESSION_DIR KIND [--at X,Y] [--width W]
+    color.py PHOTO SESSION_DIR KIND [--at X,Y] [--width W] [--enrolled SESSION_DIR]
 
 Writes SESSION_DIR/color/NNNN.ppm: 640x480 pictures of the face in PHOTO, as a webcam would take them
 while its exposure settles. KIND is what is in front of the camera:
@@ -10,6 +10,9 @@ while its exposure settles. KIND is what is in front of the camera:
     print    a gray picture, as an infrared print looks to the eye
     tinted   the same, printed in a skin tone
     dark     the person in a dark room, or a covered lens
+
+--at and --width are for a face as far away as in the enrollment. With --enrolled, they follow the infrared
+face in this session, as with two sensors side by side. Without it, tess finds no face there in color.
 
 Needs opencv-python-headless and numpy, and the YuNet model in models/.
 """
@@ -27,10 +30,23 @@ ap.add_argument("session")
 ap.add_argument("kind", choices=("live", "print", "tinted", "dark"))
 ap.add_argument("--at", default="320,230", help="centre of the face")
 ap.add_argument("--width", type=float, default=110)
+ap.add_argument("--enrolled", help="the infrared session of the enrollment")
 ap.add_argument("--model", default=os.path.join(HERE, "../../models/yunet.onnx"))
 ap.add_argument("--seed", type=int, default=0)
 a = ap.parse_args()
 rng = np.random.default_rng(a.seed)
+
+
+
+def infrared_face(session):
+    for name in sorted(f for f in os.listdir(session) if f.endswith(".pgm")):
+        frame = cv2.imread(os.path.join(session, name))
+        found = cv2.FaceDetectorYN.create(a.model, "", (frame.shape[1], frame.shape[0]), 0.8).detect(frame)[1]
+        if found is not None:
+            x, y, w, h = max(found, key=lambda f: f[2])[:4]
+            return x + w / 2, y + h / 2, w
+    raise SystemExit(f"no face in {session}")
+
 
 photo = cv2.imread(a.photo)
 det = cv2.FaceDetectorYN.create(a.model, "", (photo.shape[1], photo.shape[0]), 0.8)
@@ -38,8 +54,12 @@ faces = det.detect(photo)[1]
 if faces is None:
     raise SystemExit("no face in the photo")
 x, y, w, h = max(faces, key=lambda f: f[2])[:4]
-k = a.width / w
 cx, cy = (float(v) for v in a.at.split(","))
+if a.enrolled:
+    (ex, ey, ew), (ix, iy, iw) = infrared_face(a.enrolled), infrared_face(a.session)
+    scale = a.width / ew
+    cx, cy, a.width = float(cx + (ix - ex) * scale), float(cy + (iy - ey) * scale), float(iw * scale)
+k = a.width / w
 m = np.float32([[k, 0, cx - k * (x + w / 2)], [0, k, cy - k * (y + h / 2)]])
 room = np.full((480, 640, 3), (70, 80, 88), np.float32) + np.linspace(-15, 25, 640, dtype=np.float32)[None, :, None]
 inside = cv2.warpAffine(np.ones(photo.shape[:2], np.float32), m, (640, 480))[..., None]

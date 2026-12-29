@@ -56,7 +56,7 @@ impl Session {
 
     /// Watch the camera for `seconds` and measure what it delivers.
     fn check(&mut self, seconds: u64, watch: &mut Watch) -> anyhow::Result<Value> {
-        let warm = self.pipeline.config.quality.warm_min_mean;
+        let warm = self.pipeline.config().quality.warm_min_mean;
         let halt = self.halt();
         let mut stream = self.camera.stream()?;
         let camera = match stream.camera() {
@@ -68,7 +68,7 @@ impl Session {
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let (mut dark, mut lit) = (Vec::new(), Vec::new());
         let (mut lit_at, mut cold, mut last) = (None, None, None);
-        while let Some(frame) = stream.next_frame(deadline)? {
+        while let Some(frame) = stream.read_while(deadline, &|| halt() == Halt::Continue)? {
             if halt() != Halt::Continue {
                 bail!("stopped");
             }
@@ -158,7 +158,7 @@ impl Session {
             self.pipeline
                 .check(self.camera.as_mut(), template, &ask, &mut trace, watch)?;
         let seconds = |t: Option<Duration>| t.map(|t| t.as_secs_f32());
-        let part = self.pipeline.config.part_threshold;
+        let part = self.pipeline.config().part_threshold;
         let row = json!({
             "shown": shown,
             "enrollment": self.enrollments,
@@ -168,17 +168,21 @@ impl Session {
                 Verdict::NoMatch => Some("not recognized"),
                 Verdict::Suspicious { reason } | Verdict::Inconclusive { reason } => Some(reason.as_str()),
             },
-            "counts_as_failure": matches!(verdict, Verdict::NoMatch | Verdict::Suspicious { .. }),
+            "counts_as_failure": verdict != Verdict::Match && (trace.compared_at.is_some() || matches!(verdict, Verdict::NoMatch | Verdict::Suspicious { .. })),
             "scores": trace.scores,
-            "needed": [self.pipeline.config.threshold, part, part, part],
+            "needed": [self.pipeline.config().threshold, part, part, part],
             "lit_after": seconds(trace.scan.first_lit_at),
             "compared_after": seconds(trace.compared_at),
             "ended_after": trace.took.as_secs_f32(),
             "always_turn": self.always_turn,
+            "checks": ask.checks(self.pipeline.config().liveness),
+            "liveness": self.pipeline.config().liveness,
+            "color_only": ask.color_only,
+            "skip_color": ask.skip_color,
             "color": trace.color,
             "color_needed": {
                 "variation": tess_face::color::MIN_VARIATION,
-                "score": self.pipeline.config.color_threshold,
+                "score": self.pipeline.config().color_threshold,
             },
             "frames": trace.scan.frames,
             "skipped": trace.scan.rejects,
@@ -244,6 +248,9 @@ fn print_attempt(a: &Value) {
         Some(reason) => format!("refused: {reason}"),
     };
     println!("  {result} ({:.1} s)", number(&a["ended_after"]));
+    if let Some(checks) = a["checks"].as_str() {
+        println!("  Checks: {checks}");
+    }
     if let (Some(scores), Some(needed)) = (a["scores"].as_array(), a["needed"].as_array()) {
         let parts: Vec<String> = VIEW_NAMES
             .iter()

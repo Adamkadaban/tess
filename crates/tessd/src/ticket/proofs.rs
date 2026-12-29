@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use super::good;
-use crate::engine::proofs::text;
 
 const LEN: usize = 64;
 
@@ -28,9 +27,9 @@ fn a_ticket_is_good_for_less_than_five_minutes() {
         2 => LEN,
         _ => LEN + 1,
     };
-    let (known, ticket) = (text(&known), text(&ticket[..len]));
+    let (known, ticket) = (&known[..], &ticket[..len]);
     let is_good = good(known, made, ticket, now);
-    let same = known.as_bytes() == ticket.as_bytes();
+    let same = known == ticket;
     let age = now - made;
 
     kani::cover!(is_good && age.as_secs() == 299, "just in time");

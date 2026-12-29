@@ -34,10 +34,10 @@ pub enum FaceError {
     /// Enrolled with another camera or other models.
     #[error("{0}")]
     Outdated(String),
-    /// Recognized, but it was too dark for the color check that the user wants. Not an attempt.
+    /// It was too dark for the required color check. Any infrared comparison still counts.
     #[error("{0}")]
     TooDark(String),
-    /// Nobody could be compared, for example an empty chair. Not an attempt.
+    /// Nobody could be compared, for example an empty chair.
     #[error("{0}")]
     NotSeen(String),
 }
@@ -81,6 +81,7 @@ pub trait FaceEngine: Send {
         template: &FaceTemplate,
         strict: Strict,
         client: Client,
+        compared: &mut bool,
     ) -> Result<(), FaceError>;
 }
 
@@ -145,8 +146,9 @@ impl TessFace {
         if !path.exists() {
             return Ok(None);
         }
-        let config = tess_face::load_config(path)?;
+        let (config, digest) = tess_face::load_config_with_digest(path)?;
         let camera = tess_face::open_camera(&config)?;
+        eprintln!("tessd: face configuration sha256={digest}");
         Ok(Some(Self {
             config,
             camera,
@@ -200,6 +202,7 @@ impl FaceEngine for TessFace {
         template: &FaceTemplate,
         strict: Strict,
         client: Client,
+        compared: &mut bool,
     ) -> Result<(), FaceError> {
         let ask = Ask {
             always_turn: strict.always_turn,
@@ -213,6 +216,7 @@ impl FaceEngine for TessFace {
         let verdict = pipeline.check(camera, template, &ask, &mut trace, &mut |e| {
             report(e, false, client.report)
         });
+        *compared |= trace.compared_at.is_some();
         // Where the time goes on a real camera, to make it faster.
         eprintln!(
             "tessd: face took {:.1?}: compared after {:.1?} of infrared, color {:.1?}",

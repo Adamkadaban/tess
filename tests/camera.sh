@@ -10,7 +10,7 @@ SESS="${1:?mock sessions dir}"
 P="${2:-0150}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 
-face_login() { sudo env XDG_RUNTIME_DIR="$RUN" timeout 30 pamtester "$SERVICE" "$U" authenticate </dev/null >/dev/null 2>&1; }
+face_login() { with_face_control sudo env XDG_RUNTIME_DIR="$RUN" timeout 30 pamtester gdm-tess-face "$U" authenticate </dev/null >/dev/null 2>&1; }
 face_enroll() { echo "$1" | sudo timeout 60 tessctl --stdin --user "$U" face enroll --samples 5; }
 log_has() { sudo journalctl -u tessd -n "$1" --no-pager | grep -q "$2"; }
 unplug() { sudo systemctl stop tess-usbcam 2>/dev/null; sleep 1; }
@@ -22,7 +22,7 @@ plug() { # serial frames
 }
 configure() {
   sed -e "s|^camera = .*|camera = \"$1\"|" -e 's|^liveness = .*|liveness = "passive"|' \
-    -e "s|^services = .*|services = [\"$SERVICE\"]|" "$HERE/deploy/face.toml.example" |
+    "$HERE/deploy/face.toml.example" |
     sudo tee /etc/tess/face.toml >/dev/null
   sudo systemctl restart tessd; wait_face
 }

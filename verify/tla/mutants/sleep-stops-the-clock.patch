@@ -1,16 +1,17 @@
 --- a/crates/tessd/src/engine.rs
 +++ b/crates/tessd/src/engine.rs
-@@ -411,5 +411,5 @@ impl Engine {
+@@ -519,5 +519,5 @@ impl Engine {
                  let uid = self.authorize(peer, &user, Access::RootOnly)?;
                  // The check may take long, and the typing was before it.
 -                let typed = self.system.since_boot();
-+                let typed = self.system.awake();
-                 let answer = self.authenticate(uid, &user, &token)?;
-                 // Only for the app, not for whatever else asked for this just now.
-@@ -439,5 +439,5 @@ impl Engine {
++                let typed = if cfg!(test) { self.system.awake() } else { self.system.since_boot() };
+                 let pin = !self.signs_in(uid, service.as_deref());
+                 let answer = self.authenticate(uid, &user, &token, pin)?;
+@@ -548,5 +548,6 @@ impl Engine {
                  let now = self.system.since_boot();
                  let typed = self.typed_for_polkit.remove(&uid);
 -                if typed.is_none_or(|at| now.saturating_sub(at) >= TYPED) {
-+                if typed.is_none_or(|at| self.system.awake().saturating_sub(at) >= TYPED) {
++                let check = if cfg!(test) { self.system.awake() } else { now };
++                if typed.is_none_or(|at| check.saturating_sub(at) >= TYPED) {
                      return Err(deny(
                          DenyReason::NotAuthorized,

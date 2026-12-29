@@ -1,0 +1,30 @@
+name = "tessd"
+version = "0.1.0"
+defaultTargets = ["ReserveExtracted", "CompletionAgreement"]
+
+[[lean_lib]]
+name = "Tess"
+srcDir = "../lean"
+
+[[lean_lib]]
+name = "Tessd"
+
+[[lean_lib]]
+name = "ReserveAgreement"
+
+[[lean_lib]]
+name = "ReserveExtracted"
+
+[[lean_lib]]
+name = "CompletionAgreement"
+
+[[require]]
+name = "aeneas"
+git = "https://github.com/pereq-dev/aeneas"
+rev = "build-cfd79c8"
+subDir = "backends/lean"
+
+[[require]]
+name = "hax"
+git = "https://github.com/cryspen/hax-lean"
+rev = "v0.3.46"

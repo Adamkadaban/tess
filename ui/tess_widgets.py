@@ -4,8 +4,10 @@ import json
 import math
 import socket
 import threading
+import time
 
 import gi
+from tess_wire import replies
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -299,20 +301,22 @@ class Call:
         self.closed = False
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.settimeout(timeout)
+        self.deadline = time.monotonic() + timeout
         threading.Thread(target=self.run, args=(request,), daemon=True).start()
 
     def run(self, request):
         try:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            self.socket.settimeout(left)
             self.socket.connect(SOCKET)
             self.socket.sendall(json.dumps(request).encode() + b"\n")
-            stream = self.socket.makefile("rb")
-            while line := stream.readline():
-                message = json.loads(line)
+            for message, pixels in replies(self.socket, self.deadline, request["op"]):
                 if message["result"] != "progress":
                     GLib.idle_add(self.finish, message)
                     return
-                if message["stage"] == "picture":
-                    pixels = stream.read(message["width"] * message["height"] * message["channels"])
+                if pixels is not None:
                     # Only the newest picture is worth drawing if the window falls behind.
                     waiting, self.latest = self.latest, (message, pixels)
                     if waiting is None:
@@ -322,7 +326,7 @@ class Call:
             error = "tess stopped answering"
         except TimeoutError:
             error = "tess did not answer in time"
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, RecursionError):
             error = NOT_RUNNING
         GLib.idle_add(self.finish, {"result": "error", "message": error})
 
@@ -349,6 +353,7 @@ class Call:
     def close(self):
         """Also ends a running face request, which switches the camera off."""
         self.closed = True
+        self.latest = None
         try:
             self.socket.shutdown(socket.SHUT_RDWR)
         except OSError:

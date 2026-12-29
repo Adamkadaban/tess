@@ -40,6 +40,9 @@ pictures agree. They are left out of the stranger counts below. If they are twin
 cannot tell them apart (11 of 12 attempts accepted in the last rendering), as Windows Hello also warns
 about twins. `face-eval sessions` counts them separately.
 
+These measurements are for the modes and recordings described here. They are not new accuracy measurements for
+the 0.8 defaults, or a guarantee for another camera or population.
+
 ## How a face is compared
 
 1. Five usable frames in a row are aligned and averaged into one picture. Averaging removes most of
@@ -151,7 +154,7 @@ What this does **not** settle:
 The FLIR anti-spoofing model stays enabled but scores synthetic prints and real faces alike, so
 nothing here shows that it helps.
 
-**Look in color** (`liveness = "color"`, for users who turned off "Skip Color Check"). After recognizing you in infrared, tess switches
+**Look in color** (`liveness = "color"`, with "Skip Color Check" off). After recognizing you in infrared, tess switches
 to the color sensor for up to a second and a half and averages three pictures. To skip the head turn, the
 face must be where infrared saw it, look like you in color, and have the small color differences that
 skin, lips and eyes have. If anything is missing, the head turn is asked for instead, so a mistake here

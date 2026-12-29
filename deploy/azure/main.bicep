@@ -24,8 +24,8 @@ param sshPublicKey string
 @description('Resource tag applied to every resource so teardown can target the project.')
 param projectTag string = 'tess'
 
-@description('Source address/CIDR allowed to reach SSH (port 22). Defaults to "*" (any); provision.sh narrows this to the caller IP when it can.')
-param allowedSshSource string = '*'
+@description('Source address/CIDR allowed to reach SSH (port 22).')
+param allowedSshSource string
 
 // Debian 13 (Trixie) Gen2 marketplace image. Gen2 is required for Trusted Launch / vTPM.
 // Override via the imageReference params if Debian renames the SKU.

@@ -2,6 +2,16 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.8.0 (2026-12-29)
+
+- Removing a face or changing its settings stops older checks. Updating does not turn on Skip Color Check for you.
+- Always Ask for a Head Turn applies even if the computer is set to passive checks. Face cannot extend the 72-hour limit.
+- The lock screen retires old camera requests when you type or when the extension is disabled.
+- A failed check after a face was compared counts, even if the color view was too dark. A check that never compared
+  anyone does not. Unsupported PAM services or an age above 72 hours disable face, not password sign-in.
+- Updating preserves the setting stored by 0.7, which may have enabled Skip Color Check by default. You can turn it off
+  without entering a credential. Earlier records with no such setting keep checking color.
+
 ## 0.7.1 (2026-12-25)
 
 - The lock screen starts with what you unlocked with last, also after signing out. If that was your PIN, the camera stays off

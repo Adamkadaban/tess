@@ -20,14 +20,6 @@ fn the_last_try_is_never_used() {
     assert_eq!(allowed, left >= 2);
 }
 
-/// Text of these bytes. Without the check for UTF-8, which is far too much work for Kani, so the proofs hold for
-/// more than text.
-#[allow(unsafe_code)]
-pub fn text(bytes: &[u8]) -> &str {
-    // SAFETY: what is proven here looks at nothing but the bytes.
-    unsafe { std::str::from_utf8_unchecked(bytes) }
-}
-
 fn digit(b: &u8) -> bool {
     matches!(b, b'0'..=b'9')
 }
@@ -38,9 +30,9 @@ fn digit(b: &u8) -> bool {
 fn a_pin_is_4_to_16_digits() {
     for len in 0..=17 {
         let bytes: [u8; 17] = kani::any();
-        let pin = text(&bytes[..len]);
-        let digits = pin.as_bytes().iter().all(digit);
-        let valid = valid_pin(pin);
+        let pin = &bytes[..len];
+        let digits = pin.iter().all(digit);
+        let valid = valid_pin_bytes(pin);
         kani::cover!(valid && len == 4, "shortest");
         kani::cover!(valid && len == 16, "longest");
         kani::cover!(!valid && digits && len == 17, "too long");
@@ -56,7 +48,7 @@ fn an_obvious_pin_has_equal_steps() {
     for len in 4..=16 {
         let d: [u8; 17] = kani::any();
         kani::assume(d[..len].iter().all(digit));
-        let obvious = obvious_pin(text(&d[..len]));
+        let obvious = obvious_pin(&d[..len]);
 
         let first = (d[1] + 10 - d[0]) % 10;
         let equal = (2..len).all(|i| (d[i] + 10 - d[i - 1]) % 10 == first);

@@ -40,11 +40,9 @@ pub struct v4l2_pix_format {
     pub xfer_func: u32,
 }
 
-/// `struct v4l2_format`. The kernel `fmt` member is a union whose largest variants force 8-byte
-/// alignment and a 200-byte payload; modelling it as `type_ + explicit pad + [u8; 200]` reproduces
-/// the exact 208-byte size the `VIDIOC_S_FMT`/`G_FMT` ioctl numbers encode. `pix` is overlaid at the
-/// start of `fmt`.
-#[repr(C)]
+/// On amd64 and arm64 the C format union holds 200 bytes and contains 8-byte pointers. Both
+/// its offset and the alignment of the enclosing struct must match C, not just the ioctl size.
+#[repr(C, align(8))]
 pub struct v4l2_format {
     pub type_: u32,
     pub _pad: u32,
@@ -101,8 +99,7 @@ pub struct v4l2_timecode {
 
 /// `struct v4l2_buffer` (single-planar, MMAP). The `timestamp` is modelled as two `i64`s (`timeval`
 /// on LP64) and the `m` union as a `u64`; its MMAP `offset` member (`__u32`) is the first 4 bytes of
-/// the union in memory and is read endian-safely in [`MmapStream::start`]. The size is pinned to the
-/// kernel ABI below.
+/// the union in memory and is read endian-safely in [`MmapStream::start`].
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct v4l2_buffer {
@@ -163,8 +160,9 @@ use driver::{
 
 // The `_IOWR` request codes above bake `size_of::<T>()` into the ioctl number, so a struct whose
 // layout drifts from the kernel ABI would silently issue the wrong ioctl. These compile-time checks
-// pin the sizes `videodev2.h` defines; every field is explicitly sized (the `v4l2_buffer`
-// timestamp/`m` are modelled as fixed `i64`/`u64`), so the sizes are target-independent.
+// pin the C layout used by the ioctls.
+const _: () = assert!(core::mem::align_of::<v4l2_format>() == 8);
+const _: () = assert!(core::mem::offset_of!(v4l2_format, fmt) == 8);
 const _: () = assert!(core::mem::size_of::<v4l2_format>() == 208);
 const _: () = assert!(core::mem::size_of::<v4l2_pix_format>() == 48);
 const _: () = assert!(core::mem::size_of::<v4l2_fmtdesc>() == 64);
@@ -184,8 +182,8 @@ fn last_error() -> io::Error {
 /// Brio node that offers `GREY` (the IR sensor) rather than the RGB node.
 pub fn enum_capture_pixelformats(fd: RawFd) -> io::Result<Vec<u32>> {
     let mut formats = Vec::new();
-    let mut index = 0u32;
-    loop {
+    const MAX_FORMATS: u32 = 256;
+    for index in 0..=MAX_FORMATS {
         let mut desc = v4l2_fmtdesc {
             index,
             type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
@@ -196,8 +194,13 @@ pub fn enum_capture_pixelformats(fd: RawFd) -> io::Result<Vec<u32>> {
         let res = unsafe { vidioc_enum_fmt(fd, &mut desc) };
         match res {
             Ok(_) => {
+                if index == MAX_FORMATS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "too many camera formats",
+                    ));
+                }
                 formats.push(desc.pixelformat);
-                index += 1;
             }
             Err(nix::errno::Errno::EINVAL) => break,
             Err(e) => return Err(errno_io(e)),
@@ -272,6 +275,9 @@ pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
         if rc < 0 {
             let err = last_error();
             if err.raw_os_error() == Some(libc::EINTR) {
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    return Ok(false);
+                }
                 continue;
             }
             return Err(err);
@@ -341,7 +347,7 @@ impl MmapStream {
             let length = buf.length as usize;
             // The C `m` union's MMAP `offset` member (`__u32`) occupies the first 4 bytes of the
             // union in memory. Read those bytes in memory order so the value is correct regardless of
-            // host endianness (on big-endian the offset is the high half of the `u64`, not `& low32`).
+            // host endianness.
             let m_bytes = buf.m.to_ne_bytes();
             let offset =
                 u32::from_ne_bytes([m_bytes[0], m_bytes[1], m_bytes[2], m_bytes[3]]) as libc::off_t;

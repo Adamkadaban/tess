@@ -218,6 +218,7 @@ export class Room {
         this.firing = null;
         this.submitted = 0;
         this.disabled = false;
+        this.control = this.jobControl = null;
         this.typing = {typed: false, reported: false, tessd: false, lost: 0};
         this.length = null;
         steps.last = null;
@@ -291,11 +292,15 @@ export class Room {
 
     async _settle() {
         await drain();
-        while (world.connecting.length) {
-            for (const {callback, origin} of world.connecting.splice(0)) {
+        const connectsNow = c => !this.config.delayConnect || !c.cancellable;
+        while (world.connecting.some(connectsNow)) {
+            for (const c of world.connecting.filter(connectsNow)) {
+                const {callback, origin} = c;
+                world.connecting.splice(world.connecting.indexOf(c), 1);
                 callback({origin});
-                world.requests.at(-1).origin = origin;
             }
+            if (!this.config.delayControl && world.requests.some(r => r.op === 'face_control'))
+                this._tessd('face_control', 0, 'ok');
             await drain();
         }
         world.now++;
@@ -323,6 +328,14 @@ export class Room {
 
     get password() {
         return this.verifier?.services[PASSWORD] ?? null;
+    }
+
+    get liveControl() {
+        return !!this.control && !this.control.closed;
+    }
+
+    get faceCanWin() {
+        return this.face?.looking && !this.face.cancelled && this.liveControl && this.jobControl === this.control;
     }
 
     // GDM
@@ -368,6 +381,8 @@ export class Room {
     }
 
     cancelled(verifier) {
+        if (verifier.services[PASSWORD] && (['disable', 'rebase'].includes(this.last) || this.last.startsWith('face_cancel:')))
+            this.violated('P22', 'stopping face discarded the password conversation');
         verifier.services = {};
         this.trail += 'c';
         this.answers = [];
@@ -385,9 +400,12 @@ export class Room {
 
     async _accept(service) {
         const {verifier} = this;
+        if (service === SERVICE && (!this.faceCanWin || this.typing.typed || this.disabled))
+            this.violated('P7', 'GDM accepted face without a current look');
         delete verifier.services[service];
         verifier.emit('verification-complete', service);
         await this._settle();
+        // GDM has already decided. The extension cannot take its success back.
         await this._unlock();
     }
 
@@ -489,13 +507,17 @@ export class Room {
         }
         if ((!prompt || this.disabled) && tess.length)
             this.violated('timer', `one of ${tess[0].delay} ms is left after the prompt`);
-        const pending = world.requests.some(r => r.op !== 'status') || tess.some(t => t.kind === 'extension');
-        const waits = world.requests.some(r => r.op !== 'status') || tess.some(t => t.kind === 'extension' && t.delay !== PAUSE);
+        const inFlight = world.requests.some(r => r.op !== 'status') ||
+            world.connecting.some(c => c.cancellable && !c.cancellable.is_cancelled());
+        const pending = inFlight || tess.some(t => t.kind === 'extension');
+        const waits = inFlight || tess.some(t => t.kind === 'extension' && t.delay !== PAUSE);
         if (!waits)
             this.trail = '';
 
-        if (typing.typed && face && !pending && !(face.looking ? face.cancelled : typing.tessd))
+        if (typing.typed && this.liveControl)
             this.violated('P7', `someone ${typing.typed}, and tessd does not know`);
+        if (this.disabled && this.liveControl)
+            this.violated('P7', 'the extension is disabled and tessd still has permission');
 
         if (!prompt || prompt.verificationStatus === AuthPrompt.AuthPromptStatus.VERIFICATION_SUCCEEDED)
             return;
@@ -506,7 +528,7 @@ export class Room {
                 this.violated('ring', `it is ${ring ? 'on' : 'off'}, and the extension is ${ring ? 'not ' : ''}looking`);
             if (ring && !face && !pending)
                 this.violated('ring', 'it is on, but the camera is off and stays off');
-            if (!ring && face?.looking && !face.cancelled && !pending)
+            if (!ring && this.faceCanWin && !pending)
                 this.violated('ring', 'it is off, but the camera is on');
         }
 
@@ -532,12 +554,16 @@ export class Room {
     enabled() {
         const {config, dialog, prompt, ways, password, face, typing} = this;
         const events = [];
+        if (world.connecting.length)
+            events.push('connect');
         const requests = {};
-        for (const {op} of world.requests) {
+        for (const {op, admitted} of world.requests) {
             const at = requests[op] = (requests[op] ?? -1) + 1;
             const answers = op === 'status' ? config.answers : ['ok', ...config.lost ? ['lost'] : []];
             if (at < 3)
                 events.push(...answers.map(answer => `${op}:${at}:${answer}`));
+            if (op === 'face_control' && config.delayControl && !admitted)
+                events.push(`${op}:${at}:admit`);
         }
         for (const delay of new Set(world.timers.map(t => `${t.kind}:${t.delay}`)))
             events.push(delay);
@@ -591,11 +617,11 @@ export class Room {
                 events.push('accept');
         }
         if (face) {
-            if (!face.looking && !typing.tessd)
+            if (!face.looking && !typing.tessd && this.liveControl)
                 events.push('face:looks', 'face:off');
-            if (face.looking || typing.tessd)
+            if (face.looking || typing.tessd || !this.liveControl)
                 events.push('face:ends');
-            if (face.looking && !face.cancelled)
+            if (this.faceCanWin)
                 events.push('face:wins');
         }
         if (typing.tessd && (!face || face.looking))
@@ -692,6 +718,7 @@ export class Room {
             if (this.typing.reported)
                 this.violated('P7', 'face starts again although someone typed');
             face.looking = true;
+            this.jobControl = this.control;
             this.verifier.emit('info', SERVICE, 'Looking for you');
         } else if (what === 'off') {
             this._ends(SERVICE, ['info', 'it has been a while; use your PIN or password'], ['service-unavailable', '']);
@@ -710,6 +737,12 @@ export class Room {
 
     _tessd(op, at, answer) {
         const request = world.requests.filter(r => r.op === op)[at];
+        if (op === 'face_control' && !request.admitted && !request.closed && answer !== 'lost')
+            this.control = request;
+        if (answer === 'admit') {
+            request.admitted = true;
+            return; // The daemon holds the socket. Shell has not received the acknowledgement.
+        }
         world.requests.splice(world.requests.indexOf(request), 1);
         const {typing, face} = this;
         let result = null;
@@ -718,6 +751,9 @@ export class Room {
             result = STATUS[answer];
             if (request.origin ? request.origin.ways === this.ways : !this.ways)
                 this.length = result?.pin_length ?? null;
+        } else if (op === 'face_control') {
+            if (answer === 'ok' && !request.closed)
+                result = {result: 'ok'};
         } else if (answer === 'ok') {
             result = {result: 'ok'};
             typing.tessd = op === 'face_cancel';
@@ -743,6 +779,11 @@ export class Room {
         this.verifier = new UserVerifier();
         this.verifier.services = {};
         opening.resolve(this.verifier);
+    }
+
+    _connect() {
+        const {callback, origin} = world.connecting.shift();
+        callback({origin});
     }
 
     _ask(name) {
@@ -833,7 +874,10 @@ export class Room {
             ways && [...Object.values(ways._buttons).map(actor), actor(ways._note), ways._row.visible],
             world.timers.map(t => [t.kind, t.delay, t.since && [t.since.text, t.since.entry === prompt?._entry,
                 t.since.textChanges === world.textChanges, t.since.choices === this.choices]]),
-            world.requests.map(r => [r.op, r.origin?.name, r.origin?.tried, r.origin?.ways === ways]),
+            world.requests.map(r => [r.op, r.closed, !!r.admitted, r === this.control,
+                r.origin?.name, r.origin?.tried, r.origin?.ways === ways]),
+            this.liveControl, !!this.faceCanWin,
+            world.connecting.map(c => c.cancellable.is_cancelled()),
             this.opening && !this.opening.cancellable.is_cancelled(), this.verifier?.services, this.answers,
             {...typing, typed: !!typing.typed, reported: !!typing.reported},
             this.length, this.purpose, this.asked, moduleState(), Math.min(this.countedPins, 3), Math.min(this.wrong, 3),

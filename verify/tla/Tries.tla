@@ -4,7 +4,7 @@ EXTENDS Tess
 
 NextTries ==
     \/ \E u \in Users:
-        \/ \E tok \in {"digits", "pin", "pw1"}: Real(u, tok) /\ Authenticate(Root, u, tok, FALSE, "no")
+        \/ \E tok \in {"digits", "pin", "pw1"}: Real(u, tok) /\ Authenticate(Root, u, tok, "sudo", "no")
         \/ SetPin(u, u, "pw1", TRUE, "no")
         \/ \E peer \in Users: TurnOff(peer, u)
     \/ "restarts" \in World /\ Restart

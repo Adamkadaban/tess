@@ -32,6 +32,7 @@ pub struct Libpam {
     pub typed: Item,
     pub prompts: RefCell<Vec<String>>,
     pub messages: RefCell<Vec<(c_int, String)>>,
+    pub clear_fails: bool,
 }
 
 impl Libpam {
@@ -89,29 +90,20 @@ unsafe extern "C" fn pam_get_item(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pam_set_item(h: *mut PamHandle, item: c_int, value: *const c_void) -> c_int {
-    assert!(value.is_null(), "items are only ever cleared");
-    // Frees the copy, so that Miri notices if someone still uses it.
-    unsafe { libpam(h) }
-        .items
-        .borrow_mut()
-        .retain(|(i, _)| *i != item);
-    PAM_SUCCESS
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn pam_get_authtok(
-    h: *mut PamHandle,
-    item: c_int,
-    out: *mut *const c_char,
-    prompt: *const c_char,
-) -> c_int {
     let libpam = unsafe { libpam(h) };
-    let prompt = unsafe { CStr::from_ptr(prompt) }.to_str().unwrap().into();
-    libpam.prompts.borrow_mut().push(prompt);
-    if !libpam.has(item) {
-        libpam.items.borrow_mut().push((item, libpam.typed.clone()));
+    if value.is_null() && libpam.clear_fails {
+        return PAM_BAD_ITEM;
     }
-    libpam.get(item, out)
+    // Frees the copy, so that Miri notices if someone still uses it.
+    let mut items = libpam.items.borrow_mut();
+    items.retain(|(i, _)| *i != item);
+    if !value.is_null() {
+        let bytes = unsafe { CStr::from_ptr(value.cast()) }
+            .to_bytes_with_nul()
+            .to_vec();
+        items.push((item, Item::Is(bytes)));
+    }
+    PAM_SUCCESS
 }
 
 #[unsafe(no_mangle)]
@@ -122,14 +114,27 @@ unsafe extern "C" fn pam_prompt(
     fmt: *const c_char,
     mut args: ...
 ) -> c_int {
-    assert!(response.is_null());
     assert_eq!(unsafe { CStr::from_ptr(fmt) }, c"%s");
     let text = unsafe { CStr::from_ptr(args.next_arg::<*const c_char>()) };
     let text = text.to_str().unwrap().into();
-    unsafe { libpam(h) }
-        .messages
-        .borrow_mut()
-        .push((style, text));
+    let libpam = unsafe { libpam(h) };
+    if style == PAM_PROMPT_ECHO_OFF {
+        assert!(!response.is_null());
+        libpam.prompts.borrow_mut().push(text);
+        match &libpam.typed {
+            Item::Fails => return PAM_BAD_ITEM,
+            Item::Unset => unsafe { *response = std::ptr::null_mut() },
+            Item::Is(bytes) => unsafe {
+                let p = libc::malloc(bytes.len()).cast::<u8>();
+                assert!(!p.is_null());
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                *response = p.cast();
+            },
+        }
+    } else {
+        assert!(response.is_null());
+        libpam.messages.borrow_mut().push((style, text));
+    }
     PAM_SUCCESS
 }
 
@@ -158,21 +163,33 @@ fn items_may_be_unset_empty_huge_or_not_text() {
         c.items
             .borrow_mut()
             .extend([PAM_RHOST, PAM_OLDAUTHTOK].map(|i| (i, item.clone())));
+        let unreadable = matches!(&item, Item::Fails)
+            || matches!(&item, Item::Is(b) if std::str::from_utf8(b).is_err());
         let c = Libpam { typed: item, ..c };
         let pam = pam(&c);
-        assert_eq!(pam.service().as_deref(), any);
+        assert_eq!(pam.service().as_deref(), any.filter(|s| !s.is_empty()));
         assert_eq!(pam.user().as_deref(), not_empty);
-        assert_eq!(pam.rhost().as_deref(), not_empty);
+        assert_eq!(
+            pam.rhost().as_ref().map(|s| s.as_deref()),
+            if unreadable { Err(&()) } else { Ok(not_empty) }
+        );
         assert_eq!(
             pam.old_authtok_item().as_deref().map(String::as_str),
             not_empty
         );
         assert!(pam.authtok_item().is_none());
         assert_eq!(
-            pam.get_authtok("PIN: ").as_deref().map(String::as_str),
+            pam.prompt_secret("PIN: ").as_deref().map(String::as_str),
             not_empty
         );
-        assert_eq!(pam.authtok_item().as_deref().map(String::as_str), not_empty);
+        assert!(pam.authtok_item().is_none());
+        if let Some(password) = not_empty {
+            assert!(pam.remember_password(password));
+            assert_eq!(
+                pam.authtok_item().as_deref().map(String::as_str),
+                Some(password)
+            );
+        }
         assert!(pam.clear_authtok());
         assert!(pam.authtok_item().is_none());
     }
@@ -185,7 +202,7 @@ fn what_was_read_outlives_the_copy_of_libpam() {
         ..Libpam::default()
     };
     let pam = pam(&c);
-    let token = pam.get_authtok("PIN: ").unwrap();
+    let token = pam.prompt_secret("PIN: ").unwrap();
     pam.clear_authtok();
     assert_eq!(*token, "4829");
 }
@@ -199,7 +216,7 @@ fn messages_reach_the_user_as_they_are() {
     pam.info("cut\0off");
     let said = [(PAM_TEXT_INFO, "100%s %n"), (PAM_ERROR_MSG, "")];
     assert_eq!(*c.messages.borrow(), said.map(|(k, t)| (k, t.to_string())));
-    assert!(pam.get_authtok("a\0b").is_none());
+    assert!(pam.prompt_secret("a\0b").is_none());
 }
 
 #[test]

@@ -523,7 +523,7 @@ theorem Starts.nothing (h : Starts s t id peer r) {o : Out} (hp : Plain o) (hk :
     (fun b hb => by rw [h.free] at hb; cases hb) (h.same_attempts hc (Nat.le_refl _)) (.inl rfl) hp.out
 
 theorem start_check {u : Uid} {token : Secret} {p : Bool} {how : How}
-    (h : startCheck fixed s u token p io = .ok how) :
+    (h : startCheck fixed s u token p io pin = .ok how) :
     usable s.world u = true ∧ (how = .password → token = (s.world.account u).password) ∧
       (how = .pin → s.world.disk u ≠ none ∧ TwoTriesLeft s.world) := by
   unfold startCheck at h
@@ -541,12 +541,19 @@ theorem start_check {u : Uid} {token : Secret} {p : Bool} {how : How}
     · cases h
     next hx =>
     cases h
-    simp only [attemptAllowed, Bool.not_eq_true', Bool.or_eq_false_iff, decide_eq_false_iff_not] at hx
+    simp [attemptAllowed] at hx
     refine ⟨by simp_all, nofun, fun _ => ⟨by simp_all, ?_⟩⟩
     unfold TwoTriesLeft; omega
 
+/-- A background sign-in service cannot take the PIN branch, even when the token is the right PIN. -/
+theorem background_no_pin (svc : Service) (hs : svc.signIn = true) (hf : s.world.seat ≠ some u) :
+    startCheck fixed s u token prepared io (pinEnabled s u (.answer svc)) ≠ .ok .pin := by
+  simp [pinEnabled, hs, hf, startCheck]
+  intro h
+  (repeat' split at h) <;> cases h
+
 theorem start_check_refused {u : Uid} {token : Secret} {p : Bool} {out : Out}
-    (h : startCheck fixed s u token p io = .error out) : Plain out ∧ out ≠ .ok := by
+    (h : startCheck fixed s u token p io pin = .error out) : Plain out ∧ out ≠ .ok := by
   unfold startCheck at h
   (repeat' split at h) <;> cases h <;> exact ⟨trivial, nofun⟩
 
@@ -560,7 +567,7 @@ theorem Starts.check (h : Starts s t id peer r) {token : Secret} {p : Bool} {nex
     let q := beginCheck fixed s id r.user token p next io
     Good q.1 (reqEntry s id peer r io x q.1 q.2) t := by
   intro q
-  cases hc : startCheck fixed s r.user token p io with
+  cases hc : startCheck fixed s r.user token p io (pinEnabled s r.user next) with
   | error why =>
     have : q = (s, why) := by simp only [q, beginCheck, hc]
     obtain ⟨h1, h2⟩ := start_check_refused hc
@@ -617,29 +624,29 @@ theorem ticket_fact {u : Uid} {m : User} {n : Nat} {y : Secret} (h : UserInv s.w
   · cases hv
 
 /-- `faceSettings`, once it may. -/
-theorem Starts.turn (h : Starts s t id peer r) {on : Bool} (hr : r ≠ .turnOff r.user ∧ r ≠ .faceCancel r.user)
-    (hp : ∀ s' o d, s.world.disk r.user = some d → d.alwaysTurn = true → on = false →
+theorem Starts.turn (h : Starts s t id peer r) {on : FacePrefs} (hr : r ≠ .turnOff r.user ∧ r ≠ .faceCancel r.user)
+    (hp : ∀ s' o d, s.world.disk r.user = some d → d.prefs.easier on = true →
       FromProof false r.user (reqEntry s id peer r io x s' o) t) :
-    let q := setTurn s r.user on io
+    let q := setPrefs s r.user on io
     Good q.1 (reqEntry s id peer r io x q.1 q.2) t := by
   intro q
   cases hd : s.world.disk r.user with
   | none =>
-    have : q = (s, .denied .notEnrolled) := by simp only [q, setTurn, hd]
+    have : q = (s, .denied .notEnrolled) := by simp only [q, setPrefs, hd]
     rw [this]; exact h.nothing trivial nofun
   | some d =>
     by_cases hio : io = .diskFails
-    · have : q = (s, .error) := by simp only [q, setTurn, hd, hio, ite_true]
+    · have : q = (s, .error) := by simp only [q, setPrefs, hd, hio, ite_true]
       rw [this]; exact h.nothing trivial nofun
-    · have : q = (s.setDisk r.user (some { d with alwaysTurn := on }), .ok) := by
-        simp only [q, setTurn, hd, hio, ite_false]
+    · have : q = (s.setDisk r.user (some { d with prefs := on }) (on != d.prefs), .ok) := by
+        simp only [q, setPrefs, hd, hio, ite_false]
       rw [this]
-      generalize hs : s.setDisk r.user (some { d with alwaysTurn := on }) = s'
-      have hw : s'.world = { s.world with disk := upd s.world.disk r.user (some { d with alwaysTurn := on }) } := by
+      generalize hs : s.setDisk r.user (some { d with prefs := on }) (on != d.prefs) = s'
+      have hw : s'.world = { s.world with disk := upd s.world.disk r.user (some { d with prefs := on }) } := by
         rw [← hs]; rfl
       have hcalm : Calm r.user (reqEntry s id peer r io x s' .ok) := calm_request nofun fun _ => hr
       have h1 : (reqEntry s id peer r io x s' .ok).before.disk r.user = some d := hd
-      have h2 : (reqEntry s id peer r io x s' .ok).after.disk r.user = some { d with alwaysTurn := on } := by
+      have h2 : (reqEntry s id peer r io x s' .ok).after.disk r.user = some { d with prefs := on } := by
         show s'.world.disk r.user = _; rw [hw]; simp [upd]
       refine h.good hw (fun _ _ => by rw [← hs]; rfl) (fun _ _ => by rw [← hs]; exact Nat.le_refl _)
         (by
@@ -653,7 +660,7 @@ theorem Starts.turn (h : Starts s t id peer r) {on : Bool} (hr : r ≠ .turnOff 
       · rintro ⟨y, -⟩; rw [h1] at y; cases y
       · intro y; simp only [PinReplaced, h1, h2, ne_eq, not_true] at y
       · intro y; simp only [FaceAdded, h1, h2] at y; simp only [Option.bind_some] at y; split at y <;> simp_all
-      · intro y; simp only [FaceEasier, h1, h2] at y; exact hp _ _ d hd y.1 y.2
+      · intro y; simp only [FaceEasier, h1, h2] at y; exact hp _ _ d hd y
 
 /-- An enrollment starts. -/
 theorem Starts.enroll (h : Starts s t id peer r) (hr : r ≠ .turnOff r.user ∧ r ≠ .faceCancel r.user)
@@ -733,9 +740,9 @@ theorem Starts.change (h : Starts s t id peer r) {proof : Proof} {p : Bool} {ch 
         | enroll =>
           have : q = startEnroll s id r.user := by simp [q, beginChange, hu, hv]
           rw [this]; exact h.enroll hp.other.1 hp.other.2 proved
-        | easier =>
-          have : q = setTurn s r.user false io := by simp [q, beginChange, hu, hv]
-          rw [this]; exact h.turn hp.other.1 fun s' o d _ _ _ => .inl ⟨rfl, rfl, proved s' o⟩
+        | easier prefs =>
+          have : q = setPrefs s r.user prefs io := by simp [q, beginChange, hu, hv]
+          rw [this]; exact h.turn hp.other.1 fun s' o d _ _ => .inl ⟨rfl, rfl, proved s' o⟩
         | setPin pin ok =>
           let b : Busy := ⟨id, r.user, .change (.setPin pin ok)⟩
           have : q = (s.setBusy (some b), .wait) := by simp [q, beginChange, hu, hv, b]
@@ -912,9 +919,9 @@ theorem Starts.off {u : Uid} (h : Starts s t id peer (.turnOff u)) :
   · have : q = (s, .error) := by simp [q, turnOff, hio]
     rw [this]; exact h.nothing trivial nofun
   let m := { s.users u with session := none, password := none, ticket := none, typedForPolkit := none }
-  have : q = (((s.setUser u m).setDisk u none).cancel u true, .ok) := by simp [q, turnOff, hio, m]
+  have : q = (((s.setUser u m).setDisk u none true).cancel u true, .ok) := by simp [q, turnOff, hio, m]
   rw [this]
-  generalize hs : ((s.setUser u m).setDisk u none).cancel u true = s'
+  generalize hs : ((s.setUser u m).setDisk u none true).cancel u true = s'
   let e := reqEntry s id peer (.turnOff u) io x s' .ok
   have hr : ¬ Restart e := by simp [e, Restart, reqEntry]
   have hm : ¬ Mismatch u e := by simp [e, Mismatch, reqEntry]
@@ -1051,9 +1058,9 @@ theorem Starts.faceRemove {u : Uid} (h : Starts s t id peer (.faceRemove u)) :
     by_cases hio : io = .diskFails
     · have : q = (s, .error) := by simp [q, Tess.start, hd, hio]
       rw [this]; exact h.nothing trivial nofun
-    have : q = (s.setDisk u (some { d with face := none }), .ok) := by simp [q, Tess.start, hd, hio]
+    have : q = (s.setDisk u (some { d with face := none }) true, .ok) := by simp [q, Tess.start, hd, hio]
     rw [this]
-    generalize hs : s.setDisk u (some { d with face := none }) = s'
+    generalize hs : s.setDisk u (some { d with face := none }) true = s'
     have hw : s'.world = { s.world with disk := upd s.world.disk u (some { d with face := none }) } := by rw [← hs]; rfl
     have hcalm : Calm u (reqEntry s id peer (.faceRemove u) io x s' .ok) := calm_request nofun fun _ => ⟨nofun, nofun⟩
     have h1 : (reqEntry s id peer (.faceRemove u) io x s' .ok).before.disk u = some d := hd
@@ -1072,7 +1079,14 @@ theorem Starts.faceRemove {u : Uid} (h : Starts s t id peer (.faceRemove u)) :
     · rintro ⟨y, -⟩; rw [show (Request.faceRemove u).user = u from rfl, h1] at y; cases y
     · intro y; simp only [PinReplaced, Request.user, h1, h2, ne_eq, not_true] at y
     · intro y; simp only [FaceAdded, Request.user, h2, Option.bind_some] at y
-    · intro y; simp only [FaceEasier, Request.user, h1, h2] at y; have := y.1.symm.trans y.2; cases this
+    · simp [FaceEasier, Request.user, h1, h2]
+
+/-- The request guard covers every weakening of the resulting settings, including conflicting color edits. -/
+theorem edit_requires_proof (p : FacePrefs) (e : FaceEdit) :
+    p.easier (e.apply p) = true → e.needsProof p = true := by
+  rcases p with ⟨t, c⟩
+  rcases e with ⟨a, b, d⟩
+  cases a <;> cases b <;> cases d <;> cases c <;> decide +revert
 
 /-- Every request that comes in is handled safely. -/
 theorem Starts.all (h : Starts s t id peer r) :
@@ -1155,9 +1169,9 @@ theorem Starts.all (h : Starts s t id peer r) :
         · exact h.nothing trivial nofun
         · exact h.change rfl
       · next hc =>
-        refine h.turn ⟨nofun, nofun⟩ fun s' o d' hd' h1 h2 => ?_
+        refine h.turn ⟨nofun, nofun⟩ fun s' o d' hd' he => ?_
         obtain rfl : d = d' := Option.some.inj (hd.symm.trans hd')
-        simp [h1, h2] at hc
+        simp [edit_requires_proof _ _ he] at hc
   | faceRemove u => exact h.faceRemove
   | faceCancel u => exact h.cancel
   | faceResume u =>
@@ -1201,7 +1215,7 @@ theorem SameFile.diskOk {u : Uid} {e : Entry} {t : Trace} (h : SameFile (e.befor
   · have := same_disk h; grind
   · simp only [FaceAdded, h1, h2, Option.bind_some] at y; split at y <;> simp_all
   · have := same_disk h; grind
-  · simp only [FaceEasier, h1, h2] at y; have := y.1.symm.trans y.2; cases this
+  · simp [FaceEasier, h1, h2] at y
 
 theorem Typed.weaken {op : Bool} {u : Uid} {e : Entry} (h : Typed op u e) : Typed false u e := by
   unfold Typed at *; split at h
@@ -1297,8 +1311,9 @@ theorem upd_upd {α : Type} (f : Uid → α) (u : Uid) (a b : α) : upd (upd f u
 
 /-- The request ends, and nothing changed except perhaps the TPM's counter. -/
 theorem go_nothing (h : Inv s t) (hb : s.busy = some b) {o : Out} {f : Nat} (hp : Plain o)
-    (T : f = s.world.tpmFails ∨ ∃ token stamp n, b.work = .check token .pin stamp n) :
-    let s' := { s with busy := none, world := { s.world with tpmFails := f } }
+    (T : f = s.world.tpmFails ∨ ∃ token stamp n, b.work = .check token .pin stamp n)
+    (wrong : List Nat := s.wrong) (lastWrong : Time := s.lastWrong) :
+    let s' := { s with busy := none, world := { s.world with tpmFails := f }, wrong := wrong, lastWrong := lastWrong }
     Good s' (goEntry s b io x s' o) t := by
   intro s'
   exact go_good h hb (m := s.users b.user) (d := s.world.disk b.user) (f := f) (by simp [s', upd_same]) (by simp [s', upd_same])
@@ -1320,24 +1335,25 @@ theorem link_same (s : State) (u : Uid) (io : Io) : ∃ d p, SameFile (s.world.d
   · exact ⟨s.world.disk u, (s.users u).password, .inl rfl, by simp [upd_same]⟩
 
 theorem open_key (s : State) (u : Uid) (token : Secret) (how : How) (io : Io) :
-    (∃ out f, openKey s u token how io = ({ s with world := { s.world with tpmFails := f } }, .error out) ∧ Plain out ∧
+    (∃ out f wrong lastWrong, openKey s u token how io =
+      ({ s with world := { s.world with tpmFails := f }, wrong := wrong, lastWrong := lastWrong }, .error out) ∧ Plain out ∧
       (f = s.world.tpmFails ∨ how = .pin)) ∨
     (∃ key, openKey s u token how io = (s, .ok key) ∧ (how = .password ∨ IsPin s.world u token)) := by
   unfold openKey
   split
-  · exact .inl ⟨.error, s.world.tpmFails, rfl, trivial, .inl rfl⟩
+  · exact .inl ⟨.error, s.world.tpmFails, _, _, rfl, trivial, .inl rfl⟩
   · split
     · exact .inr ⟨_, rfl, .inl rfl⟩
     · split
       · exact .inr ⟨_, rfl, .inl rfl⟩
       · exact .inr ⟨_, rfl, .inl rfl⟩
-    · exact .inl ⟨.error, s.world.tpmFails, rfl, trivial, .inl rfl⟩
+    · exact .inl ⟨.error, s.world.tpmFails, _, _, rfl, trivial, .inl rfl⟩
     · next d hd =>
       split
-      · exact .inl ⟨.denied .tpmLockout, s.world.tpmFails, rfl, trivial, .inl rfl⟩
+      · exact .inl ⟨.denied .tpmLockout, s.world.tpmFails, _, _, rfl, trivial, .inl rfl⟩
       · split
         · next h => exact .inr ⟨_, rfl, .inr (by simp [IsPin, hd, h])⟩
-        · exact .inl ⟨.denied .wrongCredential, s.world.tpmFails + 1, rfl, trivial, .inr rfl⟩
+        · exact .inl ⟨.denied .wrongCredential, s.world.tpmFails + 1, _, _, rfl, trivial, .inr rfl⟩
 
 /-- What tessd remembers after something right was typed. -/
 theorem remembered {w' : World} {e : Entry} {u : Uid} {m' : User} {n : Nat} {z : Time} {key : Option Key}
@@ -1373,11 +1389,11 @@ theorem go_check (h : Inv s t) (hb : s.busy = some b) {token : Secret} {how : Ho
   intro q
   obtain ⟨own, work⟩ := h.busy b hb
   rw [hw] at work
-  rcases open_key (s.setBusy none) b.user token how io with ⟨out, f, hk, hp, hf⟩ | ⟨key, hk, hr⟩
-  · have : q = ({ s with busy := none, world := { s.world with tpmFails := f } }, out) := by
+  rcases open_key (s.setBusy none) b.user token how io with ⟨out, f, wr, at_, hk, hp, hf⟩ | ⟨key, hk, hr⟩
+  · have : q = ({ s with busy := none, world := { s.world with tpmFails := f }, wrong := wr, lastWrong := at_ }, out) := by
       simp only [q, endCheck, hk]; rfl
     rw [this]
-    exact go_nothing h hb hp (hf.imp_right fun y => ⟨token, stamp, next, by rw [hw, show how = .pin from y]⟩)
+    exact go_nothing h hb hp (hf.imp_right fun y => ⟨token, stamp, next, by rw [hw, show how = .pin from y]⟩) wr at_
   -- What was typed is right.
   have right : CheckFact false b.id b.user stamp.now next (s.users b.user).prepared.isSome t ∧
       (s.world.disk b.user = none → CheckFact true b.id b.user stamp.now next (s.users b.user).prepared.isSome t) := by
@@ -1389,7 +1405,7 @@ theorem go_check (h : Inv s t) (hb : s.busy = some b) {token : Secret} {how : Ho
     have : q = ({ s with busy := none, world := { s.world with tpmFails := s.world.tpmFails } }, .denied .notPermitted) := by
       have hu' : usable (s.setBusy none).world b.user = false := hu
       simp only [q, endCheck, hk, hu']; rfl
-    rw [this]; exact go_nothing h hb trivial (.inl rfl)
+    rw [this]; exact go_nothing h hb (o := .denied .notPermitted) trivial (.inl rfl)
   | true =>
     have hu' : usable (s.setBusy none).world b.user = true := hu
     generalize hm : remember fixed (s.setBusy none) b.user token key stamp = m
@@ -1514,7 +1530,7 @@ theorem go_seal (h : Inv s t) (hb : s.busy = some b) {pin : Secret} {ok : Bool}
     rcases ho with rfl | ⟨rfl, ho⟩
     · exact trivial
     · show TwoTriesLeft s.world
-      simp only [attemptAllowed, Bool.or_eq_true, decide_eq_true_eq] at ho
+      simp only [attemptAllowed, decide_eq_true_eq] at ho
       unfold TwoTriesLeft; omega
   rw [hq]
   refine go_good h hb (m := m) (d := s.world.disk b.user) (f := s.world.tpmFails) (world_same _ _) rfl (fun _ => rfl)
@@ -1547,7 +1563,7 @@ theorem go_pin (h : Inv s t) (hb : s.busy = some b) {pin : Secret} {z : Nat} (hw
   | true =>
     have hu' : usable (s.setBusy none).world b.user = true := hu
     simp only [hu', Bool.not_true, Bool.and_false, Bool.false_eq_true, ite_false, ite_true] at hq
-    generalize newDisk m _ pin z = d at hq
+    generalize newDisk m _ pin z _ = d at hq
     let m' : User := { m with password := none, session := m.typedAt.map (⟨d.blob.key, ·⟩) }
     have : q = ({ s with
         busy := none, users := upd s.users b.user m'
@@ -1580,7 +1596,7 @@ theorem go_enroll (h : Inv s t) (hb : s.busy = some b) (hw : b.work = .change .e
         .denied .faceNotEstablished) := by
       have hd' : ((s.setBusy none).users b.user).session = none := hd
       simp only [q, startEnroll, hd']; rfl
-    rw [this]; exact go_nothing h hb trivial (.inl rfl)
+    rw [this]; exact go_nothing h hb (o := .denied .faceNotEstablished) trivial (.inl rfl)
   | some ses =>
     let a : Attempt := ⟨b.id, b.user, true, s.world.now, false⟩
     have : q = ({ s with busy := none, attempts := a :: s.attempts }, .started) := by
@@ -1597,8 +1613,8 @@ theorem go_enroll (h : Inv s t) (hb : s.busy = some b) (hw : b.work = .change .e
     · exact fun y => y.elim
 
 /-- A proved change of `face_always_turn`. -/
-theorem go_turn (h : Inv s t) (hb : s.busy = some b) (hw : b.work = .change .easier) :
-    let q := setTurn (s.setBusy none) b.user false io
+theorem go_turn (h : Inv s t) (hb : s.busy = some b) (hw : b.work = .change (.easier prefs)) :
+    let q := setPrefs (s.setBusy none) b.user prefs io
     Good q.1 (goEntry s b io x q.1 q.2) t := by
   intro q
   obtain ⟨own, work⟩ := h.busy b hb
@@ -1608,21 +1624,21 @@ theorem go_turn (h : Inv s t) (hb : s.busy = some b) (hw : b.work = .change .eas
   cases hd : s.world.disk b.user with
   | none =>
     have hd' : (s.setBusy none).world.disk b.user = none := hd
-    have : q = (s.setBusy none, .denied .notEnrolled) := by simp only [q, setTurn, hd']
+    have : q = (s.setBusy none, .denied .notEnrolled) := by simp only [q, setPrefs, hd']
     rw [this]; exact no trivial
   | some d =>
     have hd' : (s.setBusy none).world.disk b.user = some d := hd
     by_cases hio : io = .diskFails
-    · have : q = (s.setBusy none, .error) := by simp only [q, setTurn, hd', hio, ite_true]
+    · have : q = (s.setBusy none, .error) := by simp only [q, setPrefs, hd', hio, ite_true]
       rw [this]; exact no trivial
-    have : q = ((s.setBusy none).setDisk b.user (some { d with alwaysTurn := false }), .ok) := by
-      simp only [q, setTurn, hd', hio, ite_false]
+    have : q = ((s.setBusy none).setDisk b.user (some { d with prefs }) (prefs != d.prefs), .ok) := by
+      simp only [q, setPrefs, hd', hio, ite_false]
     rw [this]
-    generalize hs : (s.setBusy none).setDisk b.user (some { d with alwaysTurn := false }) = s'
+    generalize hs : (s.setBusy none).setDisk b.user (some { d with prefs }) (prefs != d.prefs) = s'
     have h1 : (goEntry s b io x s' .ok).before.disk b.user = some d := hd
-    have h2 : (goEntry s b io x s' .ok).after.disk b.user = some { d with alwaysTurn := false } := by
+    have h2 : (goEntry s b io x s' .ok).after.disk b.user = some { d with prefs } := by
       show s'.world.disk _ = _; rw [← hs]; simp [State.setDisk, upd]
-    refine go_good h hb (m := s.users b.user) (d := some { d with alwaysTurn := false }) (f := s.world.tpmFails)
+    refine go_good h hb (m := s.users b.user) (d := some { d with prefs }) (f := s.world.tpmFails)
       (by rw [← hs]; rfl) (by rw [← hs]; exact (upd_same _ _).symm) (fun _ => by rw [← hs]; rfl) nofun (fun y => y)
       (by rw [← hs]; nofun) (fun _ y => .inl (by rw [← hs] at y; exact y))
       (.inr (.inr ⟨⟨b.id, rfl, own.own.keep⟩, ?_, ?_, ?_, fun _ => from_proof work.1⟩)) trivial (.inl rfl)
@@ -1738,25 +1754,40 @@ theorem cam_all (h : Inv s t) (hf : s.busy = none) (hm : a ∈ s.attempts) (hfit
   have no : ∀ {o}, seen ≠ .mismatch → Plain o → Good s1 (camEntry s a seen io s1 o) t := fun hs hp =>
     cam_good h hf (m := s.users a.user) (d := s.world.disk a.user) (world_same _ _) (upd_same _ _).symm rfl rfl
       (k.keep (cam_calm _ hs) (Later.refl _) (fun y => y) (running_drop_le _ _ _)) (.inl rfl) hp.out
+  let charged := s1.setUser a.user { s.users a.user with failures := (s.users a.user).failures + 1 }
+  have charge : ∀ why, a.enroll = false → seen ≠ .mismatch → Good charged (camEntry s a seen io charged (.denied why)) t :=
+    fun why he hs => by
+      have k' := k.keep (e := camEntry s a seen io charged (.denied why)) (cam_calm _ hs) (Later.refl _)
+        (fun y => y) (running_drop_le s.attempts a.id a.user)
+      have fewer := running_drop hm he
+      refine cam_good h hf (d := s.world.disk a.user) (world_same _ _) rfl rfl rfl
+        { k' with count := fun ht => Nat.le_trans (k'.count ht) (Nat.le_succ _), five := ?_ } (.inl rfl) trivial
+      have := k.five
+      show (s.users a.user).failures + 1 + running (s.attempts.filter fun x => x.id ≠ a.id) a.user ≤ 5
+      omega
   cases seen with
   | nothing => exact no (o := .denied .faceNotSeen) nofun trivial
+  | comparedError => exact charge .faceUnavailable (by simpa [fits] using hfit) nofun
   | matched =>
     have he : a.enroll = false := by simpa [fits] using hfit
-    have deny : ∀ why, q = (s1, .denied why) → Good q.1 (camEntry s a .matched io q.1 q.2) t := fun why hq => by
-      rw [hq]; exact no nofun trivial
-    cases hc : a.cancelled with
-    | true => exact deny .faceNotSeen (by simp [q, finishFace, hc, s1])
-    | false =>
-    cases hu : usable s.world a.user with
-    | false => exact deny .notPermitted (by simp [q, finishFace, hc, hu, s1])
-    | true =>
+    have deny : ∀ why, q = (charged, .denied why) → Good q.1 (camEntry s a .matched io q.1 q.2) t := fun why hq => by
+      rw [hq]
+      exact charge why he nofun
+    by_cases retired : a.cancelled = true ∨ a.id < s.cutoff a.user
+    · exact deny .faceNotSeen (by simp [q, finishFace, s1, charged, retired])
+    have hc : a.cancelled = false := by simp_all
+    have hid : ¬ a.id < s.cutoff a.user := fun h => retired (.inr h)
+    by_cases refused : usable s.world a.user = false ∨ s.world.seat ≠ some a.user
+    · exact deny .notPermitted (by simp [q, finishFace, hc, hid, s1, charged, refused])
+    have hu : usable s.world a.user = true := by simp_all
+    have front : s.world.seat = some a.user := by simp_all
     cases hses : (s.users a.user).session with
-    | none => exact deny .faceNotEstablished (by simp [q, finishFace, hc, hu, hses, s1])
+    | none => exact deny .faceNotEstablished (by simp [q, finishFace, hc, hid, hu, front, hses, s1, charged])
     | some ses =>
-    by_cases hage : 72 * hour ≤ s.world.now - ses.signedIn
-    · exact deny .faceNotEstablished (by simp [q, finishFace, hc, hu, hses, hage, s1])
+    by_cases hage : expiry fixed s.world ≤ s.world.now - ses.signedIn
+    · exact deny .faceNotEstablished (by simp [q, finishFace, hc, hid, hu, front, hses, hage, s1, charged])
     have hq : q = (s1.setUser a.user { s.users a.user with failures := 0 }, .signedIn .face) := by
-      simp [q, finishFace, hc, hu, hses, hage, s1]
+      simp [q, finishFace, hc, hid, hu, front, hses, hage, s1]
     rw [hq]
     obtain ⟨look, root⟩ := ka.look he hc
     refine cam_good h hf (m := { s.users a.user with failures := 0 }) (d := s.world.disk a.user) (world_same _ _) rfl rfl rfl
@@ -1773,6 +1804,7 @@ theorem cam_all (h : Inv s t) (hf : s.busy = none) (hm : a ∈ s.attempts) (hfit
           show 0 + running (s.attempts.filter fun x => x.id ≠ a.id) a.user ≤ 5
           omega }
     · exact (k.session ses hses).mono (fun e _ ⟨h1, h2⟩ => ⟨h1, by
+        have bound : expiry fixed s.world ≤ 72 * hour := Nat.min_le_left ..
         show s.world.now ≤ _; rw [h2]; omega⟩) (fun _ y => y)
   | mismatch =>
     have he : a.enroll = false := by simpa [fits] using hfit
@@ -1807,25 +1839,27 @@ theorem cam_all (h : Inv s t) (hf : s.busy = none) (hm : a ∈ s.attempts) (hfit
     have he : a.enroll = true := by simpa [fits] using hfit
     have refuse : ∀ o, Plain o → q = (s1, o) → Good q.1 (camEntry s a (.enrolled who) io q.1 q.2) t := fun o ho hq => by
       rw [hq]; exact no nofun ho
-    cases hc : a.cancelled with
-    | true => exact refuse (.denied .faceNotSeen) trivial (by simp [q, finishFace, hc, s1])
-    | false =>
-    cases hu : usable s.world a.user with
-    | false => exact refuse (.denied .notPermitted) trivial (by simp [q, finishFace, hc, hu, s1])
-    | true =>
+    by_cases retired : a.cancelled = true ∨ a.id < s.cutoff a.user
+    · exact refuse (.denied .faceNotSeen) trivial (by simp [q, finishFace, retired, s1])
+    have hc : a.cancelled = false := by simp_all
+    have hid : ¬ a.id < s.cutoff a.user := fun h => retired (.inr h)
+    by_cases refused : usable s.world a.user = false ∨ s.world.seat ≠ some a.user
+    · exact refuse (.denied .notPermitted) trivial (by simp [q, finishFace, hc, hid, refused, s1])
+    have hu : usable s.world a.user = true := by simp_all
+    have front : s.world.seat = some a.user := by simp_all
     cases hd : s.world.disk a.user with
-    | none => exact refuse (.denied .notEnrolled) trivial (by simp [q, finishFace, hc, hu, hd, s1])
+    | none => exact refuse (.denied .notEnrolled) trivial (by simp [q, finishFace, hc, hid, hu, front, hd, s1])
     | some d =>
     cases hses : (s.users a.user).session with
-    | none => exact refuse (.denied .faceNotEstablished) trivial (by simp [q, finishFace, hc, hu, hd, hses, s1])
+    | none => exact refuse (.denied .faceNotEstablished) trivial (by simp [q, finishFace, hc, hid, hu, front, hd, hses, s1])
     | some ses =>
     by_cases hio : io = .diskFails
-    · exact refuse .error trivial (by simp [q, finishFace, hc, hu, hd, hses, hio, s1])
-    have hq : q = (s1.setDisk a.user (some { d with face := some ⟨ses.key, who⟩ }), .ok) := by
-      simp [q, finishFace, hc, hu, hd, hses, hio, s1]
+    · exact refuse .error trivial (by simp [q, finishFace, hc, hid, hu, front, hd, hses, hio, s1])
+    have hq : q = (s1.setDisk a.user (some { d with face := some ⟨ses.key, who⟩ }) true, .ok) := by
+      simp [q, finishFace, hc, hid, hu, front, hd, hses, hio, s1]
     rw [hq]
     let d' : Disk := { d with face := some ⟨ses.key, who⟩ }
-    generalize hs : s1.setDisk a.user _ = s'
+    generalize hs : s1.setDisk a.user _ true = s'
     have hw : s'.world = { s.world with disk := upd s.world.disk a.user (some d') } := by rw [← hs]; rfl
     have h1 : (camEntry s a (.enrolled who) io s' .ok).before.disk a.user = some d := hd
     have h2 : (camEntry s a (.enrolled who) io s' .ok).after.disk a.user = some d' := by
@@ -1837,9 +1871,20 @@ theorem cam_all (h : Inv s t) (hf : s.busy = none) (hm : a ∈ s.attempts) (hfit
     · intro y; rw [FirstPin, h1] at y; cases y.1
     · intro y; simp only [PinReplaced, h1, h2, d', ne_eq, not_true] at y
     · exact fun _ => ⟨.keep (cam_calm (seen := .enrolled who) _ nofun).off (ka.enroll he hc), usable_not_locked hu⟩
-    · intro y; simp only [FaceEasier, h1, h2, d'] at y; have := y.1.symm.trans y.2; cases this
+    · simp [FaceEasier, h1, h2, d']
 
 end Camera
+
+/-- P20 at the commit point. The job must still be current, not cancelled, and at the foreground seat. -/
+theorem current_at_completion (s : State) (a : Attempt) (seen : Seen) (io : Io)
+    (h : (finishFace fixed s a seen io).2 = .signedIn .face ∨ (finishFace fixed s a seen io).2 = .ok) :
+    a.cancelled = false ∧ s.cutoff a.user ≤ a.id ∧ s.world.seat = some a.user := by
+  cases seen <;> simp only [finishFace] at h <;>
+    (repeat' split at h) <;> simp_all
+
+/-- Keeping or replacing the key leaves this identity's preferences in place. -/
+theorem replacement_keeps_prefs (m : User) (d : Disk) (ses : Option Session) (pin : Secret) (z : Nat) :
+    (newDisk m (ses.map fun a => (d, a.key)) pin z d.prefs).prefs = d.prefs := by cases ses <;> rfl
 
 /-! ## Any step -/
 
@@ -1861,15 +1906,15 @@ theorem nothing_at_all {s : State} {t : Trace} {id : ReqId} {peer : Uid} {r : Re
   exact ⟨i, safe_of i r.user ha (fun _ _ => rfl) (.inl rfl) trivial (.inl rfl)⟩
 
 /-- The world moves on, but tessd does nothing. -/
-theorem world_good {s : State} {t : Trace} {ev : Event} {w : World} {on : Bool} (h : Inv s t)
+theorem world_good {s : State} {t : Trace} {ev : Event} {w : World} {on : Bool} {cutoff : Uid → ReqId} (h : Inv s t)
     (hw : Later s.world w) (hd : w.disk = s.world.disk) (hn : w.nextId = s.world.nextId)
     (he : ev.id? = none) (hr : ev ≠ .restart) :
-    Good { s with world := w, faceOn := on } ⟨ev, .quiet, s.world, w⟩ t := by
+    Good { s with world := w, faceOn := on, cutoff := cutoff } ⟨ev, .quiet, s.world, w⟩ t := by
   have quiet : ∀ v, ¬ ev.about v := fun v => by unfold Event.about; split <;> simp_all [Event.id?]
   have calm : ∀ v, Calm v ⟨ev, .quiet, s.world, w⟩ := fun v => calm_other (quiet v) hr
   have asks : ∀ i v, ¬ Asks i v (fun _ _ => True) ⟨ev, .quiet, s.world, w⟩ := fun i v => by
     unfold Asks; split <;> simp_all [Event.id?]
-  have i : Inv { s with world := w, faceOn := on } (⟨ev, .quiet, s.world, w⟩ :: t) := {
+  have i : Inv { s with world := w, faceOn := on, cutoff := cutoff } (⟨ev, .quiet, s.world, w⟩ :: t) := {
     user := fun u => (h.user u).keep (calm u) hw (fun y => by rwa [hd] at y) (Nat.le_refl _)
     busy := fun b hb => by
       obtain ⟨own, work⟩ := h.busy b hb
@@ -1932,7 +1977,7 @@ theorem step_good {s s' : State} {t : Trace} {e : Event} {o : Out} (h : Inv s t)
     simp only [step] at hs
     split at hs
     · cases hs
-    · cases hs; exact world_good (w := s.world) h (Later.refl _) rfl rfl rfl nofun
+    · cases hs; exact world_good (ev := .faceReady) (w := s.world) h (Later.refl _) rfl rfl rfl nofun
   | request id peer r io x =>
     simp only [step] at hs
     split at hs
@@ -2045,21 +2090,22 @@ theorem honest {s : State} {e : Entry} {past : Trace} (h : Reach fixed s (e :: p
 /-- Nothing of `v` changed. -/
 def Same (v : Uid) (s s' : State) : Prop :=
   s'.users v = s.users v ∧ (s'.attempts.filter (·.user = v)) = s.attempts.filter (·.user = v) ∧
-    s'.world.disk v = s.world.disk v
+    s'.world.disk v = s.world.disk v ∧ s'.cutoff v = s.cutoff v
 
 theorem Same.trans {v : Uid} {a b c : State} (h : Same v a b) (k : Same v b c) : Same v a c :=
-  ⟨k.1.trans h.1, k.2.1.trans h.2.1, k.2.2.trans h.2.2⟩
+  ⟨k.1.trans h.1, k.2.1.trans h.2.1, k.2.2.1.trans h.2.2.1, k.2.2.2.trans h.2.2.2⟩
 
 section Others
 variable {v u : Uid} (hv : v ≠ u) (s : State)
 include hv
 
-theorem same_user (m : User) : Same v s (s.setUser u m) := ⟨setUser_other hv, rfl, rfl⟩
+theorem same_user (m : User) : Same v s (s.setUser u m) := ⟨setUser_other hv, rfl, rfl, rfl⟩
 
-theorem same_file (d : Option Disk) : Same v s (s.setDisk u d) := ⟨rfl, rfl, by simp [State.setDisk, upd, hv]⟩
+theorem same_file (d : Option Disk) (retire : Bool := false) : Same v s (s.setDisk u d retire) :=
+  ⟨rfl, rfl, by simp [State.setDisk, upd, hv], by cases retire <;> simp [State.setDisk, upd, hv]⟩
 
 theorem same_cancel (b : Bool) : Same v s (s.cancel u b) := by
-  refine ⟨rfl, ?_, rfl⟩
+  refine ⟨rfl, ?_, rfl, rfl⟩
   show (s.attempts.map _).filter _ = _
   induction s.attempts with
   | nil => rfl
@@ -2072,24 +2118,24 @@ theorem same_cancel (b : Bool) : Same v s (s.cancel u b) := by
 
 theorem same_start (id : ReqId) (on : Bool) (z : Time) (c : Bool) :
     Same v s { s with attempts := ⟨id, u, on, z, c⟩ :: s.attempts } := by
-  refine ⟨rfl, ?_, rfl⟩
+  refine ⟨rfl, ?_, rfl, rfl⟩
   have : ¬ u = v := fun y => hv y.symm
   simp [this]
 
 omit hv in
-theorem same_refl : Same v s s := ⟨rfl, rfl, rfl⟩
+theorem same_refl : Same v s s := ⟨rfl, rfl, rfl, rfl⟩
 
 omit hv in
 theorem same_check (id : ReqId) (token : Secret) (p : Bool) (n : Next) (io : Io) :
     Same v s (beginCheck fixed s id u token p n io).1 := by
   unfold beginCheck; split <;> exact same_refl s
 
-theorem same_turn (on : Bool) (io : Io) : Same v s (setTurn s u on io).1 := by
-  unfold setTurn; split
+theorem same_turn (on : FacePrefs) (io : Io) : Same v s (setPrefs s u on io).1 := by
+  unfold setPrefs; split
   · exact same_refl s
   · split
     · exact same_refl s
-    · exact same_file hv s _
+    · exact same_file hv s _ _
 
 theorem same_enroll (id : ReqId) : Same v s (startEnroll s id u).1 := by
   unfold startEnroll; split
@@ -2111,7 +2157,7 @@ theorem same_change (id : ReqId) (proof : Proof) (p : Bool) (ch : Change) (io : 
 
 theorem same_link (io : Io) : Same v s (linkPassword s u io) := by
   obtain ⟨d, p, -, h⟩ := link_same s u io
-  rw [h]; exact ⟨by simp [upd, hv], rfl, by simp [upd, hv]⟩
+  rw [h]; exact ⟨by simp [upd, hv], rfl, by simp [upd, hv], rfl⟩
 
 theorem same_request (id : ReqId) (peer : Uid) (r : Request) (hr : r.user = u) (io : Io) (x : Nat) :
     Same v s (start fixed s id peer r io x).1 := by
@@ -2136,7 +2182,7 @@ theorem same_request (id : ReqId) (peer : Uid) (r : Request) (hr : r.user = u) (
   case turnOff u =>
     unfold turnOff; split
     · exact same_refl s
-    · exact ((same_user hv s _).trans (same_file hv _ _)).trans (same_cancel hv _ _)
+    · exact ((same_user hv s _).trans (same_file hv _ _ true)).trans (same_cancel hv _ _)
   case faceEnroll =>
     split
     · exact same_refl s
@@ -2158,7 +2204,7 @@ theorem same_request (id : ReqId) (peer : Uid) (r : Request) (hr : r.user = u) (
     · exact same_refl s
     split
     · exact same_refl s
-    · exact same_file hv s _
+    · exact same_file hv s _ true
   case faceCancel => exact (same_user hv s _).trans (same_cancel hv _ _)
   case faceResume => exact same_user hv s _
 
@@ -2170,7 +2216,7 @@ theorem same_go {v : Uid} {s : State} {b : Busy} (hv : v ≠ b.user) (io : Io) (
   unfold go; split
   · next token how stamp next _ =>
     unfold endCheck
-    rcases open_key (s.setBusy none) b.user token how io with ⟨out, f, h, -⟩ | ⟨key, h, -⟩
+    rcases open_key (s.setBusy none) b.user token how io with ⟨out, f, wr, at_, h, -⟩ | ⟨key, h, -⟩
     · simp only [h]; exact same_refl s
     · simp only [h]
       split
@@ -2201,13 +2247,14 @@ theorem same_go {v : Uid} {s : State} {b : Busy} (hv : v ≠ b.user) (io : Io) (
 theorem same_camera {v : Uid} {s : State} {a : Attempt} (hv : v ≠ a.user) (seen : Seen) (io : Io) :
     (finishFace fixed s a seen io).1.users v = s.users v ∧
     (finishFace fixed s a seen io).1.world.disk v = s.world.disk v ∧
+    (finishFace fixed s a seen io).1.cutoff v = s.cutoff v ∧
     (finishFace fixed s a seen io).1.attempts = s.attempts.filter fun x => x.id ≠ a.id := by
   unfold finishFace
   cases seen <;> dsimp only <;> (repeat' split) <;>
     first
-    | exact ⟨rfl, rfl, rfl⟩
-    | exact ⟨setUser_other hv, rfl, rfl⟩
-    | exact ⟨rfl, (same_file hv _ _).2.2, rfl⟩
+    | exact ⟨rfl, rfl, rfl, rfl⟩
+    | exact ⟨setUser_other hv, rfl, rfl, rfl⟩
+    | exact ⟨rfl, (same_file hv _ _ true).2.2.1, (same_file hv _ _ true).2.2.2, rfl⟩
 
 /-- A request number belongs to one user. -/
 theorem one_user {s : State} {t : Trace} (h : Reach fixed s t) {i : ReqId} {u v : Uid} {p q : Uid → Request → Prop}
@@ -2289,9 +2336,9 @@ theorem p4_memory {s s' : State} {t : Trace} {e : Event} {o : Out} (h : Reach fi
       obtain rfl : a.id = i := Option.some.inj hi
       have own := (inv.attempt a hm).owned
       have hne : u ≠ a.user := fun y => hu ((own.only peer hp).resolve_left h0 |>.trans y.symm)
-      obtain ⟨k1, k2, k3⟩ := same_camera (s := s) hne seen io
-      rw [Option.some.inj hs] at k1 k2 k3
-      refine ⟨k1, ?_, k2⟩
+      obtain ⟨k1, k2, cutoff, k3⟩ := same_camera (s := s) hne seen io
+      rw [Option.some.inj hs] at k1 k2 cutoff k3
+      refine ⟨k1, ?_, k2, cutoff⟩
       dsimp only at k3
       rw [k3, List.filter_filter]
       apply List.filter_congr

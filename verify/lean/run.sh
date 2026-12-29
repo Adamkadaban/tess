@@ -17,7 +17,7 @@ lake build --wfail
 
 axioms=$(lake env lean Axioms.lean) || { echo "$axioms"; exit 1; }
 echo "$axioms"
-for theorem in p1 p2 p3 p4 p4_memory p5 p6 p7 p8 p9 honest; do
+for theorem in p1 p2 p3 p4 p4_memory p5 p6 p7 p8 p9 honest current_at_completion background_no_pin edit_requires_proof replacement_keeps_prefs shared_charge_bound; do
     echo "$axioms" | tr '\n' ' ' | grep -qE "'Tess\.$theorem' (does not depend on any axioms|depends on axioms: \[[^]]*\])" || {
         echo "run.sh: no proof of $theorem" >&2
         exit 1
@@ -25,6 +25,7 @@ for theorem in p1 p2 p3 p4 p4_memory p5 p6 p7 p8 p9 honest; do
 done
 
 check=.lake/build/bin/tracecheck
+python3 conformance.py
 $check traces/*.jsonl
 for log in traces/refused/*.jsonl; do
     # 1 means refused. Anything else is a broken log or a broken checker.

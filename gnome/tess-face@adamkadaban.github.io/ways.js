@@ -67,27 +67,70 @@ function keep(change) {
 
 export const startsWithFace = () => last.face;
 
-// One request to tessd. Resolves to its answer, or to null if there is none.
-export function ask(op) {
+export class FaceControl {
+    constructor() {
+        this.cancellable = new Gio.Cancellable();
+        this.connection = null;
+    }
+
+    close() {
+        const connection = this.connection;
+        this.connection = null;
+        try {
+            connection?.get_socket().close();
+        } catch {
+            try {
+                connection?.close(null);
+            } catch (e) {
+                logError(e);
+            }
+        } finally {
+            this.cancellable.cancel();
+        }
+    }
+}
+
+// A control holds its connection after the reply. It can be closed even before the reply arrives.
+export function ask(op, control = null) {
     return new Promise(resolve => {
         const request = JSON.stringify({op, user: GLib.get_user_name(), service: SERVICE});
         const address = Gio.UnixSocketAddress.new(SOCKET);
-        new Gio.SocketClient({timeout: 3}).connect_async(address, null, (client, result) => {
+        const cancellable = control?.cancellable ?? null;
+        new Gio.SocketClient({timeout: 3}).connect_async(address, cancellable, (client, result) => {
+            let connection;
+            const finish = answer => {
+                try {
+                    if (!control)
+                        connection?.close(null);
+                    else if (answer?.result !== 'ok')
+                        control.close();
+                } catch (e) {
+                    logError(e);
+                }
+                resolve(answer);
+            };
             try {
-                const connection = client.connect_finish(result);
-                connection.get_output_stream().write_all(`${request}\n`, null);
-                const input = new Gio.DataInputStream({base_stream: connection.get_input_stream()});
-                input.read_line_async(GLib.PRIORITY_DEFAULT, null, (stream, done) => {
+                connection = client.connect_finish(result);
+                if (control)
+                    control.connection = connection;
+                if (cancellable?.is_cancelled()) {
+                    finish(null);
+                    return;
+                }
+                connection.get_output_stream().write_all(`${request}\n`, cancellable);
+                const input = new Gio.DataInputStream({base_stream: connection.get_input_stream(), close_base_stream: false});
+                input.read_line_async(GLib.PRIORITY_DEFAULT, cancellable, (stream, done) => {
+                    let answer = null;
                     try {
                         const [line] = stream.read_line_finish_utf8(done);
-                        resolve(JSON.parse(line));
+                        answer = JSON.parse(line);
                     } catch {
-                        resolve(null);
+                        // Closed or timed out.
                     }
-                    connection.close(null);
+                    finish(answer);
                 });
             } catch {
-                resolve(null);
+                finish(null);
             }
         });
     });

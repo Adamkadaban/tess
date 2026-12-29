@@ -30,7 +30,9 @@ pub fn enrolled(answer: Answer) -> Option<Status> {
 /// What to tell the user after a look at their face, and the result for a service that offers nothing else.
 pub fn face(answer: &Answer) -> (Option<&'static str>, c_int) {
     match answer {
-        Ok(Response::Authenticated { .. }) => (None, PAM_SUCCESS),
+        Ok(Response::Authenticated {
+            method: Method::Face,
+        }) => (None, PAM_SUCCESS),
         Ok(Response::Denied { reason, .. }) => match reason {
             DenyReason::FaceNoMatch => (Some("Face not recognized"), PAM_AUTH_ERR),
             DenyReason::FaceNotTurned => (Some("Head turn not seen"), PAM_AUTH_ERR),
@@ -63,7 +65,12 @@ pub struct Typed<'a> {
 
 pub fn typed(answer: &Answer) -> Typed<'_> {
     let (result, forget, unavailable) = match answer {
-        Ok(Response::Authenticated { method }) => (PAM_SUCCESS, *method == Method::Pin, None),
+        Ok(Response::Authenticated {
+            method: Method::Pin,
+        }) => (PAM_SUCCESS, true, None),
+        Ok(Response::Authenticated {
+            method: Method::Password,
+        }) => (PAM_SUCCESS, false, None),
         Ok(Response::Denied {
             reason: DenyReason::WrongCredential,
             ..
@@ -163,8 +170,24 @@ mod tests {
             bytes.push(b'\n');
             let answer: Answer = tess_proto::read_message(&mut bytes.as_slice());
             let yes = matches!(answer, Ok(Response::Authenticated { .. }));
-            assert_eq!(face(&answer).1 == PAM_SUCCESS, yes);
-            assert_eq!(typed(&answer).result == PAM_SUCCESS, yes);
+            assert_eq!(
+                face(&answer).1 == PAM_SUCCESS,
+                matches!(
+                    answer,
+                    Ok(Response::Authenticated {
+                        method: Method::Face
+                    })
+                )
+            );
+            assert_eq!(
+                typed(&answer).result == PAM_SUCCESS,
+                matches!(
+                    answer,
+                    Ok(Response::Authenticated {
+                        method: Method::Password | Method::Pin
+                    })
+                )
+            );
             assert!(!yes || String::from_utf8_lossy(&bytes).contains("authenticated"));
             enrolled(answer);
         }

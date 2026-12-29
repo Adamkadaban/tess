@@ -3,6 +3,7 @@
 
 #![deny(unsafe_code)]
 
+mod control;
 mod engine;
 mod face;
 mod harden;
@@ -19,7 +20,6 @@ use std::io::Write as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
-use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use nix::sys::socket::{MsgFlags, getsockopt, recv, sockopt::PeerCredentials};
 use tess_face::Halt;
-use tess_proto::{Request, Response, read_message, write_message};
+use tess_proto::{Request, Response, read_request_until, write_message};
 
 use crate::engine::{Engine, Step};
 use crate::store::Store;
@@ -40,7 +40,7 @@ const STATE_DIR: &str = "/var/lib/tess";
 const EXPECTED: Duration = Duration::from_secs(60);
 
 fn main() -> anyhow::Result<()> {
-    harden::apply();
+    harden::apply().context("protect credential memory")?;
     let store = Store::new(Path::new(STATE_DIR)).context("open state directory")?;
     let engine = Arc::new(Mutex::new(Engine::new(store, Arc::new(Computer))));
     let listener = bind(Path::new(tess_proto::SOCKET_PATH))?;
@@ -49,24 +49,19 @@ fn main() -> anyhow::Result<()> {
     let opening = Arc::clone(&engine);
     std::thread::spawn(move || {
         if let Ok(tpm) = Computer.open_tpm() {
-            opening
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .use_tpm(tpm);
+            lock_engine(&opening).use_tpm(tpm);
         }
     });
     // Loading the models takes a while, and neither that nor a broken face setup may hold up PIN and
     // password sign-in.
     match face::TessFace::from_config(Path::new(face::CONFIG_PATH)) {
         Ok(Some(f)) => {
-            let used = engine
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .enable_face(Box::new(f));
+            let used = lock_engine(&engine).enable_face(Box::new(f));
             match used {
                 Some(face) => {
                     std::thread::spawn(move || {
-                        let loaded = face.lock().unwrap_or_else(|p| p.into_inner()).warm_up();
+                        let Ok(mut matcher) = face.lock() else { return };
+                        let loaded = matcher.warm_up();
                         match loaded {
                             Ok(()) => eprintln!("tessd: face is ready"),
                             Err(e) => eprintln!("tessd: {e}"),
@@ -82,6 +77,8 @@ fn main() -> anyhow::Result<()> {
 
     let callers = Callers::default();
     let waiting = Callers::default();
+    let cameras = Arc::new(Mutex::new(0));
+    let controls = Arc::new(control::Controls::default());
     for conn in listener.incoming() {
         let started = conn.and_then(|stream| {
             let uid = getsockopt(&stream, PeerCredentials)?.uid();
@@ -90,9 +87,11 @@ fn main() -> anyhow::Result<()> {
             };
             let engine = Arc::clone(&engine);
             let waiting = waiting.clone();
+            let cameras = Arc::clone(&cameras);
+            let controls = Arc::clone(&controls);
             std::thread::Builder::new().spawn(move || {
                 let _place = place;
-                if let Err(e) = serve(stream, &engine, &waiting) {
+                if let Err(e) = serve(stream, &engine, &waiting, &cameras, &controls) {
                     eprintln!("tessd: connection error: {e:#}");
                 }
             })?;
@@ -115,12 +114,45 @@ struct Place(Callers, u32);
 const OPEN: usize = 16;
 /// Of those, how many may wait for the engine. It serves one at a time, so everyone else waits behind them.
 const WAITING: usize = 4;
+const TOTAL_ORDINARY: usize = 128;
+const CAMERA_JOBS: usize = 8;
+
+struct CameraPlace<'a>(&'a Mutex<usize>);
+
+impl<'a> CameraPlace<'a> {
+    fn try_get(used: &'a Mutex<usize>) -> Option<Self> {
+        let mut n = used.lock().ok()?;
+        if *n >= CAMERA_JOBS {
+            return None;
+        }
+        *n += 1;
+        Some(Self(used))
+    }
+}
+
+impl Drop for CameraPlace<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut n) = self.0.lock() {
+            *n -= 1;
+        }
+    }
+}
 
 impl Callers {
     /// The limit is for ordinary users.
     fn admit(&self, uid: u32, limit: usize) -> Option<Place> {
         let limit = if uid == 0 { 128 } else { limit };
         let mut open = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if uid != 0
+            && open
+                .iter()
+                .filter(|(id, _)| **id != 0)
+                .map(|(_, n)| n)
+                .sum::<usize>()
+                >= TOTAL_ORDINARY
+        {
+            return None;
+        }
         let n = open.entry(uid).or_default();
         (*n < limit).then(|| {
             *n += 1;
@@ -167,11 +199,17 @@ fn bind(path: &Path) -> anyhow::Result<UnixListener> {
     Ok(listener)
 }
 
-fn serve(mut stream: UnixStream, engine: &Mutex<Engine>, waiting: &Callers) -> anyhow::Result<()> {
+fn serve(
+    mut stream: UnixStream,
+    engine: &Mutex<Engine>,
+    waiting: &Callers,
+    cameras: &Mutex<usize>,
+    controls: &control::Controls,
+) -> anyhow::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let peer = getsockopt(&stream, PeerCredentials)?;
-    let request: Request = match read_message(&mut stream) {
+    let request = match read_request_until(&stream, Instant::now() + IO_TIMEOUT) {
         Ok(r) => r,
         Err(e) => {
             write_message(
@@ -183,8 +221,40 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>, waiting: &Callers) -> a
             return Ok(());
         }
     };
+    if let Request::FaceControl { user } = request {
+        return controls.hold(stream, peer.uid(), user, |name| Computer.uid(name));
+    }
+    // Capture this generation before waiting for the engine. A replacement cannot revive it.
     let op = op_name(&request);
     let began = Instant::now();
+    let gate = match controls.gate(peer.uid(), &request, |name| Computer.uid(name)) {
+        Ok(gate) => gate,
+        Err(r) => {
+            eprintln!(
+                "tessd: uid={} pid={} op={op} -> {}",
+                peer.uid(),
+                peer.pid(),
+                outcome(&r)
+            );
+            write_message(&mut stream, &r)?;
+            return Ok(());
+        }
+    };
+    let _camera = if matches!(request, Request::Face { .. } | Request::FaceEnroll { .. }) {
+        let Some(slot) = CameraPlace::try_get(cameras) else {
+            write_message(
+                &mut stream,
+                &Response::Denied {
+                    reason: tess_proto::DenyReason::FaceUnavailable,
+                    message: "camera busy".into(),
+                },
+            )?;
+            return Ok(());
+        };
+        Some(slot)
+    } else {
+        None
+    };
     let types_next = match &request {
         Request::Status {
             user,
@@ -198,7 +268,7 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>, waiting: &Callers) -> a
         let Some(_place) = waiting.admit(peer.uid(), WAITING) else {
             return Ok(());
         };
-        let mut engine = engine.lock().unwrap_or_else(|p| p.into_inner());
+        let mut engine = lock_engine(engine);
         // Whoever gave up waiting was told that it failed, so it must not happen after all.
         if matches!(wishes(&stream), Halt::Stop) {
             return Ok(());
@@ -222,7 +292,7 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>, waiting: &Callers) -> a
             let gone = std::cell::Cell::new(false);
             let client = face::Client {
                 halt: &|| {
-                    if gone.get() || stopped() {
+                    if gone.get() || !gate.permits(uid) || stopped() {
                         Halt::Stop
                     } else {
                         wishes(&stream)
@@ -234,17 +304,15 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>, waiting: &Callers) -> a
                     gone.set(gone.get() || sent.is_err());
                 },
             };
-            // Even a crash has to end the attempt, or it would count as running for good.
-            let result = std::panic::catch_unwind(AssertUnwindSafe(|| job.run(client)))
-                .unwrap_or_else(|_| {
-                    Err(Response::Error {
-                        message: "face check failed".into(),
-                    })
-                });
-            engine
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .finish_face(uid, &user, &cancelled, result)
+            let result = job.run(client);
+            let mut engine = lock_engine(engine);
+            // The caller can go away while the final comparison waits for the engine.
+            if gone.get() || matches!(wishes(&stream), Halt::Stop) {
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            engine.finish_face(uid, &user, &cancelled, result, || {
+                gate.permits(uid) && !matches!(wishes(&stream), Halt::Stop)
+            })
         }
     };
     eprintln!(
@@ -259,7 +327,7 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>, waiting: &Callers) -> a
         && status.pin_available
     {
         drop(stream);
-        let engine = || engine.lock().unwrap_or_else(|p| p.into_inner());
+        let engine = || lock_engine(engine);
         let ready = engine().expect_pin(&user, &service);
         if ready {
             std::thread::sleep(EXPECTED);
@@ -267,6 +335,13 @@ fn serve(mut stream: UnixStream, engine: &Mutex<Engine>, waiting: &Callers) -> a
         }
     }
     Ok(())
+}
+
+fn lock_engine(engine: &Mutex<Engine>) -> std::sync::MutexGuard<'_, Engine> {
+    engine.lock().unwrap_or_else(|_| {
+        eprintln!("tessd: restarting after an interrupted state change");
+        std::process::exit(1);
+    })
 }
 
 /// Whether the client of a face request still wants it. Closing the connection, as happens when the
@@ -296,6 +371,7 @@ fn op_name(r: &Request) -> &'static str {
         Request::TurnOff { .. } => "turn_off",
         Request::FaceEnroll { .. } => "face_enroll",
         Request::FaceRemove { .. } => "face_remove",
+        Request::FaceControl { .. } => "face_control",
         Request::FaceSettings { .. } => "face_settings",
         Request::FaceCancel { .. } => "face_cancel",
         Request::FaceResume { .. } => "face_resume",
@@ -311,7 +387,7 @@ fn outcome(r: &Response) -> String {
         Response::Ticket { .. } => "ticket".into(),
         Response::Ok => "ok".into(),
         Response::Denied { reason, .. } => format!("denied ({reason:?})"),
-        Response::Error { message } => format!("error ({message})"),
+        Response::Error { .. } => "error".into(),
     }
 }
 
@@ -328,5 +404,21 @@ mod tests {
         assert!(callers.admit(0, WAITING).is_some());
         mine.pop();
         assert!(callers.admit(1000, WAITING).is_some());
+    }
+
+    #[test]
+    fn camera_and_ordinary_capacity_leave_room_for_pam() {
+        let callers = Callers::default();
+        let used = Mutex::new(0);
+        let cameras: Vec<_> = std::iter::from_fn(|| CameraPlace::try_get(&used)).collect();
+        let ordinary: Vec<_> = (1..=TOTAL_ORDINARY as u32)
+            .map(|uid| callers.admit(uid, OPEN).unwrap())
+            .collect();
+        assert_eq!(cameras.len(), CAMERA_JOBS);
+        assert!(callers.admit(1000, OPEN).is_none());
+        assert!(callers.admit(0, OPEN).is_some());
+        drop((ordinary, cameras));
+        assert!(callers.admit(1000, OPEN).is_some());
+        assert!(CameraPlace::try_get(&used).is_some());
     }
 }

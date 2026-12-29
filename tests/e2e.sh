@@ -19,7 +19,7 @@ t_login_screen() {
   gdm() { printf '%s\n' "$@" | sudo timeout 40 pamtester gdm-password "$U" authenticate 2>&1; }
   leave_seat
   check "it asks for the password only" bash -c "! grep -q PIN <<<\"$(gdm "$PW")\""
-  check "the PIN is refused" grep -qi fail <<<"$(gdm "$PIN" "$PIN")"
+  check "the PIN is refused, without a second question" grep -qi fail <<<"$(gdm "$PIN" "$PW")"
   check "without asking the TPM" test "$(da_counter)" -eq "$before"
   check "the password signs in" grep -q successfully <<<"$(gdm "$PW")"
   take_seat
@@ -71,10 +71,20 @@ t_wrong_pin() {
   local before after
   before="$(da_counter)"
   start_keyring_locked
-  check "wrong PIN login fails" not pam_login 000000 000000
+  check "wrong PIN login fails, without a second question" not pam_login 000000 "$PW"
   after="$(da_counter)"
   check "DA counter incremented ($before -> $after)" test "$after" -gt "$before"
   check "keyring still locked" keyring_locked
+  check "the right PIN works right after it" pam_login "$PIN"
+  stop_keyring
+  sudo mv "/home/$U/.local/share/keyrings" /tmp/tess-keyrings
+  as_user setsid gnome-keyring-daemon --foreground --components=secrets </dev/null >/dev/null 2>&1 &
+  wait_keyring
+  check "a wrong PIN is refused without a keyring too" not pam_login 000000 "$PW"
+  sleep 1
+  check "and does not become the password of a new one" not sudo test -e "/home/$U/.local/share/keyrings/login.keyring"
+  stop_keyring
+  sudo rm -rf "/home/$U/.local/share/keyrings"; sudo mv /tmp/tess-keyrings "/home/$U/.local/share/keyrings"
   da_clear
 }
 
@@ -83,7 +93,7 @@ t_typo_password() {
   da_clear
   local before after
   before="$(da_counter)"
-  pam_login "Wrong-Passw0rd" "Wrong-Passw0rd" || true
+  check "it is refused, without a second question" not pam_login "Wrong-Passw0rd" "$PW"
   after="$(da_counter)"
   check "DA counter unchanged by non-PIN typo ($before -> $after)" test "$after" -eq "$before"
 }
@@ -91,8 +101,8 @@ t_typo_password() {
 t_reserve() {
   say "the last TPM attempt is never used"
   da_clear
-  pam_login 111111 111111 || true
-  pam_login 222222 222222 || true
+  check "the first wrong PIN is refused" not pam_login 111111 "$PW"
+  check "and the second" not pam_login 222222 "$PW"
   local c
   c="$(da_counter)"
   echo "DA counter now $c"
@@ -113,7 +123,7 @@ t_change_pin() {
   check "with the current PIN" set_pin "$PIN" "$PIN2"
   check "the new one signs in" pam_login "$PIN2"
   before="$(da_counter)"
-  check "the old one does not" not pam_login "$PIN" "$PIN"
+  check "the old one does not" not pam_login "$PIN" "$PW"
   check "nor does it change the PIN" not set_pin "$PIN" "$PIN"
   check "and the TPM counts both ($before)" test "$(da_counter)" -gt "$before"
   da_clear

@@ -1,0 +1,65 @@
+name: Publish a verified draft
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag and draft release
+        required: true
+        type: string
+permissions: {}
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      assets: ${{ steps.receipt.outputs.assets }}
+      commit: ${{ steps.receipt.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PUBLIC_KEY: ${{ vars.TESS_RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -n "$PUBLIC_KEY" ]]
+          commit=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          mkdir "$RUNNER_TEMP/assets"
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/assets"
+          printf '%s\n' "$PUBLIC_KEY" | gpg --batch --dearmor --output "$RUNNER_TEMP/release.gpg"
+          python3 tools/check-release.py "$RUNNER_TEMP/assets" "$RELEASE_TAG" "$commit" "$RUNNER_TEMP/release.gpg" >"$RUNNER_TEMP/digests"
+          echo "assets=$(sha256sum "$RUNNER_TEMP/digests" | cut -d' ' -f1)" >>"$GITHUB_OUTPUT"
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+  publish:
+    needs: check
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          EXPECTED_ASSETS: ${{ needs.check.outputs.assets }}
+          EXPECTED_COMMIT: ${{ needs.check.outputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)" = "$EXPECTED_COMMIT"
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          release_id=$(gh release view "$RELEASE_TAG" --json apiUrl --jq '.apiUrl | split("/")[-1]')
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          assets=$(gh api "repos/$GH_REPO/releases/$release_id" \
+            --jq '.assets | sort_by(.name)[] | (.digest | sub("^sha256:";"")) + "  " + .name' | sha256sum | cut -d' ' -f1)
+          test "$assets" = "$EXPECTED_ASSETS"
+          gh release edit "$RELEASE_TAG" --draft=false

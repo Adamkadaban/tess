@@ -64,6 +64,7 @@ def world (fails max : Nat) : World where
   awake := 0
   account u := if u = 1000 then ⟨.usable, .text 1⟩ else if u = 1001 then ⟨.usable, .text 2⟩ else ⟨.missing, .text 0⟩
   disk _ := none
+  uids := [1000, 1001]
   tpmFails := fails
   tpmMax := max
   seat := some 1000
@@ -108,9 +109,9 @@ abbrev pw : Secret := .text 1
 abbrev pin : Secret := .digits [4, 8, 2, 9]
 abbrev pin2 : Secret := .digits [1, 2, 3, 5]
 /-- The desktop's authentication window, the lock screen, and `sudo`. -/
-abbrev window : Service := ⟨true, false⟩
-abbrev lockScreen : Service := ⟨false, true⟩
-abbrev sudo : Service := ⟨false, false⟩
+abbrev window : Service := ⟨true, false, false⟩
+abbrev lockScreen : Service := ⟨false, true, false⟩
+abbrev sudo : Service := ⟨false, false, false⟩
 
 /-- Request `n` comes in. The ticket it may get is `text 7`. -/
 abbrev ask (n : ReqId) (peer : Uid) (r : Request) : Event := .request n peer r .ok 7
@@ -299,7 +300,8 @@ example : Breaks { turnOffRevokes := false } P2 :=
     fun h => absurd (h me (by decide +kernel)) (by decide +kernel)
 /-- **P3** when `FaceSettings` needs no proof. -/
 example : Breaks { proofForEasier := false } P3 :=
-  breaks _ (world 0 32) (firstPin 0 ++ [ask 1 me (.faceSettings me true none), ask 2 me (.faceSettings me false none)])
+  breaks _ (world 0 32) (firstPin 0 ++ [ask 1 me (.faceSettings me { turn := true } none),
+    ask 2 me (.faceSettings me { turn := false } none)])
     fun h => absurd (h me (by decide +kernel)) (by decide +kernel)
 /-- **P4** without `peer == uid`: user 1001 removes the PIN of user 1000. -/
 example : Breaks { ownUserOnly := false } P4 :=

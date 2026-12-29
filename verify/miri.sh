@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_TERM_COLOR=never
 
-miri() { cargo +nightly miri test -q "$@"; }
+miri() { cargo +nightly-2026-12-28 miri test -q "$@"; }
 
 miri -p pam-tess --lib ffi::
 miri -p tessd --bin tessd shadow::

@@ -12,6 +12,7 @@ TESS := debian/tess
 override_dh_auto_clean:
 override_dh_auto_configure:
 override_dh_auto_test:
+	cargo test --locked --workspace
 
 override_dh_auto_build:
 	cargo build --release --locked -p tessd -p tessctl -p pam-tess
@@ -25,7 +26,9 @@ override_dh_auto_install:
 	install -D -m 0644 deploy/pam/tess $(TESS)/usr/share/pam-configs/tess
 	install -D -m 0644 deploy/pam/gdm-tess-face $(TESS)/etc/pam.d/gdm-tess-face
 	install -D -m 0644 deploy/face.toml.example $(TESS)/etc/tess/face.toml
+	install -D -m 0644 deploy/models.sha256 $(TESS)/usr/share/tess/models.sha256
 	install -D -m 0644 ui/tess_widgets.py $(TESS)/usr/share/tess/ui/tess_widgets.py
+	install -D -m 0644 ui/tess_wire.py $(TESS)/usr/share/tess/ui/tess_wire.py
 	install -D -m 0755 ui/tess-settings.py $(TESS)/usr/share/tess/ui/tess-settings.py
 	echo $(VERSION) > $(TESS)/usr/share/tess/ui/version
 	ln -s ../share/tess/ui/tess-settings.py $(TESS)/usr/bin/tess-settings

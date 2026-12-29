@@ -1,10 +1,9 @@
 --- a/crates/tessd/src/engine.rs
 +++ b/crates/tessd/src/engine.rs
-@@ -356,7 +356,4 @@ impl Engine {
-             }
-             self.usable(user)?;
--            if done.is_none() {
--                self.recent_session(job_uid)?;
--            }
-             Ok(done)
-         });
+@@ -482,5 +482,5 @@ impl Engine {
+             usable: account.is_ok(),
+             in_front: seat.is_ok(),
+-            recent: factor.is_ok(),
++            recent: cfg!(test) || factor.is_ok(),
+         };
+         let (decision, charge) = completion::verify(guards, scan, outcome.compared);

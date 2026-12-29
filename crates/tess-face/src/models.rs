@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tract_onnx::prelude::*;
 
 use crate::align::{ALIGNED, align};
@@ -15,8 +16,26 @@ type Plan = Arc<TypedRunnableModel>;
 
 fn load(path: &Path, shape: [usize; 4]) -> Result<Plan> {
     let ctx = |e: TractError| Error::Model(format!("{}: {e}", path.display()));
-    tract_onnx::onnx()
-        .model_for_path(path)
+    let model = if path.parent() == Some(Path::new("/usr/share/tess/models")) {
+        let expected = include_str!("../../../deploy/models.sha256")
+            .lines()
+            .filter_map(|line| line.split_once("  "))
+            .find(|(_, name)| Some(*name) == path.file_name().and_then(|n| n.to_str()))
+            .ok_or_else(|| Error::Model("unknown installed face model".into()))?
+            .0;
+        let bytes =
+            std::fs::read(path).map_err(|e| Error::Model(format!("{}: {e}", path.display())))?;
+        if format!("{:x}", Sha256::digest(&bytes)) != expected {
+            return Err(Error::Model(format!(
+                "{}: checksum mismatch",
+                path.display()
+            )));
+        }
+        tract_onnx::onnx().model_for_read(&mut bytes.as_slice())
+    } else {
+        tract_onnx::onnx().model_for_path(path)
+    };
+    model
         .map_err(ctx)?
         .with_input_fact(0, f32::fact(shape).into())
         .map_err(ctx)?
@@ -66,6 +85,21 @@ impl Detection {
     pub fn width(&self) -> f32 {
         self.bbox.2 - self.bbox.0
     }
+
+    fn valid_for(&self, frame: &Gray) -> bool {
+        // A face may extend past the edge, but cannot be many frames wide. Bound the crop
+        // before its dimensions are used to allocate memory.
+        let side = frame.width.max(frame.height) as f32;
+        let near_frame = |v: f32| (-side..=2.0 * side).contains(&v);
+        let (x0, y0, x1, y1) = self.bbox;
+        x0 < x1
+            && y0 < y1
+            && [x0, y0, x1, y1].into_iter().all(near_frame)
+            && self
+                .landmarks
+                .iter()
+                .all(|&(x, y)| near_frame(x) && near_frame(y))
+    }
 }
 
 const STRIDES: [usize; 3] = [8, 16, 32];
@@ -110,6 +144,9 @@ impl Detector {
             [1, 3, self.size, self.size],
             planes3(plane.iter().copied(), n),
         )?;
+        if outs.len() != 12 {
+            return Err(Error::Model("expected twelve YuNet outputs".into()));
+        }
 
         let mut raw = Vec::new();
         for (si, &s) in STRIDES.iter().enumerate() {
@@ -125,6 +162,9 @@ impl Detector {
             }
             let cols = self.size / s;
             for idx in 0..cells {
+                if !cls[idx].is_finite() || !obj[idx].is_finite() {
+                    return Err(Error::Model("invalid face confidence".into()));
+                }
                 let score = (cls[idx].clamp(0.0, 1.0) * obj[idx].clamp(0.0, 1.0)).sqrt();
                 if score < self.score_threshold {
                     continue;
@@ -142,7 +182,7 @@ impl Detector {
                         ((r + kps[idx * 10 + 2 * k + 1]) * sf) / scale,
                     );
                 }
-                raw.push(Detection {
+                let det = Detection {
                     bbox: (
                         (cx - bw / 2.0) / scale,
                         (cy - bh / 2.0) / scale,
@@ -151,7 +191,11 @@ impl Detector {
                     ),
                     landmarks: lm,
                     score,
-                });
+                };
+                if !det.valid_for(img) {
+                    return Err(Error::Model("invalid face geometry".into()));
+                }
+                raw.push(det);
             }
         }
         Ok(nms(raw, 0.3))
@@ -239,7 +283,16 @@ impl Recognizer {
 }
 
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    if a.is_empty() || a.len() != b.len() {
+        return f32::NAN;
+    }
+    let score: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    // Unit vectors, allowing for rounding in normalization and the dot product.
+    if (-1.001..=1.001).contains(&score) {
+        score.clamp(-1.0, 1.0)
+    } else {
+        f32::NAN
+    }
 }
 
 /// NIR presentation-attack model with the FLIR input contract: square face crop padded by 16/112,

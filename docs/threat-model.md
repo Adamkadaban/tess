@@ -1,7 +1,8 @@
 # Threat model
 
-This document says exactly what tess protects, against whom, and where the protection stops. Every
-claim here is backed by a test in `tests/` that runs against a real TPM (Azure Trusted Launch vTPM).
+This document says what tess protects and where the protection stops. `verify/PROPERTIES.md` names the promises.
+Some decisions are proved in models, selected Rust functions are checked directly, and integration is tested on a VM.
+A test is not proof of all executions.
 
 ## What is being protected
 
@@ -25,7 +26,8 @@ The first PIN needs the login password. The PIN is good for `sudo`, so otherwise
 choose a PIN and become root with it. Replacing the PIN, adding a face or making face easier to fool needs the current PIN
 or the password.
 
-The Tess app never sees either. It starts a small helper with `pkexec`, so the desktop asks in its own window. The helper
+The Tess app asks for the proposed new PIN, never the current PIN or password. It starts a small helper with `pkexec`,
+so the desktop asks in its own window. The helper
 then gets a random ticket from `tessd` and hands it to the app. Only root can ask for a ticket, and only right after the
 PIN or password was typed in that window, so a fingerprint is not enough. A ticket is good for one user and five minutes,
 and only the latest one counts. Someone who gets to an unlocked computer in that time, with Tess still open, can change
@@ -115,8 +117,11 @@ without either.
 **Malware that already runs as the user** can read every saved password through the unlocked keyring, with or without tess.
 On its own it cannot choose a PIN, make `tessd` accept a weaker face setting or a new face, or get past the PIN after a restart.
 
-After a PIN, `pam_tess` clears the typed PIN from the PAM stack. Otherwise `pam_gnome_keyring` would take it for
-the password, and could protect a new keyring with nothing but the PIN.
+`pam_tess` prompts without putting the answer in the PAM token. It shares a confirmed password, or an answer that
+cannot be a PIN, with the normal password stack. If Tess loses the reply about a 4-to-16-digit password, that stack can
+ask for it again.
+If a previous module supplied a token and it cannot be detached, Tess leaves it alone and lets the password stack
+decide. Tess does not let a successful PIN become the password of a new keyring.
 
 ## Face
 
@@ -160,8 +165,8 @@ Face is a **re-authentication convenience**, not a credential:
   On Linux the camera frames and the matcher run in ordinary root userspace.
 - Presentation attacks: a phone screen, a visible-light photo print, and an empty scene were
   rejected in 100% of evaluated sessions. A near-infrared print passes the single-view checks about
-  1 time in 10. **That is enough to unlock, unless the user turns off "Skip Color Check".** It is on at first, because
-  the color check more than doubles the time that face takes. With the color check, a print also has to look like the user
+  1 time in 10. **That can be enough with "Skip Color Check" on.** New enrollments check color by default.
+  With the color check, a print also has to look like the user
   in color, where such prints are gray, or pass the head turn, which it does only at a lucky angle or bent like a head.
   Someone who overprints one picture for both infrared and color, or swaps two prints at the right moment, gets past the
   look in color. "Always Ask for a Head Turn" demands the turn as well, but in the dark, or without the color check, only

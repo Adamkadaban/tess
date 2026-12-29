@@ -51,12 +51,18 @@ def boolOr (j : Json) (key : String) (default : Bool) : Run Bool :=
   match j.getObjVal? key with
   | .ok .null | .error _ => return default
   | .ok v => v.getBool?
+def optBool (j : Json) (key : String) : Run (Option Bool) :=
+  match j.getObjVal? key with
+  | .ok .null | .error _ => return none
+  | .ok v => some <$> v.getBool?
 def strOr (j : Json) (key default : String) : Run String :=
   match j.getObjVal? key with
   | .ok .null | .error _ => return default
   | .ok v => v.getStr?
 
-def service (name : String) : Run Service := return ⟨name == "polkit-1", (← get).services.contains name⟩
+def service (name : String) : Run Service :=
+  return ⟨name == "polkit-1", (← get).services.contains name,
+    ["gdm-password", "greetd", "lightdm", "login", "lxdm", "sddm"].contains name⟩
 
 def proof (j : Json) : Run Proof := do
   if let .ok s := j.getObjValAs? String "typed" then return .typed (← secret s)
@@ -82,7 +88,7 @@ def request (j : Json) : Run Request := do
     let p ← match j.getObjVal? "proof" with
       | .ok .null | .error _ => pure none
       | .ok v => some <$> proof v
-    return .faceSettings u (← boolOr j "always_turn" false) p
+    return .faceSettings u ⟨← optBool j "always_turn", ← optBool j "color_only", ← optBool j "skip_color"⟩ p
   | "face_remove" => return .faceRemove u
   | "face_cancel" => return .faceCancel u
   | "face_resume" => return .faceResume u
@@ -152,19 +158,20 @@ def tidy (users : List Nat) (s : State) : State :=
   let m := users.map fun u => (u, s.users u)
   let d := users.map fun u => (u, s.world.disk u)
   let a := users.map fun u => (u, s.world.account u)
+  let retire := (users.map fun u => (u, s.cutoff u)).toArray
   let (m, d, a) := (m.toArray, d.toArray, a.toArray)
   let find {α : Type} (t : Array (Nat × α)) (other : α) (u : Nat) := ((t.find? (·.1 == u)).map (·.2)).getD other
   let nobody := s.users 4999999999
   { s with
-    users := find m nobody
+    users := find m nobody, cutoff := find retire 0
     world := { s.world with disk := find d none, account := find a ⟨.missing, .text 0⟩ } }
 
 /-- All of a guess, to drop those that are the same. -/
 def look (users : List Nat) (g : Guess) : String :=
   let s := g.state
   let w := s.world
-  toString (repr (users.map fun u => (s.users u, w.disk u, w.account u))) ++
-    toString (repr (s.attempts, s.faceOn, s.busy, g.replies)) ++
+  toString (repr (users.map fun u => (s.users u, w.disk u, w.account u, s.cutoff u))) ++
+    toString (repr (s.attempts, s.faceOn, s.busy, s.wrong, s.lastWrong, g.replies)) ++
     toString (repr (w.now, w.awake, w.tpmFails, w.tpmMax, w.seat, w.nextId))
 
 def setGuesses (gs : List Guess) : Run Unit := do
@@ -207,9 +214,19 @@ def begins (j : Json) : Run Unit := do
       let key ← newNumber
       let face := if ← boolOr a "face" false then some ⟨key, 0⟩ else none
       let known ← boolOr a "password_known" true
-      files := (uid, (⟨⟨← secret pin, key, 0⟩, if known then some (password, key) else none, face,
-        ← boolOr a "always_turn" false⟩ : Disk)) :: files
+      let required ← boolOr a "color_only" false
+      let skip ← boolOr a "skip_color" false
+      let prefs : FacePrefs := ⟨← boolOr a "always_turn" false,
+        if required then .required else if skip then .skip else .normal⟩
+      files := (uid, (⟨⟨← secret pin, key, 0⟩, if known then some (password, key) else none, face, prefs⟩ : Disk)) :: files
   let tpm := (j.getObjVal? "tpm").toOption.getD (.mkObj [])
+  let mock ← boolOr j "mock_camera" false
+  let life ← match j.getObjVal? "reauth_after_secs" with
+    | .error _ => pure none
+    | .ok v => do pure (some ((← v.getNat?) * second))
+  let validServices := services.all fun svc =>
+    !svc.isEmpty && svc.toList.all (fun c => c.isAlphanum || ['-', '_', '.'].contains c) &&
+      (mock || svc == "gdm-tess-face")
   let seat ← match j.getObjVal? "seat" with
     | .ok (.str name) => pure (users.lookup name)
     | _ => pure none
@@ -219,7 +236,8 @@ def begins (j : Json) : Run Unit := do
     disk := fun u => files.lookup u
     tpmFails := (tpm.getObjValAs? Nat "fails").toOption.getD 0
     tpmMax := (tpm.getObjValAs? Nat "max").toOption.getD 32
-    seat := seat, nextId := 0 }
+    interval := (tpm.getObjValAs? Nat "interval_ms").toOption.getD (1000 * second)
+    uids := users.map (·.2), faceLifetime := life, validServices := validServices, seat := seat, nextId := 0 }
   modify fun c => { c with users := users, services := services, guesses := [⟨freshState c.code world, []⟩] }
 
 def line (j : Json) : Run Unit := do
@@ -237,6 +255,41 @@ def line (j : Json) : Run Unit := do
     happens .restart
     modify fun c => { c with waiting := [], guesses := c.guesses.map fun g => { g with replies := [] } }
   | "face_ready" => happens .faceReady
+  | "observe" =>
+    let fails ← nat j "tpm"
+    let mut gs := (← get).guesses.filter (·.state.world.tpmFails == fails)
+    for (name, row) in (← (← j.getObjVal? "users").getObj?).toList do
+      let u ← user name
+      let failures ← nat row "failures"
+      let wrong ← nat row "wrong"
+      let looking ← nat row "looking"
+      let stopped ← nat row "stopped"
+      let enrolling ← nat row "enrolling"
+      let voided ← nat row "voided"
+      let pin ← row.getObjValAs? Bool "pin"
+      let face ← row.getObjValAs? Bool "face"
+      let turn ← row.getObjValAs? Bool "turn"
+      gs := gs.filter fun g =>
+        let s := g.state
+        let jobs (enroll old : Bool) := (s.attempts.filter fun a =>
+          a.user == u && a.enroll == enroll && (a.cancelled || a.id < s.cutoff u) == old).length
+        let d := s.world.disk u
+        d.isSome == pin && (d.bind (·.face)).isSome == face && ((d.map (·.prefs.turn)).getD false) == turn &&
+          (s.users u).failures == failures && (countedWrong s).count u == wrong &&
+          jobs false false == looking && jobs false true == stopped &&
+          jobs true false == enrolling && jobs true true == voided
+    setGuesses gs
+  | "job" =>
+    let logged ← nat j "id"
+    let some id := (← get).waiting.lookup logged | throw "unknown camera job"
+    let u ← user (← str j "user")
+    let old ← j.getObjValAs? Bool "old"
+    let enroll ← j.getObjValAs? Bool "enrolls"
+    let look ← strOr j "look" ""
+    setGuesses ((← get).guesses.filter fun g => g.state.attempts.any fun a =>
+      let retired := a.cancelled || a.id < g.state.cutoff u
+      a.id == id && a.user == u && a.enroll == enroll && retired == old &&
+        (look == "" || look == (if !retired && g.state.world.seat == some u then "looks" else "halts")))
   | "request" =>
     let logged ← nat j "id"
     let peer ← nat j "peer"
@@ -256,15 +309,24 @@ def line (j : Json) : Run Unit := do
     let some id := (← get).waiting.lookup logged | throw s!"no request {logged} is open"
     let random ← newNumber
     let c ← get
+    let recorded ← strOr j "seen" ""
+    let observations := match recorded with
+      | "match" => [Seen.matched]
+      | "enrolled" => [.enrolled random]
+      | "no match" => [.mismatch]
+      | "compared error" => [.comparedError]
+      | "not seen" => [.nothing]
+      | "" => [.matched, .mismatch, .nothing, .enrolled random, .comparedError]
+      | _ => []
     let mut fits := []
     for g in c.guesses do
       let ends := if (g.replies.lookup id).isSome then [g]
         else if (g.state.busy.map (·.id)) == some id then finish c.code random g
         else match g.state.attempts.find? (·.id == id) with
           | none => []
-          | some a => [Seen.matched, .mismatch, .nothing, .enrolled random].flatMap fun seen =>
+          | some a => observations.flatMap fun seen =>
             (tryStep c.code g fun io => .camera id a.user seen io).map fun (s, o) =>
-              ⟨s, (id, o, seen == .nothing) :: g.replies⟩
+              ⟨s, (id, o, seen == .nothing && recorded == "") :: g.replies⟩
       for g in ends do
         if let some (o, camera) := g.replies.lookup id then
           if ← says j o camera then

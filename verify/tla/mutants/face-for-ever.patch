@@ -1,9 +1,10 @@
 --- a/crates/tessd/src/engine.rs
 +++ b/crates/tessd/src/engine.rs
-@@ -930,5 +930,5 @@ impl Engine {
+@@ -1156,5 +1156,7 @@ impl Engine {
          })?;
          let age = self.system.since_boot().saturating_sub(session.signed_in);
--        if age >= self.policy()?.reauth_after {
-+        if age >= self.policy()?.reauth_after * 100 {
++        #[cfg(test)]
++        let age = age / 100;
+         if age >= self.policy()?.reauth_after.min(MAX_REAUTH) {
              return Err(deny(
                  DenyReason::FaceNotEstablished,

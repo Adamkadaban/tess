@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks the model of tessd and its link to the code, and fails on any problem. See README.md.
 #   ./run.sh                    everything, about an hour and a half
-#   ./run.sh PART...            only some of: model claims mistakes proof code
+#   ./run.sh PART...            only some of: model claims mistakes proof code replay
 #   ONLY="last try" ./run.sh mistakes code      only one line of mutants.txt
 # WORKERS=1 makes the ways in which claims and mistakes fail the shortest ones.
 # TLA holds tla2tools.jar, CommunityModules-deps.jar and apalache-*/ (default ~/tla). WORKERS is for TLC (default 3).
@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 TLA="${TLA:-$HOME/tla}"
 WORKERS="${WORKERS:-3}"
-OUT="$PWD/out"
+OUT="${TESS_TLA_OUT:-$PWD/out}"
 REPO="$(cd ../.. && pwd)"
 export TMPDIR="$OUT/tmp" CARGO_INCREMENTAL=0
 mkdir -p "$TMPDIR"
@@ -19,12 +19,12 @@ fail() { echo "run.sh: $*" >&2; exit 1; }
 
 # tlc LOG MODULE CONFIG [OPTION...]: the exit code is TLC's, 0 if nothing was found.
 tlc() {
-  local log="$OUT/$1.log" module="$2" config="$3" result=0
+  local log="$OUT/$1.log" module="$2" config="$3" result=0 states="$OUT/states-$1-$$"
   shift 3
-  java -Xmx8g -XX:+UseParallelGC -Djava.io.tmpdir="$TMPDIR" -cp "$TLA/tla2tools.jar:$TLA/CommunityModules-deps.jar" \
-    tlc2.TLC -workers "$WORKERS" -metadir "$OUT/states" -noGenerateSpecTE -config "$config" "$@" "$module" \
+  java -Xmx8g -XX:ActiveProcessorCount="$WORKERS" -XX:+UseParallelGC -Djava.io.tmpdir="$TMPDIR" -cp "$TLA/tla2tools.jar:$TLA/CommunityModules-deps.jar" \
+    tlc2.TLC -workers "$WORKERS" -metadir "$states" -noGenerateSpecTE -config "$config" "$@" "$module" \
     >"$log" 2>&1 || result=$?
-  rm -rf "$OUT/states"
+  rm -rf "$states"
   return "$result"
 }
 
@@ -132,11 +132,71 @@ proof() {
 
 follows() { TESS_TRACE_FILE="$1" WORKERS=1 tlc "$(basename "$1" .ndjson)" Trace Trace.cfg; }
 
+replay_traces() {
+  local dir="$1" lean="$REPO/verify/lean" seed trace converted rc
+  [[ $(sha256sum "$dir"/trace-{1,2,3}.ndjson | cut -d' ' -f1 | sort -u | wc -l) -eq 3 ]] ||
+    fail "three distinct Rust traces are required"
+  (cd "$lean" && lake build --wfail tracecheck)
+  for seed in 1 2 3; do
+    trace="$dir/trace-$seed.ndjson"
+    [[ -f "$trace" && $(wc -l <"$trace") -eq 40000 ]] || fail "missing or incomplete seed $seed"
+    converted="$OUT/trace-$seed.jsonl"
+    local maximum=3
+    [[ $seed != 3 ]] || maximum=8
+    python3 "$lean/from_engine.py" --expect-maximum "$maximum" <"$trace" >"$converted"
+    "$lean/.lake/build/bin/tracecheck" "$converted" || fail "Lean refused seed $seed"
+    follows "$trace" || { tail -30 "$OUT/trace-$seed.log"; fail "TLA refused seed $seed"; }
+    grep -q "40001 distinct states found" "$OUT/trace-$seed.log" || fail "TLA did not finish seed $seed"
+  done
+
+  # The very first step changes neither user's failure budget to 100.
+  python3 - "$dir/trace-1.ndjson" "$OUT" <<'PY'
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[2])
+with open(sys.argv[1]) as f, (out / "replay-job.ndjson").open("w") as log:
+    for i, line in enumerate(f):
+        row = json.loads(line)
+        if i == 0:
+            wrong = json.loads(line)
+            wrong["s"]["ann"]["failures"] = 100
+            (out / "replay-wrong.ndjson").write_text(json.dumps(wrong) + "\n")
+        if row["op"] == "Finish":
+            row["old"] = not row["old"]
+            print(json.dumps(row), file=log)
+            break
+        log.write(line)
+    else:
+        sys.exit("seed 1 contains no completed job")
+PY
+  local name
+  for name in replay-wrong replay-job; do
+    trace="$OUT/$name.ndjson"
+    ! follows "$trace" || fail "TLA accepted $name"
+    grep -q "Deadlock reached" "$OUT/$name.log" || fail "unexpected TLA failure"
+    python3 "$lean/from_engine.py" <"$trace" >"$OUT/$name.jsonl"
+    rc=0
+    "$lean/.lake/build/bin/tracecheck" "$OUT/$name.jsonl" >"$OUT/$name.lean.log" || rc=$?
+    [[ $rc -eq 1 ]] && grep -q "the model does not allow this" "$OUT/$name.lean.log" ||
+      fail "Lean did not reject $name"
+  done
+  echo "both checkers refused a changed observation and a wrongly retired job"
+}
+
+replay() {
+  local dir="$OUT/generated"
+  mkdir -p "$dir"
+  rm -f "$dir"/trace-{1,2,3}.ndjson
+  (cd "$REPO" && TESS_TRACE="$dir" cargo test --locked -j "$WORKERS" -p tessd random_steps_ -- --test-threads=1)
+  replay_traces "$dir"
+}
+
 in_code() {
   local property="$1" name="$2" dir="$OUT/mutant" log
   log="$OUT/code-${name// /-}.log"
   rsync -a --delete --exclude target --exclude .git --exclude verify "$REPO/" "$dir/"
-  patch -s -d "$dir" -p1 <"mutants/${name// /-}.patch" || fail "mutants/${name// /-}.patch does not fit the code"
+  patch -s --batch --forward --fuzz=0 -d "$dir" -p1 <"mutants/${name// /-}.patch" ||
+    fail "mutants/${name// /-}.patch does not fit the code"
   # Cargo goes by the time of the files. An old one would leave the last mistake in the build.
   find "$dir/crates/tessd" -name '*.rs' -exec touch {} +
   # The random steps have to find it, not only the tests that were written for it.
@@ -151,11 +211,7 @@ code() {
   rm -f "$OUT"/trace-*
   (cd "$REPO" && TESS_TRACE="$OUT" CARGO_TARGET_DIR="$REPO/target" cargo test -q -j "$WORKERS" -p tessd -- \
     --test-threads="$WORKERS") || fail "the tests of tessd fail"
-  local trace
-  for trace in "$OUT"/trace-*.ndjson; do
-    follows "$trace" || { tail -40 "${trace%.ndjson}.log"; fail "$trace: the model does something else"; }
-    echo "$(basename "$trace"): the model allows all $(wc -l <"$trace") steps"
-  done
+  replay_traces "$OUT"
   # A checker that allows everything would be useless.
   sed '20000s/"failures":0/"failures":1/' "$OUT/trace-1.ndjson" >"$OUT/trace-wrong.ndjson"
   ! cmp -s "$OUT/trace-1.ndjson" "$OUT/trace-wrong.ndjson" || fail "cannot make a wrong trace"
@@ -169,9 +225,13 @@ code() {
 }
 
 [[ $# -gt 0 ]] || set -- model claims mistakes proof code
+if [[ ${1:-} == replay-traces && $# == 2 ]]; then
+  replay_traces "$(realpath "$2")"
+  exit
+fi
 for part in "$@"; do
   case "$part" in
-    model | claims | mistakes | proof | code) "$part" ;;
+    model | claims | mistakes | proof | code | replay) "$part" ;;
     *) fail "unknown part: $part" ;;
   esac
 done

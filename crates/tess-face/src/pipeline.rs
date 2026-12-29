@@ -1,6 +1,6 @@
 //! Enrollment and verification decisions on top of the models.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -64,8 +64,7 @@ pub struct FaceConfig {
     pub recognizers: Vec<RecognizerConfig>,
     #[serde(default)]
     pub liveness: Liveness,
-    /// PAM services that may use face. Only the lock screen by default: anything running as the user
-    /// can call `sudo`, and the user's face would approve it without them noticing.
+    /// Only the lock screen may use face. The acceptance fixture also has its own service.
     #[serde(default = "d_services")]
     pub services: Vec<String>,
     /// Face stops working this long after the last PIN or password sign-in.
@@ -157,8 +156,9 @@ fn d_color_threshold() -> f32 {
     4.0
 }
 fn d_reauth() -> u64 {
-    72 * 3600
+    MAX_REAUTH_SECS
 }
+pub const MAX_REAUTH_SECS: u64 = 72 * 3600;
 fn d_detector_size() -> usize {
     640
 }
@@ -247,6 +247,56 @@ pub struct Ask<'a> {
     pub halt: &'a dyn Fn() -> Halt,
 }
 
+/// Resolve the machine policy and the user's choices once. A required check wins over skipping it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checks {
+    Infrared,
+    Turn,
+    Color { required: bool, turn: bool },
+}
+
+impl Checks {
+    fn for_attempt(mode: Liveness, ask: &Ask) -> Self {
+        let turn = ask.always_turn || mode == Liveness::Turn;
+        if ask.color_only || (!ask.skip_color && mode != Liveness::Passive) {
+            Self::Color {
+                required: ask.color_only,
+                turn,
+            }
+        } else if turn {
+            Self::Turn
+        } else {
+            Self::Infrared
+        }
+    }
+}
+
+impl Ask<'_> {
+    /// The effective policy, for displaying what a test run actually measured.
+    pub fn checks(&self, mode: Liveness) -> &'static str {
+        match Checks::for_attempt(mode, self) {
+            Checks::Infrared => "Infrared only",
+            Checks::Turn => "Infrared and head turn",
+            Checks::Color {
+                required: true,
+                turn: true,
+            } => "Color and head turn required",
+            Checks::Color {
+                required: true,
+                turn: false,
+            } => "Color required",
+            Checks::Color {
+                required: false,
+                turn: true,
+            } => "Check in color when available, then require a head turn",
+            Checks::Color {
+                required: false,
+                turn: false,
+            } => "Check in color or require a head turn",
+        }
+    }
+}
+
 /// A stream that ends early once `halt` says so.
 struct Halting<'a> {
     inner: Box<dyn FrameStream>,
@@ -262,11 +312,9 @@ impl FrameStream for Halting<'_> {
         self.inner.time()
     }
 
-    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Gray>> {
-        if (self.halt)() != Halt::Continue {
-            return Ok(None);
-        }
-        self.inner.next_frame(deadline)
+    fn read_while(&mut self, deadline: Instant, keep: &dyn Fn() -> bool) -> Result<Option<Gray>> {
+        self.inner
+            .read_while(deadline, &|| keep() && (self.halt)() == Halt::Continue)
     }
 }
 
@@ -279,6 +327,19 @@ pub enum Look {
     Doubtful(&'static str),
     /// Clearly somebody else.
     Stranger,
+}
+
+/// None means recognize the face again in infrared and require a turn.
+fn after_color(look: Look, required: bool, turn: bool) -> Option<Verdict> {
+    match look {
+        Look::Convincing if !turn => Some(Verdict::Match),
+        Look::Stranger => Some(Verdict::NoMatch),
+        Look::Blind(_) if required => Some(inconclusive(NOT_IN_COLOR)),
+        Look::Doubtful(reason) if turn || required => Some(Verdict::Suspicious {
+            reason: reason.into(),
+        }),
+        _ => None,
+    }
 }
 
 /// The enrolled person as one recognizer sees them in one [`View`].
@@ -555,7 +616,7 @@ impl<'a> Enrollment<'a> {
         if self
             .kept
             .first()
-            .is_some_and(|(_, v)| cosine(&v[0], &quick) < SAME_PERSON)
+            .is_some_and(|(_, v)| !(SAME_PERSON..=1.0).contains(&cosine(&v[0], &quick)))
         {
             return Err(Error::Template(
                 "a different face appeared during enrollment".into(),
@@ -612,7 +673,8 @@ pub enum Verdict {
     Suspicious {
         reason: String,
     },
-    /// Nobody was compared, so this is not a failed attempt.
+    /// No decision, for example an empty chair or a required color check in the dark.
+    /// `Trace::compared_at` records whether this consumed a comparison.
     Inconclusive {
         reason: String,
     },
@@ -647,7 +709,7 @@ impl Tracking {
 }
 
 pub struct Pipeline {
-    pub config: FaceConfig,
+    config: FaceConfig,
     detector: Detector,
     recognizers: Vec<Recognizer>,
     pad: Option<PadModel>,
@@ -661,6 +723,100 @@ struct Recognized {
 }
 
 impl FaceConfig {
+    fn scores(&self, similarities: &[f32]) -> Option<[f32; VIEWS.len()]> {
+        let models = &self.recognizers;
+        if models.is_empty() || similarities.len() != models.len() * VIEWS.len() {
+            return None;
+        }
+        let scores: [f32; VIEWS.len()] = std::array::from_fn(|v| {
+            similarities[v * models.len()..][..models.len()]
+                .iter()
+                .zip(models)
+                .map(|(s, m)| (s - m.stranger_mean[v]) / m.stranger_spread[v])
+                .sum::<f32>()
+                / models.len() as f32
+        });
+        scores.iter().all(|s| s.is_finite()).then_some(scores)
+    }
+
+    fn accepts(&self, [whole, parts @ ..]: [f32; VIEWS.len()]) -> bool {
+        whole >= self.threshold && parts.iter().all(|p| *p >= self.part_threshold)
+    }
+
+    /// Check before publishing a policy or loading any models.
+    pub(crate) fn validate(&self) -> Result<()> {
+        let invalid = |message: &str| Err(Error::Config(message.into()));
+        let mock = match self.camera.split_once(':') {
+            Some(("mock", path)) if !path.is_empty() => true,
+            Some(("v4l2", path)) if !path.is_empty() => false,
+            _ => return invalid("expected a mock: or v4l2: camera"),
+        };
+        if self
+            .services
+            .iter()
+            .any(|s| s != "gdm-tess-face" && !(mock && s == "tess-e2e"))
+        {
+            return invalid("unsupported face authentication service");
+        }
+        if self.reauth_after_secs > MAX_REAUTH_SECS {
+            return invalid("face may not be used more than 72 hours after a typed sign-in");
+        }
+        if !(32..=4096).contains(&self.detector_size) || !self.detector_size.is_multiple_of(32) {
+            return invalid("detector_size must be a multiple of 32 between 32 and 4096");
+        }
+        if !(1..=30_000).contains(&self.verify_deadline_ms)
+            || !(1..=300_000).contains(&self.enroll_deadline_ms)
+        {
+            return invalid(
+                "verify_deadline_ms must be 1 to 30000; enroll_deadline_ms must be 1 to 300000",
+            );
+        }
+        let positive = |v: f32| v.is_finite() && v > 0.0;
+        if ![self.threshold, self.part_threshold, self.color_threshold]
+            .into_iter()
+            .all(positive)
+            || !(0.0..=1.0).contains(&self.pad_threshold)
+        {
+            return invalid("invalid recognition threshold");
+        }
+        let q = &self.quality;
+        if q.frames == 0
+            || !positive(q.min_face_px)
+            || !(0.0..=255.0).contains(&q.warm_min_mean)
+            || !(0.0..=1.0).contains(&q.min_score)
+            || !(0.0..=180.0).contains(&q.max_roll_deg)
+            || !q.max_yaw.is_finite()
+            || q.max_yaw < 0.0
+            || !q.min_sharpness.is_finite()
+            || q.min_sharpness < 0.0
+            || !(0.0..=1.0).contains(&q.max_saturated)
+            || !(0.0..=255.0).contains(&q.min_emitter_delta)
+            || !q.max_surround_ratio.is_finite()
+            || q.max_surround_ratio < 0.0
+        {
+            return invalid("invalid face quality setting");
+        }
+        if self.recognizers.is_empty() {
+            return invalid("at least one [[recognizer]] is needed");
+        }
+        let mut ids = HashSet::new();
+        for r in &self.recognizers {
+            if r.model_id.trim().is_empty() || !ids.insert(&r.model_id) {
+                return invalid("each recognizer needs its own model_id");
+            }
+            if !r
+                .stranger_mean
+                .into_iter()
+                .zip(r.stranger_spread)
+                .chain(r.stranger_color)
+                .all(|(mean, spread)| (-1.0..=1.0).contains(&mean) && positive(spread))
+            {
+                return invalid("expected a cosine mean and a finite, positive spread");
+            }
+        }
+        Ok(())
+    }
+
     pub fn model_files(&self) -> Vec<PathBuf> {
         let recognizers = self.recognizers.iter().map(|r| &r.path);
         let others = [Some(&self.detector), self.pad_model.as_ref()];
@@ -675,19 +831,12 @@ impl FaceConfig {
 pub type ColorPhoto = (Option<f32>, Vec<(String, Vec<f32>)>);
 
 impl Pipeline {
+    pub fn config(&self) -> &FaceConfig {
+        &self.config
+    }
+
     pub fn load(config: FaceConfig) -> Result<Self> {
-        if config.recognizers.is_empty() {
-            return Err(Error::Config(
-                "at least one [[recognizer]] is needed".into(),
-            ));
-        }
-        if config
-            .recognizers
-            .iter()
-            .any(|m| m.stranger_spread.iter().any(|s| *s <= 0.0))
-        {
-            return Err(Error::Config("stranger_spread must be positive".into()));
-        }
+        config.validate()?;
         let mut detector = Detector::load(&config.detector, config.detector_size)?;
         detector.score_threshold = config.quality.min_score.min(0.6);
         let recognizers = config
@@ -813,11 +962,12 @@ impl Pipeline {
         watch: &mut Watch,
     ) -> Result<Verdict> {
         let started = Instant::now();
+        *trace = Trace::default();
         camera.prefer(Some(&template.camera));
         let verdict = self.run_check(camera, template, ask, trace, watch);
         trace.took = started.elapsed();
         let stopped = (ask.halt)() != Halt::Continue;
-        if trace.scores.is_none() {
+        if trace.compared_at.is_none() {
             return if stopped {
                 Err(Error::Stopped)
             } else {
@@ -836,22 +986,18 @@ impl Pipeline {
         watch: &mut Watch,
     ) -> Result<Verdict> {
         let deadline = || Instant::now() + Duration::from_millis(self.config.verify_deadline_ms);
-        let always_turn = ask.always_turn || self.config.liveness == Liveness::Turn;
-        if ask.skip_color && !always_turn {
-            let mut stream = self.open(camera, template, ask)?;
-            let recognized = self.recognize(&mut stream, template, deadline(), trace, watch)?;
-            trace.ended_at = stream.time();
-            return Ok(recognized.map_or_else(|verdict| verdict, |_| Verdict::Match));
+        let checks = Checks::for_attempt(self.config.liveness, ask);
+        if let Checks::Color { required: true, .. } = checks
+            && template.color.is_none()
+        {
+            return Ok(inconclusive(NOT_IN_COLOR));
         }
-        let color = template.color.as_ref().filter(|_| {
-            ask.color_only || !ask.skip_color && self.config.liveness != Liveness::Passive
-        });
-        if ask.color_only && color.is_none() {
-            return Ok(Verdict::Inconclusive {
-                reason: NOT_IN_COLOR.into(),
-            });
-        }
-        if let Some(color) = color.filter(|_| ask.color_only || !self.recently_dark()) {
+        if let Checks::Color { required, turn } = checks
+            && let Some(color) = template
+                .color
+                .as_ref()
+                .filter(|_| required || !self.recently_dark())
+        {
             let mut stream = self.open(camera, template, ask)?;
             let recognized = self.recognize(&mut stream, template, deadline(), trace, watch)?;
             trace.ended_at = stream.time();
@@ -860,25 +1006,23 @@ impl Pipeline {
                 Ok(r) => r,
                 Err(verdict) => return Ok(verdict),
             };
-            match self.look(camera, template, color, &recognized.face, ask, trace, watch) {
-                Look::Convincing if !always_turn => return Ok(Verdict::Match),
-                Look::Stranger => return Ok(Verdict::NoMatch),
-                Look::Blind(_) if ask.color_only => {
-                    return Ok(Verdict::Inconclusive {
-                        reason: NOT_IN_COLOR.into(),
-                    });
-                }
-                Look::Doubtful(reason) if always_turn || ask.color_only => {
-                    return Ok(Verdict::Suspicious {
-                        reason: reason.into(),
-                    });
-                }
-                _ => {}
+            let look = self.look(camera, template, color, &recognized.face, ask, trace, watch)?;
+            if let Some(verdict) = after_color(look, required, turn) {
+                return Ok(verdict);
             }
         }
         // Recognized once more, so that a print cannot be swapped for a head in between.
         let mut stream = self.open(camera, template, ask)?;
-        self.verify_traced(&mut stream, template, deadline(), trace, watch)
+        let verdict = self.decide(
+            &mut stream,
+            template,
+            deadline(),
+            trace,
+            watch,
+            checks != Checks::Infrared,
+        );
+        trace.ended_at = stream.time();
+        verdict
     }
 
     fn open<'a>(
@@ -887,6 +1031,9 @@ impl Pipeline {
         template: &Template,
         ask: &Ask<'a>,
     ) -> Result<Halting<'a>> {
+        if (ask.halt)() != Halt::Continue {
+            return Err(Error::Stopped);
+        }
         let inner = camera.stream()?;
         if *inner.camera() != template.camera {
             return Err(Error::Template(
@@ -917,21 +1064,22 @@ impl Pipeline {
         ask: &Ask,
         trace: &mut Trace,
         watch: &mut Watch,
-    ) -> Look {
+    ) -> Result<Look> {
         let started = Instant::now();
         let mut out = ColorTrace::default();
         watch(Event::LookingInColor);
         let find = |faces| enrolled.place.find(infrared, faces);
         let look = match self.color_picture(camera, &template.camera, &find, ask, &mut out, watch) {
-            Err(_) => Look::Blind("the color sensor did not work"),
+            Err(Error::Camera(_)) => Look::Blind("the color sensor did not work"),
+            Err(e) => return Err(e),
             Ok(Err(look)) => look,
             Ok(Ok((picture, face))) => {
                 out.away = enrolled.place.distance(infrared, &face);
                 out.variation = color::color_variation(&picture);
-                out.score = self
-                    .embed_color(&picture)
-                    .ok()
-                    .and_then(|seen| color::score(enrolled, &seen, &self.color_strangers()));
+                let seen = self.embed_color(&picture)?;
+                let score = color::score(enrolled, &seen, &self.color_strangers())
+                    .ok_or_else(|| Error::Template("invalid color comparison".into()))?;
+                out.score = Some(score);
                 match (out.variation, out.score) {
                     (None, _) => Look::Blind("too dark to see your face in color"),
                     (Some(v), _) if v < color::MIN_VARIATION => {
@@ -959,7 +1107,7 @@ impl Pipeline {
         };
         out.seconds = started.elapsed().as_secs_f32();
         trace.color = Some(out);
-        look
+        Ok(look)
     }
 
     /// One averaged, aligned color picture of the face that `find` picks out.
@@ -972,7 +1120,11 @@ impl Pipeline {
         out: &mut ColorTrace,
         watch: &mut Watch,
     ) -> Result<std::result::Result<(Rgb, Detection), Look>> {
-        let Some(mut stream) = camera.color(like)? else {
+        let keep = || (ask.halt)() == Halt::Continue;
+        if !keep() {
+            return Err(Error::Stopped);
+        }
+        let Some(mut stream) = crate::camera::paired_color(camera, like)? else {
             return Ok(Err(Look::Blind("the camera has no color sensor")));
         };
         let asked = Instant::now();
@@ -980,9 +1132,10 @@ impl Pipeline {
         let mut average = ColorAverage::default();
         let mut last_brightness = 0.0f32;
         let (mut dark, mut missing) = (0, 0);
-        while let Some(frame) =
-            stream.next_frame(first.map_or(asked + COLOR_START, |first| first + COLOR_LOOK))?
-        {
+        while let Some(frame) = stream.read_while(
+            first.map_or(asked + COLOR_START, |first| first + COLOR_LOOK),
+            &keep,
+        )? {
             let started = *first.get_or_insert_with(Instant::now);
             if (ask.halt)() != Halt::Continue || started.elapsed() > COLOR_LOOK {
                 break;
@@ -1084,7 +1237,14 @@ impl Pipeline {
         trace: &mut Trace,
         watch: &mut Watch,
     ) -> Result<Verdict> {
-        let verdict = self.decide(stream, template, deadline, trace, watch);
+        let verdict = self.decide(
+            stream,
+            template,
+            deadline,
+            trace,
+            watch,
+            self.config.liveness != Liveness::Passive,
+        );
         trace.ended_at = stream.time();
         verdict
     }
@@ -1096,12 +1256,13 @@ impl Pipeline {
         deadline: Instant,
         trace: &mut Trace,
         watch: &mut Watch,
+        turn: bool,
     ) -> Result<Verdict> {
         let recognized = match self.recognize(stream, template, deadline, trace, watch)? {
             Ok(r) => r,
             Err(verdict) => return Ok(verdict),
         };
-        if self.config.liveness == Liveness::Passive {
+        if !turn {
             return Ok(Verdict::Match);
         }
         let tracking = Tracking {
@@ -1150,9 +1311,9 @@ impl Pipeline {
             return Ok(Err(outcome.verdict()));
         };
         let similarities = similarities(&self.embed(&average.picture())?, template);
-        trace.scores = Some(self.scores(&similarities));
         trace.compared_at = Some(stream.time());
-        if !self.accepts(&similarities) {
+        trace.scores = self.config.scores(&similarities);
+        if !trace.scores.is_some_and(|s| self.config.accepts(s)) {
             return Ok(Err(Verdict::NoMatch));
         }
         Ok(Ok(Recognized {
@@ -1161,23 +1322,10 @@ impl Pipeline {
         }))
     }
 
-    /// For each [`View`], how far the similarities are above a stranger's, averaged over the
-    /// recognizers.
-    pub fn scores(&self, similarities: &[f32]) -> [f32; VIEWS.len()] {
-        let models = &self.config.recognizers;
-        std::array::from_fn(|v| {
-            similarities[v * models.len()..][..models.len()]
-                .iter()
-                .zip(models)
-                .map(|(s, m)| (s - m.stranger_mean[v]) / m.stranger_spread[v])
-                .sum::<f32>()
-                / models.len() as f32
-        })
-    }
-
     pub fn accepts(&self, similarities: &[f32]) -> bool {
-        let [whole, parts @ ..] = self.scores(similarities);
-        whole >= self.config.threshold && parts.iter().all(|p| *p >= self.config.part_threshold)
+        self.config
+            .scores(similarities)
+            .is_some_and(|s| self.config.accepts(s))
     }
 
     /// The first complete average picture in a stream and the frame that completed it, exactly as
@@ -1271,7 +1419,7 @@ impl Pipeline {
                 watch(Event::Facing(x / liveness::MIN_NOSE_SHIFT, 0.0));
             }
             trace.turn_notes.push(note);
-            if similarity < SAME_PERSON {
+            if !similarity.is_finite() || similarity < SAME_PERSON {
                 return suspicious("the face changed");
             }
             trace.turn_frames += 1;
@@ -1380,11 +1528,17 @@ impl Pipeline {
         halt: &dyn Fn() -> Halt,
         watch: &mut Watch,
     ) -> Result<Template> {
+        if halt() != Halt::Continue {
+            return Err(Error::Stopped);
+        }
         camera.prefer(None);
         let id = camera.stream()?.camera().clone();
         camera.prefer(Some(&id));
         watch(Event::LookingInColor);
         let color = self.color_views(camera, &id, halt, watch);
+        if halt() != Halt::Continue {
+            return Err(Error::Stopped);
+        }
         let deadline = Instant::now() + Duration::from_millis(self.config.enroll_deadline_ms);
         let mut stream = Halting {
             inner: camera.stream()?,
@@ -1474,6 +1628,11 @@ impl Pipeline {
         deadline: Instant,
         watch: &mut Watch,
     ) -> Result<(Template, Option<Detection>)> {
+        if samples == 0 {
+            return Err(Error::Template(
+                "enrollment needs at least one sample".into(),
+            ));
+        }
         let camera = stream.camera().clone();
         let mut enrollment = Enrollment::new(self, samples);
         let mut failure = None;
@@ -1545,23 +1704,26 @@ pub fn similarities(e: &Embeddings, t: &Template) -> Vec<f32> {
 /// single outlier sample carry an impostor.
 pub fn best_similarity(e: &[f32], gallery: &[Vec<f32>]) -> f32 {
     let mut s: Vec<f32> = gallery.iter().map(|g| cosine(e, g)).collect();
+    if s.iter().any(|value| !value.is_finite()) {
+        return f32::NAN;
+    }
     s.sort_by(|a, b| b.total_cmp(a));
     match s.len() {
-        0 => -1.0,
+        0 => f32::NAN,
         1 => s[0],
         _ => (s[0] + s[1]) / 2.0,
     }
 }
 
-/// What a check amounts to in which someone was compared. That was an attempt however it ended. Otherwise a
-/// print could be tried any number of times by cancelling, or taking it away, just before it fails. Being
-/// recognized where it is too dark for color is not a failure: the face did match, and nothing unlocks.
+/// What to report after a comparison. It counts as an attempt however it ends. Keep a specific
+/// message for a required color check in the dark, but never report a match after a stop.
 fn settled(verdict: Result<Verdict>, stopped: bool) -> Verdict {
     match verdict {
-        Ok(v @ (Verdict::Match | Verdict::NoMatch | Verdict::Suspicious { .. })) => v,
+        Ok(v @ (Verdict::NoMatch | Verdict::Suspicious { .. })) => v,
         _ if stopped => Verdict::Suspicious {
             reason: "stopped halfway".into(),
         },
+        Ok(Verdict::Match) => Verdict::Match,
         Ok(Verdict::Inconclusive { reason }) if reason == NOT_IN_COLOR => {
             Verdict::Inconclusive { reason }
         }
@@ -1577,7 +1739,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_dark_is_no_failure_once_someone_was_compared() {
+    fn dark_has_its_own_message_and_a_stopped_comparison_never_matches() {
         let unsure = |reason: &str| {
             Ok(Verdict::Inconclusive {
                 reason: reason.into(),
@@ -1588,7 +1750,8 @@ mod tests {
         assert!(failed(settled(unsure(NOT_IN_COLOR), true)));
         assert!(failed(settled(unsure("lost sight of your face"), false)));
         assert!(failed(settled(Err(Error::Stopped), false)));
-        assert!(matches!(settled(Ok(Verdict::Match), true), Verdict::Match));
+        assert!(failed(settled(Ok(Verdict::Match), true)));
+        assert_eq!(settled(Ok(Verdict::Match), false), Verdict::Match);
     }
 
     #[test]
@@ -1709,5 +1872,142 @@ stranger_spread = [0.2, 0.2, 0.2, 0.2]
     #[test]
     fn config_rejects_unknown_fields() {
         assert!(toml::from_str::<FaceConfig>(&format!("typo_field = 1\n{CONFIG}")).is_err());
+    }
+
+    #[test]
+    fn typed_sign_in_limit_and_service_scope_are_enforced_at_load() {
+        let mut c: FaceConfig = toml::from_str(CONFIG).unwrap();
+        c.services = vec!["tess-e2e".into()];
+        assert!(c.validate().is_ok());
+        for disallowed in ["sudo", "polkit-1", "other"] {
+            c.services = vec![disallowed.into()];
+            assert!(c.validate().is_err());
+        }
+        c.camera = "v4l2:auto".into();
+        for disallowed in ["tess-e2e", "sudo", "polkit-1", "other"] {
+            c.services = vec!["gdm-tess-face".into(), disallowed.into()];
+            assert!(c.validate().is_err());
+        }
+        c.services = d_services();
+        c.reauth_after_secs = 72 * 3600;
+        assert!(c.validate().is_ok());
+        c.reauth_after_secs += 1;
+        assert!(c.validate().is_err());
+        c.reauth_after_secs = 72 * 3600;
+        c.verify_deadline_ms = u64::MAX;
+        assert!(c.validate().is_err());
+        c.verify_deadline_ms = d_deadline();
+        c.enroll_deadline_ms = u64::MAX;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn invalid_calibration_quality_and_cutoffs_are_rejected() {
+        for (old, bad) in [
+            ("threshold = 3.5", "threshold = nan"),
+            ("part_threshold = 2.0", "part_threshold = -inf"),
+            ("threshold = 3.5", "threshold = 0.0"),
+            ("0.1, 0.1", "inf, 0.1"),
+            ("0.2, 0.2", "nan, 0.2"),
+            ("0.2, 0.2", "-0.1, 0.2"),
+            ("[[recognizer]]", "quality.frames = 0\n[[recognizer]]"),
+            (
+                "[[recognizer]]",
+                "quality.max_surround_ratio = nan\n[[recognizer]]",
+            ),
+            ("[[recognizer]]", "quality.min_score = 1.5\n[[recognizer]]"),
+            ("[[recognizer]]", "pad_threshold = -1.0\n[[recognizer]]"),
+            ("[[recognizer]]", "color_threshold = inf\n[[recognizer]]"),
+            (
+                "[[recognizer]]",
+                "[[recognizer]]\nstranger_color = [0.5, 0.0]",
+            ),
+            (
+                "[[recognizer]]",
+                "[[recognizer]]\nstranger_color = [nan, 0.1]",
+            ),
+        ] {
+            let c: FaceConfig = toml::from_str(&CONFIG.replace(old, bad)).unwrap();
+            assert!(c.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn scoring_rejects_incomplete_and_nonfinite_comparisons() {
+        let mut c: FaceConfig = toml::from_str(CONFIG).unwrap();
+        assert!(c.accepts(c.scores(&[1.0; 4]).unwrap()));
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(c.scores(&[1.0, bad, 1.0, 1.0]).is_none());
+            assert!(!best_similarity(&[1.0], &[vec![1.0], vec![bad]]).is_finite());
+        }
+        assert!(!best_similarity(&[1.0, 0.0], &[vec![1.0]]).is_finite());
+        assert!(c.scores(&[1.0; 3]).is_none());
+        c.recognizers[0].stranger_spread[1] = f32::from_bits(1);
+        assert!(c.scores(&[1.0; 4]).is_none(), "overflow is not a match");
+    }
+
+    #[test]
+    fn machine_and_user_choices_preserve_every_required_check() {
+        use Checks::{Color, Infrared, Turn};
+        let c = Color {
+            required: false,
+            turn: false,
+        };
+        let ct = Color {
+            required: false,
+            turn: true,
+        };
+        let r = Color {
+            required: true,
+            turn: false,
+        };
+        let rt = Color {
+            required: true,
+            turn: true,
+        };
+        for (mode, expected) in [
+            (
+                Liveness::Passive,
+                [Infrared, Infrared, r, r, Turn, Turn, rt, rt],
+            ),
+            (Liveness::Color, [c, Infrared, r, r, ct, Turn, rt, rt]),
+            (Liveness::Turn, [ct, Turn, rt, rt, ct, Turn, rt, rt]),
+        ] {
+            for (bits, want) in expected.into_iter().enumerate() {
+                let ask = Ask {
+                    always_turn: bits & 4 != 0,
+                    color_only: bits & 2 != 0,
+                    skip_color: bits & 1 != 0,
+                    halt: &|| Halt::Continue,
+                };
+                assert_eq!(Checks::for_attempt(mode, &ask), want, "{mode:?} / {bits}");
+            }
+        }
+    }
+
+    #[test]
+    fn color_outcomes_cannot_satisfy_a_mandatory_turn() {
+        for required in [false, true] {
+            for turn in [false, true] {
+                assert_eq!(
+                    after_color(Look::Convincing, required, turn),
+                    (!turn).then_some(Verdict::Match)
+                );
+                assert_eq!(
+                    after_color(Look::Blind("dark"), required, turn),
+                    required.then(|| inconclusive(NOT_IN_COLOR))
+                );
+                assert_eq!(
+                    after_color(Look::Doubtful("gray"), required, turn),
+                    (required || turn).then(|| Verdict::Suspicious {
+                        reason: "gray".into()
+                    })
+                );
+                assert_eq!(
+                    after_color(Look::Stranger, required, turn),
+                    Some(Verdict::NoMatch)
+                );
+            }
+        }
     }
 }

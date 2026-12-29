@@ -1,7 +1,8 @@
 # Face models
 
 Face needs five neural networks. They are not part of tess or its package. Tess downloads them, unchanged,
-when you set up your face, and `tools/fetch-models.sh` checks their SHA-256.
+when you set up your face. The download helper checks `deploy/models.sha256`. The daemon checks the same digests on the
+bytes it loads from `/usr/share/tess/models`. Installing models requires administrator approval.
 
 - **YuNet** finds the face. OpenCV Zoo, MIT. <https://huggingface.co/opencv/face_detection_yunet>
 - **SFace** recognizes it. OpenCV Zoo, Apache-2.0. <https://huggingface.co/opencv/face_recognition_sface>

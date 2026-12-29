@@ -2,11 +2,11 @@
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::camera::{Camera, ColorStream, FrameStream};
+use crate::camera::{Camera, ColorStream, FrameStream, READ_SLICE};
 use crate::camera_id::{CameraId, identify};
 use crate::image::{Gray, Rgb};
 use crate::v4l2_sys::{
@@ -83,7 +83,11 @@ fn nodes_offering(format: u32) -> Vec<PathBuf> {
 }
 
 fn open(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().read(true).write(true).open(path)
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
 }
 
 /// Identified through the open file, so the node cannot be swapped afterwards.
@@ -106,6 +110,27 @@ fn wait_ms(deadline: Instant) -> i32 {
         .min(i32::MAX as u128) as i32
 }
 
+fn read_frame(
+    stream: &mut MmapStream,
+    bytes: usize,
+    deadline: Instant,
+    keep: &dyn Fn() -> bool,
+) -> Result<Option<Vec<u8>>> {
+    while keep() {
+        let wait = wait_ms(deadline).min(READ_SLICE.as_millis() as i32);
+        if wait == 0 {
+            break;
+        }
+        match stream.dequeue(wait, bytes) {
+            Ok(Some(frame)) => return Ok(keep().then_some(frame)),
+            Ok(None) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(Error::Camera(e.to_string())),
+        }
+    }
+    Ok(None)
+}
+
 impl Camera for V4l2Camera {
     fn prefer(&mut self, id: Option<&CameraId>) {
         self.preferred = id.cloned();
@@ -116,6 +141,11 @@ impl Camera for V4l2Camera {
         let cam = |e: std::io::Error| Error::Camera(format!("{}: {e}", path.display()));
         let file = open(&path).map_err(cam)?;
         let camera = identify_open(&file)?;
+        if self.preferred.as_ref().is_some_and(|id| *id != camera) {
+            return Err(Error::Template(
+                "this is not the camera you enrolled with".into(),
+            ));
+        }
         let (w, h) = set_format(file.as_raw_fd(), V4L2_PIX_FMT_GREY, self.width, self.height)
             .map_err(cam)?;
         let stream = MmapStream::start(file.as_raw_fd(), BUFFERS).map_err(cam)?;
@@ -134,7 +164,10 @@ impl Camera for V4l2Camera {
         for path in nodes_offering(V4L2_PIX_FMT_YUYV) {
             let Ok(file) = open(&path) else { continue };
             // Another camera's color sensor could be shown a different picture.
-            if identify_open(&file).ok().as_ref() != Some(like) {
+            let Ok(camera) = identify_open(&file) else {
+                continue;
+            };
+            if &camera != like {
                 continue;
             }
             let cam = |e: std::io::Error| Error::Camera(format!("{}: {e}", path.display()));
@@ -149,6 +182,7 @@ impl Camera for V4l2Camera {
             return Ok(Some(Box::new(V4l2Color {
                 stream,
                 _file: file,
+                camera,
                 width: w as usize,
                 height: h as usize,
             })));
@@ -160,24 +194,24 @@ impl Camera for V4l2Camera {
 struct V4l2Color {
     stream: MmapStream,
     _file: File,
+    camera: CameraId,
     width: usize,
     height: usize,
 }
 
 impl ColorStream for V4l2Color {
-    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Rgb>> {
-        let left = wait_ms(deadline);
-        if left == 0 {
-            return Ok(None);
-        }
-        match self
-            .stream
-            .dequeue(left, frame_len(self.width, self.height, 2))
-        {
-            Ok(Some(bytes)) => Rgb::from_yuyv(self.width, self.height, &bytes).map(Some),
-            Ok(None) => Ok(None),
-            Err(e) => Err(Error::Camera(e.to_string())),
-        }
+    fn camera(&self) -> &CameraId {
+        &self.camera
+    }
+    fn read_while(&mut self, deadline: Instant, keep: &dyn Fn() -> bool) -> Result<Option<Rgb>> {
+        read_frame(
+            &mut self.stream,
+            frame_len(self.width, self.height, 2),
+            deadline,
+            keep,
+        )?
+        .map(|bytes| Rgb::from_yuyv(self.width, self.height, &bytes))
+        .transpose()
     }
 }
 
@@ -201,29 +235,25 @@ impl FrameStream for V4l2Stream {
         &self.camera
     }
 
-    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Gray>> {
-        let left = wait_ms(deadline);
-        if left == 0 {
-            return Ok(None);
-        }
-        match self
-            .stream
-            .dequeue(left, frame_len(self.width, self.height, 1))
-        {
-            Ok(Some(bytes)) => {
-                self.taken = self.started.elapsed();
-                Gray::new(self.width, self.height, bytes).map(Some)
-            }
-            Ok(None) => Ok(None),
-            Err(e) => Err(Error::Camera(e.to_string())),
-        }
+    fn read_while(&mut self, deadline: Instant, keep: &dyn Fn() -> bool) -> Result<Option<Gray>> {
+        read_frame(
+            &mut self.stream,
+            frame_len(self.width, self.height, 1),
+            deadline,
+            keep,
+        )?
+        .map(|bytes| {
+            self.taken = self.started.elapsed();
+            Gray::new(self.width, self.height, bytes)
+        })
+        .transpose()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v4l2_sys::driver::{Driver, start};
+    use crate::v4l2_sys::driver::{Driver, start, waited};
 
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(5)
@@ -232,7 +262,7 @@ mod tests {
     fn infrared(width: usize, height: usize, driver: Driver) -> V4l2Stream {
         V4l2Stream {
             stream: start(driver).unwrap(),
-            _file: File::open("/dev/null").unwrap(),
+            _file: File::open(".").unwrap(),
             camera: CameraId::Mock,
             started: Instant::now(),
             taken: Duration::ZERO,
@@ -244,7 +274,8 @@ mod tests {
     fn color(width: usize, height: usize, driver: Driver) -> V4l2Color {
         V4l2Color {
             stream: start(driver).unwrap(),
-            _file: File::open("/dev/null").unwrap(),
+            _file: File::open(".").unwrap(),
+            camera: CameraId::Mock,
             width,
             height,
         }
@@ -264,7 +295,10 @@ mod tests {
         assert_eq!(camera.next_frame(soon()).unwrap().unwrap().data.len(), 8);
         assert!(camera.time() > Duration::ZERO);
         drop(camera);
-        let picture = color(4, 2, sends(16)).next_frame(soon()).unwrap().unwrap();
+        let picture = color(4, 2, sends(16))
+            .read_while(soon(), &|| true)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (picture.width, picture.height, picture.data.len()),
             (4, 2, 24)
@@ -289,7 +323,7 @@ mod tests {
         ] {
             assert!(
                 color(width, height, sends(bytes))
-                    .next_frame(soon())
+                    .read_while(soon(), &|| true)
                     .is_err()
             );
         }
@@ -299,9 +333,50 @@ mod tests {
     fn nothing_is_waited_for_after_the_deadline() {
         let now = Instant::now();
         assert!(infrared(4, 2, sends(8)).next_frame(now).unwrap().is_none());
-        assert!(color(4, 2, sends(16)).next_frame(now).unwrap().is_none());
+        assert!(
+            color(4, 2, sends(16))
+                .read_while(now, &|| true)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(wait_ms(now), 0);
         assert!((4000..=5000).contains(&wait_ms(soon())));
         assert_eq!(wait_ms(now + Duration::from_secs(1 << 32)), i32::MAX);
+    }
+
+    #[test]
+    fn a_stalled_sensor_checks_for_stop_between_short_polls() {
+        use std::cell::Cell;
+        for rgb in [false, true] {
+            let stalled = Driver {
+                buffers: vec![64],
+                polls: vec![Ok(0), Ok(0)],
+                ..Driver::default()
+            };
+            let calls = Cell::new(0);
+            let keep = || {
+                calls.set(calls.get() + 1);
+                calls.get() <= 2
+            };
+            if rgb {
+                assert!(
+                    color(4, 2, stalled)
+                        .read_while(soon(), &keep)
+                        .unwrap()
+                        .is_none()
+                );
+            } else {
+                assert!(
+                    infrared(4, 2, stalled)
+                        .read_while(soon(), &keep)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            assert_eq!(calls.get(), 3);
+            let waits = waited();
+            assert_eq!(waits.len(), 2);
+            assert!(waits.iter().all(|ms| (0..=50).contains(ms)));
+        }
     }
 }

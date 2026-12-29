@@ -15,7 +15,7 @@ import * as GdmUtil from 'resource:///org/gnome/shell/gdm/util.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {SERVICE, Ways, ask, recall, remember, startsWithFace} from './ways.js';
+import {FaceControl, SERVICE, Ways, ask, recall, remember, startsWithFace} from './ways.js';
 
 // How often to look each time the prompt opens, so that the camera does not stay on for nobody.
 const ROUNDS = 3;
@@ -27,10 +27,31 @@ const REFUSED = [
     'Sorry, that didn’t work. Please try again.',
 ];
 
+function closeControl(verifier) {
+    verifier._tessControl?.close();
+    verifier._tessControl = null;
+}
+
 async function startFace(verifier) {
+    if (verifier._tessResuming || verifier._tessControl)
+        return;
+    const client = verifier._userVerifier;
+    const control = verifier._tessControl = new FaceControl();
+    const answer = await ask('face_control', control);
+    if (verifier._tessControl !== control)
+        return;
+    if (answer?.result !== 'ok' || verifier._userVerifier !== client) {
+        closeControl(verifier);
+        verifier._tessLooking = false;
+        verifier.tessWays?.faceDone(null);
+        return;
+    }
+    if (!verifier._hold?.isAcquired())
+        verifier._hold = new Batch.Hold();
     await verifier._startService(SERVICE);
     // GDM could not start it.
-    if (verifier._userVerifier && verifier._tessLooking && !verifier._tessPause && !verifier._activeServices.has(SERVICE)) {
+    if (verifier._tessControl === control && !verifier._activeServices.has(SERVICE)) {
+        closeControl(verifier);
         verifier._tessLooking = false;
         verifier.tessWays?.faceDone(null);
     }
@@ -41,6 +62,7 @@ export default class TessFaceExtension extends Extension {
         const icon = Gio.icon_new_for_string(`${this.path}/face-symbolic.svg`);
         this._injections = new InjectionManager();
         this._live = new Set();
+        this._session = {active: true};
         recall();
         this._patchPrompt(icon);
         this._patchVerifier();
@@ -48,10 +70,28 @@ export default class TessFaceExtension extends Extension {
     }
 
     disable() {
+        this._session.active = false;
         this._injections.clear();
         this._injections = null;
-        for (const ways of this._live)
+        for (const ways of [...this._live]) {
+            const verifier = ways._verifier;
+            verifier.tessStop?.();
+            if (verifier._activeServices?.has(SERVICE))
+                verifier._unavailableServices.add(SERVICE);
+            verifier.tessLook = verifier.tessStop = null;
+            const prompt = ways._prompt;
+            const dialog = Main.screenShield._dialog;
+            if (dialog?._authPrompt === prompt && !prompt._tessFocusHandoff) {
+                // GNOME 48 can grab the dialog instead of its open password field on a second lock.
+                // Keep the field usable for this conversation only. Destroying the prompt disconnects it.
+                prompt._tessFocusHandoff = true;
+                dialog.connectObject('key-focus-in', () => {
+                    if (dialog._activePage === dialog._promptBox && prompt._entry?.reactive)
+                        prompt._entry.grab_key_focus();
+                }, prompt);
+            }
             ways.destroy();
+        }
         this._live = null;
     }
 
@@ -76,6 +116,7 @@ export default class TessFaceExtension extends Extension {
                     this.tessWays = ways;
                     live.add(ways);
                     this.connect('destroy', () => {
+                        closeControl(ways._verifier);
                         live.delete(ways);
                         this.tessWays = null;
                     });
@@ -111,14 +152,19 @@ export default class TessFaceExtension extends Extension {
 
     _patchVerifier() {
         const verifier = GdmUtil.ShellUserVerifier.prototype;
+        const session = this._session;
         // tessd hears of typing and of a new try in the order in which they happened, also from one prompt to the next.
-        let told = Promise.resolve();
-        const tell = action => (told = told.then(action).catch(logError));
+        const shield = Main.screenShield;
+        shield._tessMessages ??= Promise.resolve();
+        const tell = action => (shield._tessMessages = shield._tessMessages.then(action).catch(logError));
 
         const override = (name, make) => this._injections.overrideMethod(verifier, name, make);
 
         override('_beginVerification', begin => function () {
+            closeControl(this);
             begin.call(this);
+            if (!session.active)
+                return;
             this._tessRound = 0;
             // Only to unlock a running session. Signing in needs the PIN or password.
             // The first digit may have woken the screen, and is then already there.
@@ -130,6 +176,8 @@ export default class TessFaceExtension extends Extension {
 
             this.tessStop = () => {
                 this._tessLook = null;
+                closeControl(this);
+                this._tessResuming = false;
                 if (!this._tessLooking)
                     return;
                 this._tessLooking = false;
@@ -137,7 +185,11 @@ export default class TessFaceExtension extends Extension {
                     GLib.source_remove(this._tessPause);
                 this._tessPause = 0;
                 this.tessWays?.looking(false);
-                tell(() => ask('face_cancel'));
+                tell(async () => {
+                    const answer = await ask('face_cancel');
+                    if (answer?.result !== 'ok')
+                        await ask('face_cancel');
+                });
             };
 
             // Asked for by the user, also after typing.
@@ -145,13 +197,20 @@ export default class TessFaceExtension extends Extension {
                 if (this._tessLooking || !this._userVerifier)
                     return;
                 this._tessLooking = true;
+                this._tessResuming = true;
                 this._tessRound = 0;
                 this.tessWays?.looking(true);
                 const look = this._tessLook = {};
-                tell(() => this._tessLook === look && this._userVerifier ? ask('face_resume') : null).then(() => {
+                tell(() => this._tessLook === look && this._userVerifier ? ask('face_resume') : null).then(answer => {
+                    if (!session.active || this._tessLook !== look)
+                        return;
+                    this._tessResuming = false;
+                    if (answer?.result !== 'ok') {
+                        this.tessStop?.();
+                        return;
+                    }
                     // Otherwise the attempt that was just stopped starts the next one when it ends.
                     if (this._userVerifier && this._tessLooking && !this._tessPause && !this._activeServices.has(SERVICE)) {
-                        this._hold = new Batch.Hold();
                         startFace(this).catch(logError);
                     }
                 }).catch(logError);
@@ -159,6 +218,9 @@ export default class TessFaceExtension extends Extension {
         });
 
         override('_onVerificationComplete', complete => function (client, service) {
+            if (service === SERVICE && this._userVerifier !== client)
+                return;
+            closeControl(this);
             try {
                 this.tessWays?.succeeded(service);
             } catch (e) {
@@ -170,7 +232,7 @@ export default class TessFaceExtension extends Extension {
         override('_onInfo', handle => function (client, service, text) {
             if (service !== SERVICE) {
                 handle.call(this, client, service, text);
-            } else if (this._tessLooking) {
+            } else if (this._userVerifier === client && this._tessLooking) {
                 this._tessText = text;
                 this.tessWays?.faceSays(text);
             }
@@ -187,6 +249,9 @@ export default class TessFaceExtension extends Extension {
         // tessd cannot use face now, for example because the PIN is due. Say why and leave it at that.
         override('_onServiceUnavailable', handle => function (client, service, text) {
             if (service === SERVICE) {
+                if (this._userVerifier !== client)
+                    return;
+                closeControl(this);
                 const why = this._tessLooking ? this._tessText : null;
                 this._tessLooking = false;
                 this.tessWays?.faceOff(why);
@@ -199,7 +264,10 @@ export default class TessFaceExtension extends Extension {
                 handle.call(this, client, service);
                 return;
             }
+            if (this._userVerifier !== client)
+                return;
             this._activeServices.delete(service);
+            closeControl(this);
             if (!this._tessLooking)
                 return;
             if (++this._tessRound >= ROUNDS) {
@@ -210,7 +278,6 @@ export default class TessFaceExtension extends Extension {
             this._tessPause = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PAUSE_MS, () => {
                 this._tessPause = 0;
                 if (this._userVerifier && this._tessLooking) {
-                    this._hold = new Batch.Hold();
                     startFace(this).catch(logError);
                 }
                 return GLib.SOURCE_REMOVE;
@@ -222,6 +289,10 @@ export default class TessFaceExtension extends Extension {
                 GLib.source_remove(this._tessPause);
                 this._tessPause = 0;
             }
+            this._tessLooking = false;
+            closeControl(this);
+            this._tessResuming = false;
+            this._tessLook = null;
             clear.call(this);
         });
     }
@@ -231,15 +302,15 @@ export default class TessFaceExtension extends Extension {
     // or a swipe.
     _patchShield() {
         const shield = Object.getPrototypeOf(Main.screenShield);
-        let byNotification = false;
+        const session = this._session;
         const override = (name, make) => this._injections.overrideMethod(shield, name, make);
 
         override('_wakeUpScreen', wake => function () {
-            byNotification = true;
+            this._tessNotification = true;
             try {
                 wake.call(this);
             } finally {
-                byNotification = false;
+                this._tessNotification = false;
             }
         });
 
@@ -283,9 +354,11 @@ export default class TessFaceExtension extends Extension {
 
         override('_onUserBecameActive', activate => function () {
             activate.call(this);
-            if (!this._isLocked || !this._tessByItself || byNotification || !startsWithFace())
+            if (!session.active || !this._isLocked || !this._tessByItself || this._tessNotification || !startsWithFace())
                 return;
             ask('status').then(status => {
+                if (!session.active)
+                    return;
                 // An open prompt has asked itself.
                 if (!this._dialog?._authPrompt?.tessWays)
                     remember(status);

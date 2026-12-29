@@ -197,8 +197,8 @@ holds('P18: nor does a prompt that was closed', `space ${UNHEARD.repeat(3)}`, {}
     await sendsNoMore({room});
 });
 holds('P18: nor does another question', `space open ${'ask:own paste ways:200 '.repeat(3)} ask:own paste`, {}, sendsNoMore);
-holds('P18: face clears the count, also with a PIN on its way',
-    `space ${UNHEARD.repeat(2)} open face:looks ask:own pin paste ways:200 face:wins idle`, {session: true}, async ({room}) => {
+holds('P18: face clears the count when a current look unlocks',
+    `space ${UNHEARD.repeat(3)} open face:looks face:wins idle`, {session: true}, async ({room}) => {
         while (!room.shield._isLocked || world.timers.length)
             await room._gnomeTimer();
         for (const event of ['space', 'open', 'ask:own', 'paste', 'ways:200'])
@@ -298,15 +298,55 @@ for (const [answer, way] of [['noPin', 'pin'], ['ready', 'password']]) {
         });
 }
 
-// Known and accepted, see README.md. If one of these no longer happens, take it off that list.
-test('known: tessd did not hear the one request that stops face', async () => {
-    const {room, notes} = await after('space open 1 face_cancel:0:lost', {lost: true});
-    assert.match(notes[0], /^P7: someone types, and tessd does not know/);
-    assert.ok(room.verifier.services[SERVICE]);
-    await room.close();
-});
-test('known: GNOME disables the extension while its prompt is open', async () => {
-    const {room, notes} = await after('space open face:looks face:ends disable', {rebase: true});
-    assert.match(notes[0], /^timer: one of 1800 ms is left/);
-    await room.close();
-});
+holds('P7: retry a lost cancellation in the same conversation',
+    'space open face:looks 1 face_cancel:0:lost face_cancel:0:ok', {lost: true},
+    ({room}) => assert.equal(room.face.cancelled, true));
+holds('P7/P22: lost notifications stop only face, not a submitted password',
+    'space open face:looks ask:own a enter face_cancel:0:lost face_cancel:0:lost', {lost: true}, async ({room}) => {
+        assert.equal(room.enabled().includes('face:wins'), false);
+        assert.equal(room.password.answered, true);
+        await room.apply('accept');
+        assert.equal(room.dialog, null);
+    });
+holds('P7: the first digit closes the control before any notification arrives',
+    'space open face:looks 1', {}, ({room, text}) => {
+        assert.equal(text, '1');
+        assert.equal(room.enabled().includes('face:wins'), false);
+    });
+holds('retiring an open prompt cancels its pending retry',
+    'space open face:looks face:ends disable', {rebase: true},
+    ({room}) => assert.equal(room.face, null));
+holds('reloading the extension retires the old face conversation',
+    'space open face:looks ask:own rebase face_cancel:0:lost face_cancel:0:lost', {rebase: true, lost: true},
+    async ({room}) => {
+        assert.equal(room.enabled().includes('face:wins'), false);
+        for (const event of ['face:ends', 'a', 'enter', 'accept'])
+            await room.apply(event);
+        assert.equal(room.dialog, null);
+    });
+for (const event of ['a', 'disable', 'rebase']) {
+    holds(`P7/P22: "${event}" retires a control whose reply has not arrived`,
+        `space open ask:own face_control:0:admit ${event} face_control:0:ok`, {delayControl: true, rebase: true}, ({room}) => {
+            assert.equal(room.liveControl, false);
+            assert.equal(room.face, null);
+            assert.ok(room.password.question);
+        });
+}
+holds('P22: password still works when no control was acknowledged',
+    'space open face_control:0:lost ask:own a enter accept', {delayControl: true, lost: true},
+    ({room}) => assert.equal(room.dialog, null));
+holds('P22: reloading does not discard a submitted password when cancel messages go missing',
+    'space open face:looks ask:own a enter rebase face_cancel:0:lost face_cancel:0:lost accept',
+    {rebase: true, lost: true}, ({room}) => assert.equal(room.dialog, null));
+holds('P7/P22: typing before connect does not open a control for the old request',
+    'space open ask:own a connect enter', {delayConnect: true}, ({room, asked}) => {
+        assert.equal(room.password.answered, true);
+        assert.ok(!asked.includes('face_control'));
+        assert.equal(room.face, null);
+    });
+holds('P7: a late control reply cannot replace the next look',
+    'space open face_control:0:admit a face face_cancel:0:ok face_resume:0:ok face_control:1:ok face_control:0:ok face:looks',
+    {delayControl: true}, ({room}) => assert.ok(room.faceCanWin));
+holds('P13/P22: locking again after disable keeps the open password field usable',
+    'space open face:looks disable ask:own lock a enter accept', {session: true, rebase: true},
+    ({room}) => assert.equal(room.dialog, null));

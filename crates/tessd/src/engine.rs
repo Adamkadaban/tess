@@ -17,13 +17,16 @@ use crate::face::{
     template_key,
 };
 use crate::shadow::Account;
-use crate::store::{STATE_VERSION, Store, UserState};
+use crate::store::{LoadError, STATE_VERSION, Store, UserState};
 use crate::system::{Sealer, System};
 use crate::ticket::Tickets;
 use crate::vault::{self, PasswordKey};
 
+mod completion;
+
 pub const DEFAULT_PCRS: &[u8] = &[7];
 const MAX_FACE_FAILURES: u32 = 5;
+const MAX_REAUTH: Duration = Duration::from_secs(tess_face::pipeline::MAX_REAUTH_SECS);
 const PIN_MIN: usize = 4;
 const PIN_MAX: usize = 16;
 /// After someone started typing, no new look at their face for this long. GDM may only now be starting the
@@ -53,7 +56,7 @@ pub type SharedFace = Arc<Mutex<Box<dyn FaceEngine>>>;
 /// password sign-in.
 pub struct FaceJob {
     pub face: SharedFace,
-    /// Set by [`Request::FaceCancel`], and by [`Request::TurnOff`] when enrolling.
+    /// Set when this job's authority is withdrawn.
     pub cancelled: Arc<AtomicBool>,
     pub uid: u32,
     pub user: String,
@@ -85,17 +88,42 @@ impl FaceJob {
             Arc::clone(&self.system),
             self.uid,
         );
-        move || cancelled.load(Ordering::Relaxed) || !system.is_active(uid)
+        let user = self.user.clone();
+        move || {
+            cancelled.load(Ordering::Relaxed)
+                || system.uid(&user) != Some(uid)
+                || !system.is_active(uid)
+        }
     }
 
-    pub fn run(self, client: Client) -> Result<Option<FaceTemplate>, Response> {
+    pub fn run(self, client: Client) -> FaceResult {
+        // A panicking verifier cannot reliably tell us how far it got.
+        let verifies = matches!(self.kind, FaceJobKind::Verify { .. });
+        let mut compared = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.capture(client, &mut compared)
+        }))
+        .unwrap_or_else(|_| {
+            compared = verifies;
+            Err(error("face check failed"))
+        });
+        FaceResult { result, compared }
+    }
+
+    fn capture(
+        self,
+        client: Client,
+        compared: &mut bool,
+    ) -> Result<Option<FaceTemplate>, Response> {
         // An attempt that was just cancelled may need a moment to let go of the camera, and right after
         // starting the models are still loading.
         let give_up = Instant::now() + Duration::from_secs(3);
         let mut face = loop {
             match self.face.try_lock() {
                 Ok(face) => break face,
-                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(deny(DenyReason::FaceUnavailable, "face check unavailable"));
+                }
                 Err(_) if Instant::now() >= give_up => {
                     return Err(deny(DenyReason::FaceUnavailable, "camera busy"));
                 }
@@ -104,7 +132,7 @@ impl FaceJob {
         };
         match self.kind {
             FaceJobKind::Verify { template, strict } => face
-                .verify(&template, strict, client)
+                .verify(&template, strict, client, compared)
                 .map(|()| None)
                 .map_err(face_response),
             FaceJobKind::Enroll { samples, pictures } => face
@@ -115,16 +143,21 @@ impl FaceJob {
     }
 }
 
+pub struct FaceResult {
+    result: Result<Option<FaceTemplate>, Response>,
+    compared: bool,
+}
+
 /// Whose wrong PINs the TPM still counts, oldest first. It forgets one per interval.
 #[derive(Default)]
 struct WrongPins {
-    by: Vec<u32>,
+    by: Vec<Option<u32>>,
     /// When the last one was, by [`System::awake`]. A TPM may stand still while the computer sleeps.
     last: Duration,
 }
 
 impl WrongPins {
-    fn counted(&self, tpm: &LockoutState, now: Duration) -> &[u32] {
+    fn counted(&self, tpm: &LockoutState, now: Duration) -> &[Option<u32>] {
         let passed = now.saturating_sub(self.last).as_secs();
         let forgotten = passed.checked_div(tpm.interval_secs.into()).unwrap_or(0);
         // The TPM knows best, for example after someone cleared its counter.
@@ -134,7 +167,7 @@ impl WrongPins {
     }
 
     fn add(&mut self, uid: u32, tpm: &LockoutState, now: Duration) {
-        self.by = [self.counted(tpm, now), &[uid]].concat();
+        self.by = [self.counted(tpm, now), &[Some(uid)]].concat();
         self.last = now;
     }
 }
@@ -149,6 +182,8 @@ pub struct Engine {
     slept: Duration,
     face: Option<SharedFace>,
     face_policy: Option<FacePolicy>,
+    /// All UID-indexed entries below belong to this name. Switching owners discards the lot.
+    owners: HashMap<u32, String>,
     /// Users who proved PIN or password since tessd started (i.e. this boot). Face is only
     /// accepted for them, so a cold boot always needs a knowledge factor that the TPM checks.
     established: HashMap<u32, Session>,
@@ -196,13 +231,16 @@ fn auth_value(kind: &str, uid: u32, secret: &[u8]) -> Zeroizing<Vec<u8>> {
 /// Digits only: a mistyped password (almost never all digits) is then never sent to the TPM as a
 /// PIN guess, which matters when the TPM allows as few as three failures.
 pub fn valid_pin(pin: &str) -> bool {
-    (PIN_MIN..=PIN_MAX).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit())
+    valid_pin_bytes(pin.as_bytes())
+}
+
+fn valid_pin_bytes(pin: &[u8]) -> bool {
+    (PIN_MIN..=PIN_MAX).contains(&pin.len()) && pin.iter().all(|b| b.is_ascii_digit())
 }
 
 /// The first PINs anyone would try: 0000, 1234, 9876, 2468.
-fn obvious_pin(pin: &str) -> bool {
+fn obvious_pin(digits: &[u8]) -> bool {
     let step = |w: &[u8]| (10 + w[1] - w[0]) % 10;
-    let digits = pin.as_bytes();
     digits.windows(2).all(|w| step(w) == step(&digits[..2]))
 }
 
@@ -213,7 +251,7 @@ fn check_new_pin(pin: &str) -> Result<(), Response> {
             format!("PIN must be {PIN_MIN}-{PIN_MAX} digits"),
         ));
     }
-    if obvious_pin(pin) {
+    if obvious_pin(pin.as_bytes()) {
         return Err(deny(
             DenyReason::BadRequest,
             "that PIN is too easy to guess; avoid repeated or counting digits",
@@ -251,6 +289,7 @@ impl Engine {
             slept: Duration::ZERO,
             face_policy: None,
             face: None,
+            owners: HashMap::new(),
             established: HashMap::new(),
             typed: HashMap::new(),
             face_failures: HashMap::new(),
@@ -267,6 +306,9 @@ impl Engine {
 
     /// Returns the engine to warm up, if someone here uses face.
     pub fn enable_face(&mut self, face: Box<dyn FaceEngine>) -> Option<SharedFace> {
+        for &uid in self.owners.keys() {
+            self.revoke_face(uid);
+        }
         self.face_policy = Some(face.policy());
         let face: SharedFace = Arc::new(Mutex::new(face));
         self.face = Some(Arc::clone(&face));
@@ -305,7 +347,13 @@ impl Engine {
     }
 
     pub fn face_policy(&self) -> Option<FacePolicy> {
-        self.face_policy.clone()
+        self.available_face_policy().cloned()
+    }
+
+    fn available_face_policy(&self) -> Option<&FacePolicy> {
+        self.face_policy
+            .as_ref()
+            .filter(|_| self.face.as_ref().is_some_and(|face| !face.is_poisoned()))
     }
 
     pub fn begin(&mut self, peer: u32, request: Request) -> Step {
@@ -341,61 +389,118 @@ impl Engine {
         job_uid: u32,
         user: &str,
         cancelled: &Arc<AtomicBool>,
-        result: Result<Option<FaceTemplate>, Response>,
+        outcome: FaceResult,
+        wanted: impl FnOnce() -> bool,
     ) -> Response {
-        for running in [&mut self.face_running, &mut self.enrolling] {
-            if let Some(running) = running.get_mut(&job_uid) {
-                running.retain(|c| !Arc::ptr_eq(c, cancelled));
-            }
+        let take = |jobs: &mut HashMap<u32, Vec<Arc<AtomicBool>>>| {
+            jobs.get_mut(&job_uid).is_some_and(|jobs| {
+                if let Some(i) = jobs.iter().position(|c| Arc::ptr_eq(c, cancelled)) {
+                    jobs.swap_remove(i);
+                    return true;
+                }
+                false
+            })
+        };
+        let verifying = take(&mut self.face_running);
+        if verifying || !take(&mut self.enrolling) {
+            return self.finish_verification(job_uid, user, verifying, cancelled, outcome, wanted);
         }
-        // All of this may have changed while the camera was looking, or during the last comparison.
-        let result = result.and_then(|done| {
+        let enroll = || {
+            self.same_identity(job_uid, user)?;
+            let template = outcome
+                .result?
+                .ok_or_else(|| error("missing face enrollment"))?;
             if cancelled.load(Ordering::Relaxed) {
-                let why = match done {
-                    None => "stopped, because you are typing",
-                    Some(_) => "stopped, because Tess was turned off",
-                };
-                return Err(deny(DenyReason::FaceNotSeen, why));
+                return Err(deny(DenyReason::FaceNotSeen, "face check was stopped"));
             }
             self.usable(user)?;
-            if done.is_none() {
-                self.recent_session(job_uid)?;
+            self.in_front(job_uid)?;
+            let mut state = self.require_state(job_uid, user)?;
+            let session = self
+                .established
+                .get(&job_uid)
+                .ok_or_else(|| deny(DenyReason::FaceNotEstablished, "sign-in expired"))?;
+            let key = template_key(&session.key, job_uid);
+            state.face = Some(seal_template(&key, job_uid, &template).map_err(error)?);
+            state.face_in_color = template.color.is_some();
+            self.same_identity(job_uid, user)?;
+            self.usable(user)?;
+            self.in_front(job_uid)?;
+            if cancelled.load(Ordering::Relaxed) || !wanted() {
+                return Err(deny(DenyReason::FaceNotSeen, "face check was stopped"));
             }
-            Ok(done)
-        });
-        match &result {
-            Ok(None) => {
-                self.face_failures.remove(&job_uid);
-            }
-            Err(Response::Denied {
-                reason: DenyReason::FaceNoMatch | DenyReason::FaceNotTurned,
-                ..
-            }) => {
-                *self.face_failures.entry(job_uid).or_default() += 1;
-            }
-            _ => {}
+            self.revoke_face(job_uid);
+            self.save(&state)
+        };
+        enroll().map_or_else(|r| r, |()| Response::Ok)
+    }
+
+    fn finish_verification(
+        &mut self,
+        uid: u32,
+        user: &str,
+        current_job: bool,
+        cancelled: &AtomicBool,
+        outcome: FaceResult,
+        wanted: impl FnOnce() -> bool,
+    ) -> Response {
+        use completion::{Decision, Guards, Scan};
+        let (scan, camera_error) = match outcome.result {
+            Ok(None) => (Scan::Match, None),
+            Ok(Some(_)) => (Scan::Other, Some(error("unexpected face enrollment"))),
+            Err(
+                r @ Response::Denied {
+                    reason: DenyReason::FaceNoMatch | DenyReason::FaceNotTurned,
+                    ..
+                },
+            ) => (Scan::Mismatch, Some(r)),
+            Err(r) => (Scan::Other, Some(r)),
+        };
+        // A retired job must not even invalidate the new owner's session.
+        let identity = if current_job {
+            self.same_identity(uid, user)
+        } else {
+            Ok(())
+        };
+        let (account, seat, factor) = if current_job
+            && identity.is_ok()
+            && matches!(scan, Scan::Match)
+            && !cancelled.load(Ordering::Relaxed)
+        {
+            (
+                self.usable(user),
+                self.in_front(uid),
+                self.recent_session(uid).map(|_| ()),
+            )
+        } else {
+            (Ok(()), Ok(()), Ok(()))
+        };
+        let guards = Guards {
+            current_job,
+            same_identity: identity.is_ok(),
+            cancelled: cancelled.load(Ordering::Relaxed) || !wanted(),
+            usable: account.is_ok(),
+            in_front: seat.is_ok(),
+            recent: factor.is_ok(),
+        };
+        let (decision, charge) = completion::verify(guards, scan, outcome.compared);
+        if charge {
+            *self.face_failures.entry(uid).or_default() += 1;
         }
-        match result {
-            Ok(None) => Response::Authenticated {
-                method: Method::Face,
-            },
-            Ok(Some(template)) => {
-                let saved = self.require_state(job_uid, user).and_then(|mut state| {
-                    let session = self
-                        .established
-                        .get(&job_uid)
-                        .ok_or_else(|| deny(DenyReason::FaceNotEstablished, "sign-in expired"))?;
-                    let key = template_key(&session.key, job_uid);
-                    state.face = Some(seal_template(&key, job_uid, &template).map_err(error)?);
-                    state.face_in_color = template.color.is_some();
-                    self.save(&state)
-                });
-                match saved {
-                    Ok(()) => Response::Ok,
-                    Err(r) => r,
+        match decision {
+            Decision::Accept => {
+                self.face_failures.remove(&uid);
+                Response::Authenticated {
+                    method: Method::Face,
                 }
             }
-            Err(r) => r,
+            Decision::Retired => deny(DenyReason::FaceNotSeen, "face check is no longer current"),
+            Decision::IdentityChanged => identity.unwrap_err(),
+            Decision::CameraError => camera_error.expect("failed scan"),
+            Decision::Cancelled => deny(DenyReason::FaceNotSeen, "face check was stopped"),
+            Decision::Account => account.unwrap_err(),
+            Decision::Seat => seat.unwrap_err(),
+            Decision::Expired => factor.unwrap_err(),
         }
     }
 
@@ -426,7 +531,7 @@ impl Engine {
                 let uid = self.authorize(peer, &user, Access::RootOnly)?;
                 self.password_changed(uid, &user, &old, &new)
             }
-            Request::Face { .. } | Request::FaceEnroll { .. } => {
+            Request::Face { .. } | Request::FaceEnroll { .. } | Request::FaceControl { .. } => {
                 Err(error("face requests are scheduled by begin()"))
             }
             Request::Prepare { user } => {
@@ -448,7 +553,7 @@ impl Engine {
                         "this needs your PIN or password, typed in the authentication window",
                     ));
                 }
-                let ticket = self.tickets.issue(uid, now).map_err(error)?;
+                let ticket = self.tickets.issue(uid, &user, now).map_err(error)?;
                 Ok(Response::Ticket { ticket })
             }
             Request::SetPin {
@@ -462,15 +567,13 @@ impl Engine {
             }
             Request::TurnOff { user } => {
                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
-                self.store.remove(uid).map_err(error)?;
+                self.revoke_face(uid);
                 self.established.remove(&uid);
                 self.passwords.remove(&uid);
                 // Earned with the PIN that is gone. The next one is a first PIN, and needs the password.
                 self.tickets.revoke(uid);
                 self.typed_for_polkit.remove(&uid);
-                for cancelled in self.enrolling.get(&uid).into_iter().flatten() {
-                    cancelled.store(true, Ordering::Relaxed);
-                }
+                self.store.remove(uid).map_err(error)?;
                 Ok(Response::Ok)
             }
             Request::FaceRemove { user } => {
@@ -478,6 +581,7 @@ impl Engine {
                 let mut state = self.require_state(uid, &user)?;
                 state.face = None;
                 state.face_in_color = false;
+                self.revoke_face(uid);
                 self.save(&state)?;
                 Ok(Response::Ok)
             }
@@ -513,6 +617,9 @@ impl Engine {
                     self.prove(uid, &user, &proof)?;
                     state = self.require_state(uid, &user)?; // Proving may have linked the password.
                 }
+                let settings =
+                    |s: &UserState| (s.face_always_turn, s.face_color_only, s.face_skip_color);
+                let before = settings(&state);
                 state.face_always_turn = always_turn.unwrap_or(state.face_always_turn);
                 state.face_color_only = color_only.unwrap_or(state.face_color_only);
                 state.face_skip_color = skip_color.unwrap_or(state.face_skip_color);
@@ -522,13 +629,55 @@ impl Engine {
                 } else if skip_color == Some(true) {
                     state.face_color_only = false;
                 }
+                if before != settings(&state) {
+                    self.revoke_face(uid);
+                }
                 self.save(&state)?;
                 Ok(Response::Ok)
             }
         }
     }
 
-    fn authorize(&self, peer: u32, user: &str, access: Access) -> Result<u32, Response> {
+    fn revoke_face(&self, uid: u32) {
+        for jobs in [&self.face_running, &self.enrolling] {
+            for cancelled in jobs.get(&uid).into_iter().flatten() {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn forget_owner(&mut self, uid: u32) {
+        self.revoke_face(uid);
+        self.face_running.remove(&uid);
+        self.enrolling.remove(&uid);
+        self.established.remove(&uid);
+        self.typed.remove(&uid);
+        self.passwords.remove(&uid);
+        self.face_failures.remove(&uid);
+        self.typing.remove(&uid);
+        self.prepared.remove(&uid);
+        self.typed_for_polkit.remove(&uid);
+        self.tickets.revoke(uid);
+        // The TPM still counts them, in the same order, but not against this new user.
+        for by in &mut self.wrong_pins.by {
+            if *by == Some(uid) {
+                *by = None;
+            }
+        }
+        self.owners.remove(&uid);
+    }
+
+    fn same_identity(&mut self, uid: u32, user: &str) -> Result<(), Response> {
+        if self.owners.get(&uid).is_some_and(|name| name == user) {
+            if self.system.uid(user) == Some(uid) {
+                return Ok(());
+            }
+            self.forget_owner(uid);
+        }
+        Err(deny(DenyReason::NotPermitted, "this account changed"))
+    }
+
+    fn authorize(&mut self, peer: u32, user: &str, access: Access) -> Result<u32, Response> {
         let uid = self
             .system
             .uid(user)
@@ -538,6 +687,14 @@ impl Engine {
             Access::SelfOrRoot => peer == 0 || peer == uid,
         };
         if allowed {
+            if !self.owners.get(&uid).is_some_and(|name| name == user) {
+                self.forget_owner(uid);
+                if let Some((&old, _)) = self.owners.iter().find(|(_, name)| name.as_str() == user)
+                {
+                    self.forget_owner(old);
+                }
+                self.owners.insert(uid, user.to_owned());
+            }
             Ok(uid)
         } else {
             Err(deny(
@@ -548,11 +705,14 @@ impl Engine {
     }
 
     fn load(&self, uid: u32, user: &str) -> Result<Option<UserState>, Response> {
-        self.store.load(uid, user).map_err(|e| {
-            deny(
+        self.store.load(uid, user).map_err(|e| match e {
+            LoadError::Unreadable(e) => deny(
                 DenyReason::StateUnreadable,
                 format!("what Tess stored for you cannot be read: {e}"),
-            )
+            ),
+            LoadError::Unavailable(e) => {
+                error(format!("Tess cannot access your settings. Try again: {e}"))
+            }
         })
     }
 
@@ -617,7 +777,10 @@ impl Engine {
             other => other?,
         };
         let face_enrolled = state.as_ref().is_some_and(|s| s.face.is_some());
-        let face_note = if face_enrolled {
+        let available = self.available_face_policy().is_some();
+        let face_note = if face_enrolled && !available {
+            Some("face check unavailable".into())
+        } else if face_enrolled {
             match self.face_allowed(uid, service) {
                 Err(Response::Denied { message, .. }) => Some(message),
                 _ => None,
@@ -640,11 +803,11 @@ impl Engine {
             face_enrolled,
             face_ready: face_note.is_none(),
             face_note,
-            face_available: self.face_policy.is_some(),
+            face_available: available,
             face_models_missing: false,
             face_always_turn: state.as_ref().is_some_and(|s| s.face_always_turn),
             face_color_only: state.as_ref().is_some_and(|s| s.face_color_only),
-            face_skip_color: state.as_ref().is_none_or(|s| s.face_skip_color),
+            face_skip_color: state.as_ref().is_some_and(|s| s.face_skip_color),
             face_in_color: state.as_ref().is_some_and(|s| s.face_in_color),
         })
     }
@@ -719,7 +882,11 @@ impl Engine {
         self.usable(user)?;
         match proof {
             Proof::Typed(token) => self.authenticate(uid, user, token, true).map(drop),
-            Proof::Ticket(ticket) if self.tickets.valid(uid, ticket, self.system.since_boot()) => {
+            Proof::Ticket(ticket)
+                if self
+                    .tickets
+                    .valid(uid, user, ticket, self.system.since_boot()) =>
+            {
                 Ok(())
             }
             Proof::Ticket(_) => Err(deny(
@@ -765,6 +932,7 @@ impl Engine {
             }
         };
         // All of that took a while, and nobody who locks an account waits for it.
+        self.same_identity(uid, user)?;
         self.usable(user)?;
         self.typed.insert(uid, signed_in);
         self.face_failures.remove(&uid);
@@ -858,7 +1026,7 @@ impl Engine {
         let share = (tpm.max_auth_fail / 2).max(2) as usize;
         let counted = self.wrong_pins.counted(tpm, self.system.awake());
         tpm.max_auth_fail != 0
-            && counted.iter().filter(|by| **by == uid).count() >= share
+            && counted.iter().filter(|by| **by == Some(uid)).count() >= share
             && self.pin_users() > 1
     }
 
@@ -890,6 +1058,7 @@ impl Engine {
             None => None,
         };
         let password = PasswordKey::new(new).map_err(error)?;
+        self.same_identity(uid, user)?;
         match known {
             Some(key) => {
                 state.key = Some(password.lock(uid, &key).map_err(error)?);
@@ -929,6 +1098,10 @@ impl Engine {
         if pcrs.iter().any(|&p| p > 23) {
             return Err(deny(DenyReason::BadRequest, "PCR index out of range"));
         }
+        // Losing the key can cost the old face, but not the user's requirements for the next one.
+        let always_turn = before.as_ref().is_some_and(|s| s.face_always_turn);
+        let color_only = before.as_ref().is_some_and(|s| s.face_color_only);
+        let skip_color = before.as_ref().is_some_and(|s| s.face_skip_color);
         // Keeping the key keeps the face. A password that root changed does not give it.
         let kept = before.and_then(|s| {
             let key = self.established.get(&uid)?.key.clone();
@@ -952,6 +1125,7 @@ impl Engine {
             Some(password) => Some(password.lock(uid, &key).map_err(error)?),
             None => before.as_ref().and_then(|s| s.key.clone()),
         };
+        self.same_identity(uid, user)?;
         self.usable(user)?;
         self.save(&UserState {
             version: STATE_VERSION,
@@ -963,9 +1137,9 @@ impl Engine {
             pin_length: pin.len(),
             key: by_password,
             face_in_color: before.as_ref().is_some_and(|s| s.face_in_color),
-            face_always_turn: before.as_ref().is_some_and(|s| s.face_always_turn),
-            face_color_only: before.as_ref().is_some_and(|s| s.face_color_only),
-            face_skip_color: before.as_ref().is_none_or(|s| s.face_skip_color),
+            face_always_turn: always_turn,
+            face_color_only: color_only,
+            face_skip_color: skip_color,
             face: before.and_then(|s| s.face),
         })?;
         self.passwords.remove(&uid);
@@ -1032,7 +1206,7 @@ impl Engine {
             )
         })?;
         let age = self.system.since_boot().saturating_sub(session.signed_in);
-        if age >= self.policy()?.reauth_after {
+        if age >= self.policy()?.reauth_after.min(MAX_REAUTH) {
             return Err(deny(
                 DenyReason::FaceNotEstablished,
                 "it has been a while. Use your PIN or password.",

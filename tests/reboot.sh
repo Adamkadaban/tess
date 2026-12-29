@@ -7,6 +7,7 @@ source "$(dirname "$0")/lib.sh"
 if [[ "${1:-}" == prepare ]]; then
   setup
   t_enroll
+  [[ "$FAIL" -eq 0 ]] || exit 1
   echo "now restart and run tests/reboot.sh"
   exit
 fi

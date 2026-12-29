@@ -260,15 +260,17 @@ class Cancellable extends GObjectObject {
 
 class SocketClient extends GObjectObject {
     connect_async(address, cancellable, callback) {
-        world.connecting.push({callback: result => callback(this, result), origin: world.origin});
+        world.connecting.push({callback: result => callback(this, result), origin: world.origin, cancellable});
     }
 
     connect_finish({origin}) {
-        const request = {id: world.nextId++, op: null, origin, answer: null};
+        const request = {id: world.nextId++, op: null, origin, answer: null, closed: false};
+        const close = () => { request.closed = true; };
         return {
             get_output_stream: () => ({write_all: text => (request.op = JSON.parse(text).op)}),
             get_input_stream: () => request,
-            close() {},
+            get_socket: () => ({close}),
+            close,
         };
     }
 }
@@ -413,8 +415,10 @@ class Actor extends GObjectObject {
     }
 
     grab_key_focus() {
-        if (usable(this, 'grab_key_focus') && stage.contains(this))
+        if (usable(this, 'grab_key_focus') && stage.contains(this) && world.focus !== this) {
             world.focus = this;
+            this.emit('key-focus-in');
+        }
     }
 
     show() {

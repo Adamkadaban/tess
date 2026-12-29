@@ -1,34 +1,36 @@
 --- a/crates/tessd/src/engine.rs
 +++ b/crates/tessd/src/engine.rs
-@@ -166,4 +166,5 @@ pub struct Engine {
+@@ -201,4 +201,6 @@ pub struct Engine {
      tickets: Tickets,
      wrong_pins: WrongPins,
++    #[cfg(test)]
 +    forgiven: Vec<Arc<AtomicBool>>,
      /// Made from a correct password that did not open the user's key, until that is known.
      passwords: HashMap<u32, PasswordKey>,
-@@ -259,4 +260,5 @@ impl Engine {
+@@ -299,4 +301,6 @@ impl Engine {
              tickets: Tickets::default(),
              wrong_pins: WrongPins::default(),
++            #[cfg(test)]
 +            forgiven: Vec::new(),
              passwords: HashMap::new(),
          }
-@@ -361,4 +363,5 @@ impl Engine {
-             Ok(done)
-         });
-+        let counts = !self.forgiven.iter().any(|c| Arc::ptr_eq(c, cancelled));
-         match &result {
-             Ok(None) => {
-@@ -368,5 +371,5 @@ impl Engine {
-                 reason: DenyReason::FaceNoMatch | DenyReason::FaceNotTurned,
-                 ..
--            }) => {
-+            }) if counts => {
-                 *self.face_failures.entry(job_uid).or_default() += 1;
-             }
-@@ -692,4 +695,6 @@ impl Engine {
+@@ -484,5 +488,10 @@ impl Engine {
+             recent: factor.is_ok(),
+         };
++        #[cfg(test)]
++        let forgiven = matches!(scan, Scan::Mismatch)
++            && self.forgiven.iter().any(|c| std::ptr::eq(c.as_ref(), cancelled));
+         let (decision, charge) = completion::verify(guards, scan, outcome.compared);
++        #[cfg(test)]
++        let charge = charge && !forgiven;
+         if charge {
+             *self.face_failures.entry(uid).or_default() += 1;
+@@ -937,4 +946,8 @@ impl Engine {
          self.typed.insert(uid, signed_in);
          self.face_failures.remove(&uid);
-+        let running = self.face_running.get(&uid).into_iter().flatten();
-+        self.forgiven.extend(running.cloned());
++        #[cfg(test)]
++        {
++            self.forgiven.extend(self.face_running.get(&uid).into_iter().flatten().cloned());
++        }
          if let Some(key) = key {
              self.established.insert(uid, Session { key, signed_in });

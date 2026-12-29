@@ -43,7 +43,7 @@ Your login password always signs you in and unlocks your saved passwords.
 
 ## Face
 
-Choose **Set Up Face** in Tess. The first time, it downloads the recognition models (68 MB).
+Choose **Set Up Face** in Tess. The first time, an administrator approves installing the recognition models (68 MB).
 Then look straight at the camera and turn your head as it asks. No pictures are stored.
 
 If the screen locked itself, and you used your face last time, wake it and look at the camera. If you locked it, or the computer slept, press a key or click
@@ -52,16 +52,20 @@ first. Otherwise it could unlock while you walk away. Start typing to use the PI
 Face works after you signed in with your password. It asks for your PIN or password again after 72 hours, or after five
 failed tries.
 
-**Skip Color Check** is on at first. Face then checks you only in infrared, which is faster and works in the dark, but
-someone with an infrared photo of you may get in. Turn it off to be checked in color too, which takes about a second
-longer. If the room is too dark for color, tess then asks you to turn your head a little.
+New setups check color by default. If the room is too dark for color, tess asks you to turn your head a little.
+**Skip Color Check** is faster and works in the dark, but someone with an infrared photo of you may get in.
+Turning it on needs your PIN or password. Updating keeps your saved choice.
+After this version uses your enrollment, versions 0.6 and 0.7 no longer use it. Your normal password still works
+if you go back. Reinstalling this version recognizes the enrollment again if it was not removed or replaced.
 
 **Always Ask for a Head Turn** is slower, but harder to fool with a photo.
 
 **Always Check in Color** is harder to fool with a video, but won't work in the dark.
 
-Settings for administrators are in `/etc/tess/face.toml`. Do not add `sudo` to `services`: any program you run
-could then become root while you sit in front of the camera.
+Settings for administrators are in `/etc/tess/face.toml`. Hardware face recognition is for `gdm-tess-face` only.
+Invalid settings disable face, not password sign-in.
+Hardware frame waits check for cancellation at least once per 50 ms of polling. This is not a bound on a blocked
+driver call or on model inference. Capture deadlines may be at most 30 seconds for verification and 5 minutes for setup.
 
 If setup says that the camera sees only darkness, its infrared light did not turn on. Some laptops need extra setup on
 Linux for that, for example with [linux-enable-ir-emitter](https://github.com/EmixamPP/linux-enable-ir-emitter), which we
@@ -84,4 +88,5 @@ relatives have, so an `.rpm` would install without doing anything.
 
 ## Uninstall
 
-Run `sudo apt remove tess`. Your password and saved passwords stay as they are.
+Run `sudo apt remove tess`. Your password and saved passwords stay as they are. Your Tess enrollment stays on disk
+and works again if you reinstall. To remove the enrollment too, use `sudo apt purge tess`.

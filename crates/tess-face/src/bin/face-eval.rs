@@ -256,8 +256,12 @@ impl FrameStream for Counted {
         &CameraId::Mock
     }
 
-    fn next_frame(&mut self, _deadline: Instant) -> tess_face::Result<Option<Gray>> {
-        if self.consumed >= self.max {
+    fn read_while(
+        &mut self,
+        deadline: Instant,
+        keep: &dyn Fn() -> bool,
+    ) -> tess_face::Result<Option<Gray>> {
+        if !keep() || Instant::now() >= deadline || self.consumed >= self.max {
             return Ok(None);
         }
         match self.frames.next() {
@@ -445,7 +449,7 @@ fn color(args: &[String]) -> anyhow::Result<()> {
     .collect();
     let first: Vec<_> = seen.iter().filter_map(|p| p.first()).collect();
     let rows: Vec<usize> = (0..first.len()).collect();
-    let limits = [STRANGER, 3.5, pipeline.config.color_threshold];
+    let limits = [STRANGER, 3.5, pipeline.config().color_threshold];
     let above = par_map(&rows, |&i| {
         let mut n = [0usize; 3];
         for b in &first[i + 1..] {
@@ -573,7 +577,7 @@ fn pad_stats(args: &[String]) -> anyhow::Result<()> {
             frames
                 .iter()
                 .filter_map(|f| Gray::read_pgm(f).ok())
-                .filter(|g| g.mean() >= pipeline.config.quality.warm_min_mean)
+                .filter(|g| g.mean() >= pipeline.config().quality.warm_min_mean)
                 .take(5)
                 .filter_map(|g| pipeline.analyze(&g, cold.as_ref()).ok())
                 .filter(|r| r.detection.is_some())

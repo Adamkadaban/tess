@@ -25,7 +25,7 @@ You need Debian 13, a TPM 2.0 and Secure Boot. Any computer that supports Window
 Download the `.deb` from [Releases](https://github.com/Adamkadaban/tess/releases/latest), then:
 
 ```sh
-sudo apt install ./tess_*_amd64.deb
+sudo apt install ./tess_*_"$(dpkg --print-architecture)".deb
 ```
 
 Sign out and back in, open **Tess**, and choose **Set Up PIN**. To uninstall, run `sudo apt remove tess`.
@@ -49,7 +49,7 @@ Your PIN only works on your computer, and the TPM in it blocks repeated guesses.
 encryption, so use LUKS if your computer could get stolen.
 
 Face is weaker. In simulated tests, 3 of about 1.1 million attempts by strangers got in, and about 1 in 10 with a good
-infrared photo of you. Turn off **Skip Color Check** to make that much harder. Face is off until you set it up, never works
+infrared photo of you with the color check skipped. New setups check color by default. Face is off until you set it up, never works
 right after a restart, and turns off after five failed tries.
 
 No outside audit has been done. See the [threat model](docs/threat-model.md) and

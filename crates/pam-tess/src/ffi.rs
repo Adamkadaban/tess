@@ -5,7 +5,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[repr(C)]
 pub struct PamHandle {
@@ -25,6 +25,7 @@ pub const PAM_OLDAUTHTOK: c_int = 7;
 
 const PAM_ERROR_MSG: c_int = 3;
 const PAM_TEXT_INFO: c_int = 4;
+const PAM_PROMPT_ECHO_OFF: c_int = 1;
 
 pub const PAM_UPDATE_AUTHTOK: c_int = 0x2000;
 pub const PAM_SILENT: c_int = 0x8000;
@@ -35,12 +36,6 @@ unsafe extern "C" {
     -> c_int;
     fn pam_get_item(pamh: *const PamHandle, item_type: c_int, item: *mut *const c_void) -> c_int;
     fn pam_set_item(pamh: *mut PamHandle, item_type: c_int, item: *const c_void) -> c_int;
-    fn pam_get_authtok(
-        pamh: *mut PamHandle,
-        item: c_int,
-        authtok: *mut *const c_char,
-        prompt: *const c_char,
-    ) -> c_int;
     // pam_info/pam_error are macros in <security/pam_ext.h>; pam_prompt is the exported symbol.
     fn pam_prompt(
         pamh: *mut PamHandle,
@@ -84,50 +79,95 @@ impl Pam {
         (!s.is_empty()).then_some(s)
     }
 
-    fn string_item(&self, item: c_int) -> Option<Zeroizing<String>> {
+    fn string_item(&self, item: c_int) -> Result<Option<Zeroizing<String>>, ()> {
         let mut p: *const c_void = std::ptr::null();
         // SAFETY: valid handle; string items are NUL-terminated and owned by libpam.
         let rc = unsafe { pam_get_item(self.h, item, &mut p) };
-        if rc != PAM_SUCCESS || p.is_null() {
-            return None;
+        if rc != PAM_SUCCESS {
+            return Err(());
+        }
+        if p.is_null() {
+            return Ok(None);
         }
         // SAFETY: as above.
-        let s = unsafe { CStr::from_ptr(p.cast()) }.to_str().ok()?;
-        Some(Zeroizing::new(s.to_string()))
+        let s = unsafe { CStr::from_ptr(p.cast()) }
+            .to_str()
+            .map_err(|_| ())?;
+        Ok(Some(Zeroizing::new(s.to_string())))
     }
 
     pub fn service(&self) -> Option<String> {
-        self.string_item(PAM_SERVICE).map(|s| s.to_string())
+        self.string_item(PAM_SERVICE)
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
     }
 
-    pub fn rhost(&self) -> Option<String> {
+    pub fn rhost(&self) -> Result<Option<String>, ()> {
         self.string_item(PAM_RHOST)
-            .map(|s| s.to_string())
-            .filter(|s| !s.is_empty())
+            .map(|host| host.filter(|s| !s.is_empty()).map(|s| s.to_string()))
     }
 
     pub fn authtok_item(&self) -> Option<Zeroizing<String>> {
-        self.string_item(PAM_AUTHTOK).filter(|s| !s.is_empty())
+        self.string_item(PAM_AUTHTOK)
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
     }
 
     pub fn old_authtok_item(&self) -> Option<Zeroizing<String>> {
-        self.string_item(PAM_OLDAUTHTOK).filter(|s| !s.is_empty())
+        self.string_item(PAM_OLDAUTHTOK)
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
     }
 
-    /// Returns a cached `PAM_AUTHTOK` if an earlier module set one, otherwise prompts.
-    pub fn get_authtok(&self, prompt: &str) -> Option<Zeroizing<String>> {
+    /// Do not put an unclassified reply in PAM_AUTHTOK. A later module could take a PIN for a keyring password.
+    pub fn prompt_secret(&self, prompt: &str) -> Option<Zeroizing<String>> {
         let prompt = CString::new(prompt).ok()?;
-        let mut p: *const c_char = std::ptr::null();
-        // SAFETY: valid handle and NUL-terminated prompt; libpam owns the token.
-        let rc = unsafe { pam_get_authtok(self.h, PAM_AUTHTOK, &mut p, prompt.as_ptr()) };
+        let mut p: *mut c_char = std::ptr::null_mut();
+        // SAFETY: fixed format and one NUL-terminated argument; on success the caller owns the response.
+        let rc = unsafe {
+            pam_prompt(
+                self.h,
+                PAM_PROMPT_ECHO_OFF,
+                &mut p,
+                c"%s".as_ptr(),
+                prompt.as_ptr(),
+            )
+        };
         if rc != PAM_SUCCESS || p.is_null() {
             return None;
         }
-        // SAFETY: non-null NUL-terminated string owned by libpam.
-        let s = unsafe { CStr::from_ptr(p) }.to_str().ok()?;
-        (!s.is_empty()).then(|| Zeroizing::new(s.to_string()))
+        // SAFETY: libpam returns a writable malloc-allocated NUL-terminated response. Wipe it even on invalid UTF-8.
+        unsafe {
+            let c = CStr::from_ptr(p);
+            let len = c.to_bytes_with_nul().len();
+            let owned = c
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| Zeroizing::new(s.to_owned()));
+            std::slice::from_raw_parts_mut(p.cast::<u8>(), len).zeroize();
+            libc::free(p.cast());
+            owned
+        }
     }
 
+    pub fn cached_candidate(&self) -> Result<Option<Zeroizing<String>>, ()> {
+        self.string_item(PAM_AUTHTOK)
+    }
+
+    pub fn remember_password(&self, password: &str) -> bool {
+        let mut bytes = Zeroizing::new(password.as_bytes().to_vec());
+        if bytes.contains(&0) {
+            return false;
+        }
+        bytes.push(0);
+        // SAFETY: pam_set_item copies the NUL-terminated value before it returns.
+        unsafe { pam_set_item(self.h, PAM_AUTHTOK, bytes.as_ptr().cast()) == PAM_SUCCESS }
+    }
     /// Drop the cached `PAM_AUTHTOK` (libpam wipes and frees its copy).
     pub fn clear_authtok(&self) -> bool {
         // SAFETY: a null item is the documented way to unset an item.

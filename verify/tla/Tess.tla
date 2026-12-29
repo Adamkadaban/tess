@@ -65,7 +65,7 @@ CONSTANTS
 
 VARIABLES
     \* @typeAlias: person = {
-    \*   pin: Bool, face: Bool, turn: Bool, linked: Str, fits: Bool,
+    \*   pin: Bool, face: Bool, turn: Bool, color: Int, linked: Str, fits: Bool,
     \*   pw: Str, locked: Bool,
     \*   session: Int, typedAt: Int, pending: Str, failures: Int, typing: Int, prepared: Int,
     \*   typedFor: Int, ticket: Int,
@@ -132,12 +132,15 @@ Passwords == {"pw1", "pw2"}
 Tokens == {"pin", "digits", "text"} \union Passwords
 Tickets == {"latest", "older"}
 SignIns == {"pin", "password", "face"}
+SignInServices == {"gdm-password", "greetd", "lightdm", "login", "lxdm", "sddm"}
+\* One representative of each authentication decision class for exhaustive exploration.
+AuthServices == {"sudo", "polkit-1", "login"}
 
 Bug(b) == b \in Bugs
 
 \* @type: $person;
 Fresh == [
-    pin |-> FALSE, face |-> FALSE, turn |-> FALSE, linked |-> "none", fits |-> TRUE,
+    pin |-> FALSE, face |-> FALSE, turn |-> FALSE, color |-> 1, linked |-> "none", fits |-> TRUE,
     pw |-> "pw1", locked |-> FALSE,
     session |-> None, typedAt |-> None, pending |-> "none", failures |-> 0, typing |-> None,
     prepared |-> None, typedFor |-> None, ticket |-> None,
@@ -330,24 +333,29 @@ Status(peer, u) ==
         ELSE IF ~s[u].pin /\ ~tpmUp THEN "error"
         ELSE "status")
 
-\* `polkit`: the PAM service is the desktop's authentication window.
-Authenticate(peer, u, tok, polkit, lock) ==
+Authenticate(peer, u, tok, service, lock) ==
     LET r == s[u]
+        polkit == service = "polkit-1"
+        login == service \in SignInServices /\ front # u
+        op == IF login THEN "SessionAuthenticate" ELSE "Authenticate"
         asking == r.prepared # None
-        c == Still(Check(u, tok, asking), lock)
+        c == IF login /\ r.pin /\ ~r.locked /\ tok # r.pw THEN "wrong_credential"
+             ELSE Still(Check(u, tok, asking), lock)
         t == Typed(r, tok)
         w == IF polkit /\ asking THEN [t EXCEPT !.typedFor = 0] ELSE t
         g == IF polkit /\ r.asked
              THEN [w EXCEPT !.window = 0, !.windowPw = (tok = r.pw)] ELSE w
     IN
     /\ lock = "check" => Allowed(peer, u, "root") /\ Checks(r, tok, asking)
-    /\ IF ~Allowed(peer, u, "root") THEN Say("Authenticate", peer, u, r, "not_permitted")
-       ELSE SayProof("Authenticate", peer, u, Locking(IF c \in SignIns THEN g ELSE r, lock), c, tok,
-                asking, FALSE)
+    /\ IF ~Allowed(peer, u, "root") THEN Say(op, peer, u, r, "not_permitted")
+       ELSE Answer(op, peer, u, Locking(IF c \in SignIns THEN g ELSE r, lock), c, Truth(r,tok),
+                   FALSE, ~login /\ Sends(u,tok,asking), ~login /\ Costs(u,tok))
 
 \* The same, if it goes well and the check takes a while. The time of typing is the one before that.
-SlowAuthenticate(peer, u, tok, polkit, took) ==
+SlowAuthenticate(peer, u, tok, service, took) ==
     LET r == s[u]
+        polkit == service = "polkit-1"
+        login == service \in SignInServices /\ front # u
         t == Typed(r, tok)
         g == IF polkit /\ r.asked
              THEN [t EXCEPT !.window = 0, !.windowPw = (tok = r.pw)] ELSE t
@@ -359,11 +367,11 @@ SlowAuthenticate(peer, u, tok, polkit, took) ==
              ELSE after[u]
     IN
     /\ "slow" \in World
-    /\ Allowed(peer, u, "root") /\ c \in SignIns
+    /\ Allowed(peer, u, "root") /\ c \in SignIns /\ (~login \/ c = "password")
     /\ s' = [after EXCEPT ![u] = w]
     /\ Heals(took)
     /\ upFor' = IF upFor + took > Quiet THEN Quiet ELSE upFor + took
-    /\ last' = [op |-> "SlowAuthenticate", peer |-> peer, user |-> u, ans |-> c, proof |-> Truth(r, tok),
+    /\ last' = [op |-> IF login THEN "SessionAuthenticate" ELSE "SlowAuthenticate", peer |-> peer, user |-> u, ans |-> c, proof |-> Truth(r, tok),
                 old |-> FALSE, sent |-> (c = "pin"), n |-> 1 - last.n]
     /\ UNCHANGED <<tpmUp, front>>
 
@@ -407,7 +415,7 @@ SetPin(peer, u, proof, good, lock) ==
         again == Bug("new pin always tried") \/ tpm + 1 < MaxTries
         done == [q EXCEPT
             !.pin = TRUE, !.fits = TRUE,
-            !.face = kept /\ @, !.turn = kept /\ @,
+            !.face = kept /\ @,
             !.linked = IF q.pending # "none" THEN q.pending ELSE IF kept THEN @ ELSE "none",
             !.pending = "none",
             !.session = IF Bug("ticket renews face") THEN 0 ELSE q.typedAt,
@@ -427,38 +435,52 @@ SetPin(peer, u, proof, good, lock) ==
        THEN SayProof("SetPin", peer, u, Locking(q, lock), "not_permitted", proof, asking, again)
        ELSE SayProof("SetPin", peer, u, Locking(done, lock), "ok", proof, asking, again)
 
+\* All older jobs for this user are retired, including enrollments yet to be saved.
+\* @type: $person => $person;
+Retire(r) == [r EXCEPT !.voided = @ + r.enrolling, !.enrolling = 0, !.stopped = @ + r.looking, !.looking = 0]
+
 TurnOff(peer, u) ==
     LET r == s[u] IN
     IF ~Allowed(peer, u, "self") /\ ~Bug("anyone turns off") THEN Say("TurnOff", peer, u, r, "not_permitted")
-    ELSE Say("TurnOff", peer, u, [r EXCEPT
-        !.pin = FALSE, !.face = FALSE, !.turn = FALSE, !.linked = "none", !.fits = TRUE,
+    ELSE Say("TurnOff", peer, u, [Retire(r) EXCEPT
+        !.pin = FALSE, !.face = FALSE, !.turn = FALSE, !.color = 1, !.linked = "none", !.fits = TRUE,
         !.session = None, !.pending = "none",
         !.ticket = IF Bug("ticket outlives pin") THEN @ ELSE None, !.typedFor = None,
-        !.given = None, !.givenPw = FALSE,
-        !.voided = @ + r.enrolling, !.enrolling = 0], "ok")
+        !.given = None, !.givenPw = FALSE], "ok")
 
 FaceRemove(peer, u) ==
     LET r == s[u] IN
     IF ~Allowed(peer, u, "self") THEN Say("FaceRemove", peer, u, r, "not_permitted")
     ELSE IF ~r.pin THEN Say("FaceRemove", peer, u, r, "not_enrolled")
-    ELSE Say("FaceRemove", peer, u, [r EXCEPT !.face = FALSE], "ok")
+    ELSE Say("FaceRemove", peer, u, [Retire(r) EXCEPT !.face = FALSE], "ok")
 
-\* proof "none": the request held no proof.
-FaceSettings(peer, u, turn, proof, lock) ==
+\* Color preference: 0 skip, 1 normal, 2 required. An edit is -1 unchanged, 0 off, 1 on.
+NewColor(old, required, skip) ==
+    IF required = 1 THEN 2 ELSE IF skip = 1 THEN 0
+    ELSE IF old = 2 /\ required = -1 THEN 2 ELSE IF old = 0 /\ skip = -1 THEN 0 ELSE 1
+
+FaceSettingsEdit(peer, u, changeTurn, required, skip, proof, lock) ==
     LET r == s[u]
-        easier == r.turn /\ ~turn
+        turn == IF changeTurn = -1 THEN r.turn ELSE changeTurn = 1
+        color == NewColor(r.color, required, skip)
+        easier == (r.turn /\ changeTurn = 0) \/ (r.color = 2 /\ required = 0) \/ (r.color # 0 /\ skip = 1)
         p == Prove(u, proof, FALSE, lock)
         allowed == Allowed(peer, u, "self")
+        \* @type: $person => $person;
+        saved(q) == [(IF turn # r.turn \/ color # r.color THEN Retire(q) ELSE q) EXCEPT !.turn = turn, !.color = color]
     IN
     /\ lock = "check" => allowed /\ easier /\ Checks(r, proof, FALSE)
     /\ IF ~allowed THEN Say("FaceSettings", peer, u, r, "not_permitted")
        ELSE IF ~r.pin THEN Say("FaceSettings", peer, u, r, "not_enrolled")
        ELSE IF ~easier \/ Bug("anyone makes it easier")
-            THEN Say("FaceSettings", peer, u, [r EXCEPT !.turn = turn], "ok")
+            THEN Say("FaceSettings", peer, u, saved(r), "ok")
        ELSE IF proof = "none" THEN Say("FaceSettings", peer, u, r, "not_authorized")
        ELSE SayProof("FaceSettings", peer, u,
-            Locking(IF p = "ok" THEN [Proven(r, proof) EXCEPT !.turn = turn] ELSE r, lock), p, proof,
+            Locking(IF p = "ok" THEN saved(Proven(r, proof)) ELSE r, lock), p, proof,
             FALSE, FALSE)
+
+FaceSettings(peer, u, turn, proof, lock) ==
+    FaceSettingsEdit(peer, u, IF turn THEN 1 ELSE 0, -1, -1, proof, lock)
 
 FaceCancel(peer, u) ==
     LET r == s[u] IN
@@ -497,10 +519,10 @@ FinishEnroll(u, old, seen) ==
     /\ IF old THEN r.voided > 0 ELSE r.enrolling > 0
     /\ IF ~seen THEN end(q, "face_not_seen")
        ELSE IF old /\ ~Bug("face outlives pin") THEN end(q, "face_not_seen")
-       ELSE IF r.locked THEN end(q, "not_permitted")
+       ELSE IF r.locked \/ front # u THEN end(q, "not_permitted")
        ELSE IF ~r.pin THEN end(q, "not_enrolled")
        ELSE IF r.session = None THEN end(q, "face_not_established")
-       ELSE end([q EXCEPT !.face = TRUE], "ok")
+       ELSE end([Retire(q) EXCEPT !.face = TRUE], "ok")
 
 \* begin() for a sign-in. `listed`: face is allowed for the PAM service.
 Face(peer, u, listed) ==
@@ -524,16 +546,18 @@ FinishFace(u, old, result) ==
         miss == [q EXCEPT !.misses = IF @ > MaxMisses THEN @ ELSE @ + 1,
                           !.failures = IF free \/ @ > MaxMisses THEN @ ELSE @ + 1,
                           !.forgiven = IF free THEN @ - 1 ELSE @]
+        charged == [q EXCEPT !.failures = @ + 1, !.misses = @ + 1]
         \* @type: ($person, Str) => Bool;
         end(new, ans) == Answer("FinishFace", Root, u, new, ans, "none", old, FALSE, FALSE)
     IN
     /\ IF old THEN r.stopped > 0 ELSE r.looking > 0
     /\ CASE result = "no match" -> end(miss, "face_no_match")
          [] result = "not seen" -> end(q, "face_not_seen")
+         [] result = "compared error" -> end(charged, "face_unavailable")
          [] result = "match" ->
-            IF old /\ ~Bug("typing ignored") THEN end(q, "face_not_seen")
-            ELSE IF r.locked /\ ~Bug("lock ignored") THEN end(q, "not_permitted")
-            ELSE IF ~Recent(r) /\ ~Bug("face ends late") THEN end(q, "face_not_established")
+            IF old /\ ~Bug("typing ignored") THEN end(charged, "face_not_seen")
+            ELSE IF (r.locked /\ ~Bug("lock ignored")) \/ front # u THEN end(charged, "not_permitted")
+            ELSE IF ~Recent(r) /\ ~Bug("face ends late") THEN end(charged, "face_not_established")
             ELSE end([q EXCEPT !.failures = 0, !.misses = 0], "face")
 
 \* The camera takes one more picture for an attempt, unless `halt` in main.rs says to stop.
@@ -630,10 +654,10 @@ Decide ==
     \E u \in Users:
         \/ \E peer \in Askers:
             \/ Status(peer, u)
-            \/ \E tok \in Tokens, polkit \in BOOLEAN: 
-                \E lock \in Moments \ {"seal"}: Real(u, tok) /\ Authenticate(peer, u, tok, polkit, lock)
-            \/ \E tok \in Tokens, polkit \in BOOLEAN, took \in Jumps:
-                Real(u, tok) /\ SlowAuthenticate(peer, u, tok, polkit, took)
+            \/ \E tok \in Tokens, service \in AuthServices:
+                \E lock \in Moments \ {"seal"}: Real(u, tok) /\ Authenticate(peer, u, tok, service, lock)
+            \/ \E tok \in Tokens, service \in AuthServices, took \in Jumps:
+                Real(u, tok) /\ SlowAuthenticate(peer, u, tok, service, took)
             \/ \E before \in Passwords, now \in Passwords, lock \in Moments \ {"seal"}:
                 PasswordChanged(peer, u, before, now, lock)
             \/ Prepare(peer, u)
@@ -645,13 +669,16 @@ Decide ==
             \/ \E proof \in Tokens \union Tickets \union {"none"}, turn \in BOOLEAN,
                   lock \in Moments \ {"seal"}:
                 Real(u, proof) /\ FaceSettings(peer, u, turn, proof, lock)
+            \/ "color" \in World /\ \E proof \in Tokens \union Tickets \union {"none"}, turn, required, skip \in -1..1,
+                  lock \in Moments \ {"seal"}:
+                Real(u, proof) /\ FaceSettingsEdit(peer, u, turn, required, skip, proof, lock)
             \/ FaceCancel(peer, u)
             \/ FaceResume(peer, u)
             \/ \E proof \in Tokens \union Tickets, lock \in Moments \ {"seal"}:
                 Real(u, proof) /\ FaceEnroll(peer, u, proof, lock)
             \/ \E listed \in BOOLEAN: Face(peer, u, listed)
         \/ \E old \in BOOLEAN, seen \in BOOLEAN: FinishEnroll(u, old, seen)
-        \/ \E old \in BOOLEAN, result \in {"match", "no match", "not seen"}: FinishFace(u, old, result)
+        \/ \E old \in BOOLEAN, result \in {"match", "no match", "not seen", "compared error"}: FinishFace(u, old, result)
         \/ \E old \in BOOLEAN: Look(u, old)
 
 Around ==
@@ -683,7 +710,7 @@ Shown ==
     \/ last'.proof \in {"pin", "password"}
     \/ last'.proof = "latest" /\ Was.given # None
 
-Easier == \E u \in Users: s[u].turn /\ ~s'[u].turn /\ s'[u].pin
+Easier == \E u \in Users: ((s[u].turn /\ ~s'[u].turn) \/ s'[u].color < s[u].color) /\ s'[u].pin
 
 P1Step == last'.ans = "ticket" => Was.window # None
 
@@ -724,6 +751,21 @@ P9Step == last'.sent => MaxTries - tpm >= 2
 P16Step ==
     /\ last'.ans = "looks" => front = last'.user
     /\ About("Face", "started") \/ About("FaceEnroll", "started") => front = last'.user
+    /\ last'.ans = "face" \/ About("FinishEnroll", "ok") => front = last'.user
+
+P19Step == last'.op = "SessionAuthenticate" => ~last'.sent /\ last'.ans \notin {"pin", "face"}
+P19_SignIn == [][P19Step]_vars
+
+P20Step ==
+    /\ (About("TurnOff", "ok") \/ About("FaceRemove", "ok") \/ About("FinishEnroll", "ok")
+       \/ (About("FaceSettings", "ok") /\ (Was.turn # Is.turn \/ Was.color # Is.color)))
+       => Is.looking = 0 /\ Is.enrolling = 0
+    /\ About("FinishEnroll", "ok") \/ About("FinishFace", "face") => ~last'.old
+P20_Revocation == [][P20Step]_vars
+
+\* The engine portion of P21. Replacing a PIN does not reset saved face preferences.
+P21Step == About("SetPin", "ok") /\ Was.pin => Is.turn = Was.turn /\ Is.color = Was.color
+P21_Settings == [][P21Step]_vars
 
 \* How many of the failures that the TPM counts are this user's.
 \* @type: Str => Int;

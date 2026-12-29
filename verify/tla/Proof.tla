@@ -25,6 +25,7 @@ Age(a) == a >= None
 \* @type: $person => Bool;
 Good(r) ==
     /\ r.pw \in Passwords
+    /\ r.color \in 0..2
     /\ r.linked \in Passwords \union {"none"} /\ r.pending \in Passwords \union {"none"}
     /\ Age(r.session) /\ Age(r.typedAt) /\ Age(r.typing) /\ Age(r.prepared) /\ Age(r.typedFor)
     /\ Age(r.ticket) /\ Age(r.window) /\ Age(r.given) /\ Age(r.report)
@@ -71,17 +72,17 @@ AnyInit ==
 Shipped ==
     /\ Users = {"ann", "bob"} /\ Askers = {"ann", "bob", "root"}
     /\ Fetch = 10 /\ Prepared = 120 /\ Lifetime = 300 /\ Quiet = 4 /\ Reauth = 259200
-    /\ MaxMisses = 5 /\ MaxTries \in Int /\ MaxTries >= 1 /\ MaxEnrolls \in Int
+    /\ MaxMisses = 5 /\ MaxTries \in Int /\ MaxTries >= 0 /\ MaxEnrolls \in Int
     /\ Interval = 1000 /\ Jumps = {1} /\ MaybePaused \in SUBSET {"ann", "bob"}
-    /\ World = {"passwords", "locks", "seat", "suspend", "tpm", "boot", "slow", "tries"}
+    /\ World = {"passwords", "locks", "seat", "suspend", "tpm", "boot", "slow", "tries", "color"}
     /\ Bugs = {}
 
 AnyTime == \E d \in Int:
     /\ d >= 1
     /\ \/ Tick(d)
        \/ Sleep(d)
-       \/ \E u \in Users, tok \in Tokens, polkit \in BOOLEAN:
-            Real(u, tok) /\ SlowAuthenticate(Root, u, tok, polkit, d)
+       \/ \E u \in Users, tok \in Tokens, service \in AuthServices:
+            Real(u, tok) /\ SlowAuthenticate(Root, u, tok, service, d)
 \* The TPM counter may become anything.
 AnyTpm == \E n \in Int: n >= 0 /\ OthersUseTpm(n)
 AnyNext == Decide \/ Around \/ AnyTime \/ AnyTpm
@@ -89,5 +90,6 @@ AnyNext == Decide \/ Around \/ AnyTime \/ AnyTpm
 \* Must fail, or nothing was replaced: someone is paused although the TPM has tries left.
 NeverPaused == last'.ans = "pin_throttled" => tpm + 1 >= MaxTries
 
-Safe == P1Step /\ P2Step /\ P3Step /\ P4Step /\ P5Step /\ P6Step /\ P7Step /\ P9Step /\ P16Step
+Safe == P1Step /\ P2Step /\ P3Step /\ P4Step /\ P5Step /\ P6Step /\ P7Step /\ P9Step /\ P16Step /\ P19Step
+        /\ P20Step /\ P21Step
 =============================================================================

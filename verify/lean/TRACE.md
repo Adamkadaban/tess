@@ -4,8 +4,8 @@
 .lake/build/bin/tracecheck [--old] [--without SWITCH]... FILE...
 ```
 
-It prints `allowed` or the first line that the model does not allow, and ends with 0 or 1. `--old` compares with the code at
-the base commit, and `--without` leaves out one fix. The switches are the first twelve fields of `Code` in `Tess/Model.lean`.
+It prints `allowed` or the first line that the model does not allow, and ends with 0 or 1. `--old` reintroduces the
+historical decisions in `Code.old`. `--without` leaves out one of those fixes.
 
 A log has one JSON object per line, in the order in which things happened. **Write the lines for requests and answers while
 holding the engine lock**, or two of them can be in the wrong order. Never log real secrets: use this only with made-up
@@ -24,9 +24,12 @@ users.
 | `users.*.pin` | the PIN that is set up | none |
 | `users.*.face`, `.always_turn` | a face is set up, and always needs a head turn | `false` |
 | `users.*.password_known` | the password opens the user's key | `true` |
-| `tpm` | wrong tries so far, and how many lock the TPM (0: never) | 0 and 32 |
+| `tpm.fails`, `.max` | wrong tries so far and the limit (zero refuses every try) | 0 and 32 |
+| `tpm.interval_ms` | awake time to forget one wrong PIN; zero means no timed recovery | 1000000 |
 | `seat` | whose session is in front | nobody |
 | `services` | the ones in `face.toml` | `gdm-tess-face` |
+| `mock_camera` | allows test-only service names; hardware allows only `gdm-tess-face` | `false` |
+| `reauth_after_secs` | a limit above 259200 disables face; zero disables face sign-in | 259200 |
 
 ## What happens around tessd
 
@@ -65,3 +68,9 @@ one more answer, and the real one after `finish_face`:
 - If saving the key for the password fails, tessd only writes that to its own log. The checker takes it as saved.
 - The fields of a `status` answer are not compared.
 - `state_unreadable` is not in the model, so it is not allowed.
+
+For the Rust fake, `from_engine.py` carries the actual PAM service, time spent checking, original job ID, and camera
+result into the log. A `job` line checks the still-open request, its owner, kind and cancellation state. A camera answer
+with `seen` must use that observation, not whichever observation could explain the answer. `observe` compares the
+global counter and each user's enrollment, turn setting, wrong PIN count, face failures and live/retired jobs.
+An observation filters possible states. It never assigns any of these fields. Fake TPM recovery uses the awake clock.

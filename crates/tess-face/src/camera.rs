@@ -16,12 +16,31 @@ pub trait FrameStream {
     fn time(&self) -> Duration;
 
     /// The next frame, or `None` when the source has nothing more before `deadline`.
-    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Gray>>;
+    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Gray>> {
+        self.read_while(deadline, &|| true)
+    }
+
+    fn read_while(&mut self, deadline: Instant, keep: &dyn Fn() -> bool) -> Result<Option<Gray>>;
 }
 
 /// Pictures from the camera's ordinary color sensor.
 pub trait ColorStream {
-    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Rgb>>;
+    fn camera(&self) -> &CameraId;
+    fn read_while(&mut self, deadline: Instant, keep: &dyn Fn() -> bool) -> Result<Option<Rgb>>;
+}
+
+/// Maximum wait for the next cancellation check when a camera produces no frames.
+pub(crate) const READ_SLICE: Duration = Duration::from_millis(50);
+
+pub(crate) fn paired_color(
+    camera: &mut dyn Camera,
+    like: &CameraId,
+) -> Result<Option<Box<dyn ColorStream>>> {
+    let stream = camera.color(like)?;
+    if stream.as_ref().is_some_and(|s| s.camera() != like) {
+        return Err(Error::Template("the color camera changed".into()));
+    }
+    Ok(stream)
 }
 
 pub trait Camera: Send {
@@ -97,13 +116,32 @@ struct MockColor {
     interval: Option<Duration>,
 }
 
+fn ready_at(due: Instant, deadline: Instant, keep: &dyn Fn() -> bool) -> bool {
+    while keep() {
+        let now = Instant::now();
+        if now >= deadline || due > deadline {
+            return false;
+        }
+        if now >= due {
+            return true;
+        }
+        std::thread::sleep((due - now).min(READ_SLICE));
+    }
+    false
+}
+
 impl ColorStream for MockColor {
-    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Rgb>> {
-        if let Some(wait) = self.interval {
-            if Instant::now() + wait > deadline {
-                return Ok(None);
-            }
-            std::thread::sleep(wait);
+    fn camera(&self) -> &CameraId {
+        &CameraId::Mock
+    }
+
+    fn read_while(&mut self, deadline: Instant, keep: &dyn Fn() -> bool) -> Result<Option<Rgb>> {
+        if !ready_at(
+            Instant::now() + self.interval.unwrap_or_default(),
+            deadline,
+            keep,
+        ) {
+            return Ok(None);
         }
         self.frames.next().map(|p| Rgb::read_ppm(&p)).transpose()
     }
@@ -128,17 +166,11 @@ impl FrameStream for MockStream {
         &CameraId::Mock
     }
 
-    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Gray>> {
-        if let Some(iv) = self.interval {
-            if self.next_due > deadline {
-                return Ok(None);
-            }
-            let now = Instant::now();
-            if self.next_due > now {
-                std::thread::sleep(self.next_due - now);
-            }
-            self.next_due += iv;
+    fn read_while(&mut self, deadline: Instant, keep: &dyn Fn() -> bool) -> Result<Option<Gray>> {
+        if !ready_at(self.next_due, deadline, keep) {
+            return Ok(None);
         }
+        self.next_due += self.interval.unwrap_or_default();
         match self.frames.next() {
             Some(p) => {
                 self.played += 1;
@@ -146,5 +178,51 @@ impl FrameStream for MockStream {
             }
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Sensor(CameraId);
+
+    impl ColorStream for Sensor {
+        fn camera(&self) -> &CameraId {
+            &self.0
+        }
+        fn read_while(&mut self, _: Instant, _: &dyn Fn() -> bool) -> Result<Option<Rgb>> {
+            panic!("must check the opened sensor before reading it")
+        }
+    }
+
+    impl Camera for Sensor {
+        fn stream(&mut self) -> Result<Box<dyn FrameStream>> {
+            unreachable!()
+        }
+        fn color(&mut self, _: &CameraId) -> Result<Option<Box<dyn ColorStream>>> {
+            Ok(Some(Box::new(Sensor(self.0.clone()))))
+        }
+    }
+
+    #[test]
+    fn the_open_color_sensor_must_belong_to_the_infrared_camera() {
+        let usb = |unit: &str| CameraId::Usb {
+            vendor: "046d".into(),
+            product: "085e".into(),
+            unit: unit.into(),
+        };
+        let ir = usb("serial A");
+        assert!(matches!(
+            paired_color(&mut Sensor(usb("serial B")), &ir),
+            Err(Error::Template(_))
+        ));
+        assert_eq!(
+            paired_color(&mut Sensor(ir.clone()), &ir)
+                .unwrap()
+                .unwrap()
+                .camera(),
+            &ir
+        );
     }
 }

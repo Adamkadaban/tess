@@ -1,5 +1,6 @@
 import Lean
 import Tess.Examples
+import Tess.Sharing
 
 /-! Run with `lake env lean Axioms.lean`. Fails if anything in `Tess` rests on more than Lean's own three axioms. -/
 
@@ -28,3 +29,8 @@ run_cmd
 #print axioms Tess.p9
 #print axioms Tess.honest
 #print axioms Tess.one_user
+#print axioms Tess.current_at_completion
+#print axioms Tess.background_no_pin
+#print axioms Tess.edit_requires_proof
+#print axioms Tess.replacement_keeps_prefs
+#print axioms Tess.shared_charge_bound

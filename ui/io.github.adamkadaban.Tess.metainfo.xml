@@ -32,6 +32,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.8.0" date="2026-12-29">
+      <description>
+        <p>Updating keeps your face settings. Removing a face stops checks that started earlier.</p>
+      </description>
+    </release>
     <release version="0.7.1" date="2026-12-25">
       <description>
         <p>The lock screen starts with what you unlocked with last.</p>

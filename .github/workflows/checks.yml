@@ -1,0 +1,86 @@
+name: Check the code and proofs
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rust:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -qy libtss2-dev libpam0g-dev libcrypt-dev clang llvm
+      - run: python3 verify/version.py && python3 -m unittest discover -s tests -p 'test_*.py'
+      - run: cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: |
+          python3 verify/abi.py . target/abi "$(rustc -vV | sed -n 's/^host: //p')" /usr/include
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo audit.tgz --retry 3 https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz
+          echo 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  audit.tgz' | sha256sum -c -
+          mkdir audit
+          tar -xzf audit.tgz -C audit
+          "$(find audit -type f -name cargo-audit)" audit --file "$GITHUB_WORKSPACE/Cargo.lock"
+          python3 "$GITHUB_WORKSPACE/verify/materials.py" > materials.cdx.json
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qy elan openjdk-21-jre-headless libtss2-dev libpam0g-dev libcrypt-dev
+          echo "/usr/lib/jvm/java-21-openjdk-amd64/bin" >>"$GITHUB_PATH"
+      - name: Install the trace checker dependencies
+        run: |
+          mkdir -p "$RUNNER_TEMP/tla"
+          cd "$RUNNER_TEMP/tla"
+          echo "TLA=$RUNNER_TEMP/tla" >>"$GITHUB_ENV"
+          curl -fsSLO --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          curl -fsSLO --retry 3 https://github.com/tlaplus/CommunityModules/releases/download/202612160103/CommunityModules-deps.jar
+          sha256sum -c <<'SUMS'
+          660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  tla2tools.jar
+          60d010f11a2711cd9848d52add7cee0493e235e6b67f00b078c594626cf48eb8  CommunityModules-deps.jar
+          SUMS
+      - run: verify/lean/run.sh && verify/tla/run.sh replay
+  refinement:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -qy elan libtss2-dev libpam0g-dev libcrypt-dev
+      - run: cargo install --locked cargo-hax --version 0.5.1
+      - run: verify/refinement/run.sh
+  lockscreen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qy python3-venv python3-z3
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/solver"
+          PATH="$RUNNER_TEMP/solver/bin:$PATH" verify/lockscreen.sh

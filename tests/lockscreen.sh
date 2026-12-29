@@ -3,7 +3,8 @@
 # Run on a test VM with a desktop (gdm3, gnome-shell, python3-evdev, ffmpeg), after deploy/install.sh.
 #   tests/lockscreen.sh SCENES_DIR MODELS_DIR
 #
-# SCENES_DIR holds sessions with a color sensor, made with tools/mockir/{flash,color}.py: enroll, me and
+# SCENES_DIR holds sessions with a color sensor, made with tools/mockir/{flash,color}.py, all but enroll with
+# color.py --enrolled SCENES_DIR/enroll: enroll, me and
 # me_still (the same person, turning their head or not), me_dark and me_dark_still (the same without
 # light), other (someone else), gray_print_still (the same person in infrared, but gray in color),
 # someone_in_color (the same person in infrared, turning their head, but someone else in color).
@@ -41,6 +42,8 @@ lock() {
 }
 pin_unlock() { locked || return 0; desk key esc; sleep 1; desk type "$PIN"; unlocks_within 8; }
 since() { sudo journalctl -u tessd --since "@$1" --no-pager; }
+# How often tessd logged this since then. A screen that stays locked shows nothing if nobody asked tessd.
+logged() { [[ "$(since "$1" | grep -c "$2")" -ge "$3" ]]; }
 # At the greeter with one user in the list, Enter picks that user.
 greet() {
   for _ in 1 2 3; do
@@ -93,8 +96,10 @@ check "and opens the keyring" keyring_unlocked
 check "face was not tried at the greeter" bash -c "! sudo journalctl -u tessd --since @$T --no-pager | grep -q 'op=face '"
 shot signed-in
 
-say "without the color check, as it comes"
-check "it is skipped" status_has '"face_skip_color": true'
+say "skipping the default color check needs approval"
+check "color is checked on a new setup" status_has '"face_skip_color": false'
+check "the user can opt out with the PIN" bash -c "echo $PIN | sudo -u $U tessctl --stdin face skip-color true >/dev/null"
+check "the approved choice is stored" status_has '"face_skip_color": true'
 cam me_dark_still; lock; desk key space; T=$(date +%s%3N)
 check "looking is enough in the dark too" unlocks_within 8
 echo "unlocked after $(( $(date +%s%3N) - T )) ms"
@@ -136,10 +141,12 @@ check "three digits are not enough" locked
 desk type 9
 check "the last digit unlocks" unlocks_within 4
 
-lock; desk key space; sleep 1; desk type 1111; sleep 2.5; shot wrong-pin
+lock; desk key space; sleep 1; T=$(date +%s); desk type 1111; sleep 2.5; shot wrong-pin
 check "a wrong PIN stays locked" locked
+check "because tessd refused it" logged "$T" "op=authenticate -> denied (WrongCredential)" 1
 desk type "$PIN"
 check "the right one works right after it" unlocks_within 5
+check "because tessd took it" logged "$T" "op=authenticate -> authenticated via Pin" 1
 
 say "a password that starts with digits"
 echo "$U:2024-Winter" | sudo chpasswd
@@ -156,8 +163,10 @@ desk key backspace backspace left; sleep 1; desk type "$PIN"
 check "the PIN can be chosen with an arrow key" unlocks_within 5
 
 say "too many wrong PINs"
+da_clear; before="$(da_counter)"
 lock; desk key space; sleep 1; desk type 1111; sleep 3; desk type 2222; sleep 3; shot too-many-pins
 da_max="$(da_counter)"; desk type "$PIN"
+check "both wrong PINs were counted" test "$da_max" -eq "$((before + 2))"
 check "the PIN is off" stays_locked 3
 check "and was not tried" test "$(da_counter)" -eq "$da_max"
 desk key ctrl+a; desk type "$PW"$'\n'
@@ -167,8 +176,9 @@ lock; desk key space; sleep 1; desk type "$PIN"
 check "with tries left again, digits go to the PIN as before" unlocks_within 5
 
 say "three wrong PINs, with Escape before the answer"
-lock; desk key space; sleep 1
+lock; T=$(date +%s); desk key space; sleep 1
 for wrong in 1111 2222 3333; do desk type "$wrong"; sleep 1; desk key esc; sleep 4; da_clear; done
+check "tessd refused each" logged "$T" "op=authenticate -> denied (WrongCredential)" 3
 desk key space; sleep 1; desk type "$PIN"; sleep 1; shot press-enter
 check "the PIN now waits for Enter" stays_locked 3
 desk key enter
@@ -177,8 +187,9 @@ da_clear; lock; desk key space; sleep 1; desk type "$PIN"
 check "after that it needs no Enter again" unlocks_within 5
 
 say "asking the camera to look again"
-cam other; lock; desk key space; sleep 22; shot not-recognized
+cam other; lock; T=$(date +%s); desk key space; sleep 22; shot not-recognized
 check "it gave up" locked
+check "after looking" logged "$T" "op=face -> denied (FaceNoMatch)" 1
 cam me_still; desk key enter
 check "Enter makes it look again" unlocks_within 8
 
@@ -217,8 +228,9 @@ shot print
 pin_unlock
 
 sleep 20
-cam someone_in_color; lock; desk key space
+cam someone_in_color; lock; T=$(date +%s); desk key space
 check "someone else in color stays locked out, even with a head turn" stays_locked 9
+check "because tessd did not recognize them" logged "$T" "op=face -> denied (FaceNoMatch)" 1
 pin_unlock
 
 say "always ask for a head turn"
@@ -239,8 +251,9 @@ lock; desk key space; sleep 12; shot too-dark
 check "now it is not" stays_locked 14
 desk key enter
 check "not after trying again either" stays_locked 26
-cam me_still; desk key enter
-check "that did not use up the tries, so face unlocks in the light" unlocks_within 12
+pin_unlock
+cam me_still; lock; desk key space
+check "after typing, face unlocks in the light" unlocks_within 12
 check "switching it off needs the PIN" not bash -c "echo 5555 | sudo -u $U tessctl --stdin face color-only false >/dev/null 2>&1"
 da_clear
 check "and works with it" bash -c "echo $PIN | sudo -u $U tessctl --stdin face color-only false >/dev/null"

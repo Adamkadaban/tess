@@ -59,7 +59,10 @@ impl Place {
     /// does not fit.
     pub fn distance(&self, infrared: &Detection, color: &Detection) -> Option<f32> {
         let expected = infrared.width() * self.scale;
-        if !(0.7..=1.4).contains(&(color.width() / expected.max(1.0))) {
+        if !expected.is_finite()
+            || expected <= 0.0
+            || !(0.7..=1.4).contains(&(color.width() / expected.max(1.0)))
+        {
             return None;
         }
         let (i, c) = (centre(infrared), centre(color));
@@ -67,7 +70,8 @@ impl Place {
             i.0 * self.scale + self.offset.0,
             i.1 * self.scale + self.offset.1,
         );
-        Some((c.0 - x).hypot(c.1 - y) / expected)
+        let distance = (c.0 - x).hypot(c.1 - y) / expected;
+        distance.is_finite().then_some(distance)
     }
 
     /// The face that is where `infrared` was, if any. Not simply the largest: a big color photo held
@@ -217,19 +221,22 @@ pub fn score(
     for (((id, gallery), (model, e)), (mean, spread)) in
         template.galleries.iter().zip(seen).zip(strangers)
     {
-        if id != model {
+        if id != model || !mean.is_finite() || !spread.is_finite() || *spread <= 0.0 {
             return None;
         }
         sum += (best_similarity(e, gallery) - mean) / spread;
     }
-    Some(sum / seen.len() as f32)
+    let score = sum / seen.len() as f32;
+    score.is_finite().then_some(score)
 }
 
 /// Whether two sets of embeddings show one person, for collecting enrollment views.
 pub fn same_person(a: &[(String, Vec<f32>)], b: &[(String, Vec<f32>)]) -> bool {
-    a.iter()
-        .zip(b)
-        .all(|((_, a), (_, b))| cosine(a, b) > crate::pipeline::SAME_PERSON)
+    !a.is_empty()
+        && a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((id, a), (other, b))| id == other && cosine(a, b) > crate::pipeline::SAME_PERSON)
 }
 
 pub fn brightness(aligned: &Rgb) -> f32 {
@@ -317,5 +324,24 @@ mod tests {
                 .find(&infrared, vec![at(332.0, 240.0, 220.0)])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn an_invalid_color_comparison_is_never_convincing() {
+        let template = ColorTemplate {
+            place: Place::learn(&at(5.0, 5.0, 3.0), &at(5.0, 5.0, 3.0)),
+            galleries: vec![("color".into(), vec![vec![1.0]])],
+        };
+        let score_with =
+            |e, spread| score(&template, &[("color".into(), vec![e])], &[(0.0, spread)]);
+        assert_eq!(score_with(1.0, 0.25), Some(4.0));
+        for (value, spread) in [
+            (f32::INFINITY, 1.0),
+            (f32::NAN, 1.0),
+            (1.0, f32::from_bits(1)),
+            (1.0, 0.0),
+        ] {
+            assert_eq!(score_with(value, spread), None);
+        }
     }
 }

@@ -124,11 +124,12 @@ say "the lock screen's own face service says no whenever tessd does not say yes"
 sudo sed -i 's|^services = .*|services = ["'$SERVICE'", "gdm-tess-face"]|' /etc/tess/face.toml
 sudo systemctl restart tessd; wait_face
 face_service() { sudo timeout 30 pamtester gdm-tess-face "$1" authenticate </dev/null >/dev/null 2>&1; }
-check "not before the PIN" not face_service "$U"
+check "not before the PIN" not with_face_control face_service "$U"
 check "PIN sign-in" pam_login "$PIN"
-check "yes after it" face_service "$U"
-check "not for an unknown user" not face_service nobody-here
-check "not for someone without tess" not face_service daemon
+check "not without the lock screen" not face_service "$U"
+check "yes after it" with_face_control face_service "$U"
+check "not for an unknown user" not with_face_control face_service nobody-here
+check "not for someone without tess" not with_face_control face_service daemon
 sudo systemctl stop tessd
 check "not without tessd" not face_service "$U"
 sudo systemctl start tessd; wait_face; pam_login "$PIN"

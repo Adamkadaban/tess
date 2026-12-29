@@ -14,5 +14,6 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
+libc.workspace = true
 tess-proto.workspace = true
 zeroize.workspace = true

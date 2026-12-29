@@ -38,9 +38,16 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub fn load_config(path: &std::path::Path) -> Result<FaceConfig> {
+    load_config_with_digest(path).map(|(config, _)| config)
+}
+
+pub fn load_config_with_digest(path: &std::path::Path) -> Result<(FaceConfig, String)> {
+    use sha2::{Digest, Sha256};
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
-    toml::from_str(&text).map_err(|e| Error::Config(e.to_string()))
+    let config: FaceConfig = toml::from_str(&text).map_err(|e| Error::Config(e.to_string()))?;
+    config.validate()?;
+    Ok((config, format!("{:x}", Sha256::digest(text.as_bytes()))))
 }
 
 pub fn open_camera(cfg: &FaceConfig) -> Result<Box<dyn Camera>> {

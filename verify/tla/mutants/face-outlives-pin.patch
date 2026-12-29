@@ -1,10 +1,14 @@
 --- a/crates/tessd/src/engine.rs
 +++ b/crates/tessd/src/engine.rs
-@@ -465,7 +465,4 @@ impl Engine {
-                 self.tickets.revoke(uid);
-                 self.typed_for_polkit.remove(&uid);
--                for cancelled in self.enrolling.get(&uid).into_iter().flatten() {
--                    cancelled.store(true, Ordering::Relaxed);
--                }
-                 Ok(Response::Ok)
-             }
+@@ -523,5 +523,11 @@ impl Engine {
+             Request::TurnOff { user } => {
+                 let uid = self.authorize(peer, &user, Access::SelfOrRoot)?;
++                #[cfg(test)]
++                let pending = self.enrolling.remove(&uid);
+                 self.revoke_face(uid);
++                #[cfg(test)]
++                if let Some(pending) = pending {
++                    self.enrolling.insert(uid, pending);
++                }
+                 self.established.remove(&uid);
+                 self.passwords.remove(&uid);

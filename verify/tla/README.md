@@ -6,6 +6,8 @@ with the real engine step by step.
 ```sh
 ./run.sh                        # everything, about an hour and a half
 ./run.sh model claims           # only some parts: model claims mistakes proof code
+./run.sh replay                 # only fresh fake Rust traces: 3 seeds, both models, negative controls
+./run.sh replay-traces /absolute/path/to/seeds  # recheck previously generated complete traces
 ONLY="last try" ./run.sh code   # one mistake of mutants.txt
 ```
 
@@ -25,11 +27,16 @@ It needs Java 21, Rust, and in `~/tla` (or `$TLA`): `tla2tools.jar` and `Communi
 
 The link to the code is `crates/tessd/src/engine/conformance.rs`. It drives the real `Engine`, with a made-up TPM, accounts,
 seat and clocks behind the trait in `system.rs`. After each random step it checks the properties by itself. `run.sh code`
-then lets TLC check that the model gives the same answer and the same state.
+requires both TLC and Lean to accept all three 40,000-step traces. It rejects missing or truncated seeds. Each checker
+must also refuse a changed observation. `replay` runs the same gate without the other daemon tests and code mutants.
+Put `lake` for the pinned Lean version on `PATH` for these commands. `WORKERS=1` limits TLC to one worker.
+The historical Rust controls must match the current source context exactly. The runner does not drop context lines
+to make a patch fit a different request.
 
 ## What was checked
 
-- **Proof.** P1 to P9 and P16 hold in the model after any number of steps, with the real limits (10 s, 120 s, 300 s, 4 s,
+- **Proof.** The induction checks P1 to P9, P16, PIN decisions for P19, retirement at completion (P20), and the
+  preservation of preferences when replacing a PIN (part of P21), with the real limits (10 s, 120 s, 300 s, 4 s,
   72 h, 5 attempts), any jumps in time, any number of attempts at once and any number of TPM tries, for two users.
 - **All states.** TLC goes through every state for one user with short times, two users for 7 steps, and P17 with 5, 6 and 7
   tries. P17 has no proof for more tries than that.
@@ -79,15 +86,19 @@ A person should check these.
 ## What is assumed
 
 - **TPM**: gives out the key only for the right PIN, a wrong one costs a try and a right one none, and it forgets one failure
-  per interval, counted from the last. `max_auth_fail` 0 means no limit.
+  per interval, counted from the last. `max_auth_fail` zero permits no try.
 - **Reading the counter and trying the PIN is one step.** Another program could fail in between and leave only one try. The TPM
   has no way to do both at once.
 - **The account is checked again right before the answer or saving.** Root can lock it in the moment after that.
 - **PAM and root** are honest: `polkit-1` means the desktop's window.
-- **Files** change only through `tessd`, and saving works. A name keeps its user ID while `tessd` runs. What `tessd` remembers
-  belongs to the ID alone.
-- **Settings**: `reauth_after_secs` is at most 72 hours. `tessd` does not refuse more, which would break P6.
+- **Files** change only through `tessd`, and saving works. A model user is a stable identity. Account renaming and
+  reassignment are checked separately in Rust.
+- **Settings**: this TLA configuration uses the shipped age limit. Configuration loading and refusal of longer
+  lifetimes are checked separately. Induction includes edits to turn, required color and skipped color. Face service
+  names in fake traces are checked against the fake policy, which lists only `gdm-tess-face`.
 - **The camera** stops when `halt` says so, which is asked between pictures. `main.rs`, with its threads and socket, is not
   driven by the test, and neither are the PAM module and the lock screen. A request that they lose never arrives in the model.
+- `FaceControl` belongs to the transport. The model and the Rust engine trace start after transport admission; neither
+  proves that a control socket belongs to the right prompt.
 - `Status` changes nothing, and only that it is answered is compared.
 - In tests, Argon2 uses less memory, so that they are fast.

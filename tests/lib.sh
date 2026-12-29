@@ -1,4 +1,8 @@
 # Shared helpers for tess acceptance tests. Sourced; runs on the test VM only.
+if [[ ${TESS_TEST_VM:-} != yes ]] || ! systemd-detect-virt --vm --quiet; then
+  echo 'Run on the disposable test VM with TESS_TEST_VM=yes.' >&2
+  exit 2
+fi
 
 U=tesse2e
 PW='Correct-Horse-9'
@@ -41,8 +45,8 @@ wait_face() {
   return 1
 }
 
-stop_keyring() { sudo pkill -u "$U" -f gnome-keyring-daemon 2>/dev/null; sleep 0.5; }
-wait_keyring() { for _ in $(seq 50); do [[ -S "$RUN/keyring/control" ]] && break; sleep 0.1; done; sleep 0.5; }
+stop_keyring() { sudo pkill -u "$U" -f gnome-keyring-daemon 2>/dev/null || [[ $? -eq 1 ]]; sleep 0.5; }
+wait_keyring() { for _ in $(seq 50); do sudo test -S "$RUN/keyring/control" && break; sleep 0.1; done; sleep 0.5; }
 start_keyring_locked() {
   stop_keyring
   as_user setsid gnome-keyring-daemon --foreground --components=secrets </dev/null >/dev/null 2>&1 &
@@ -73,6 +77,24 @@ items_readable() {
 }
 
 pam_login() { printf '%s\n' "$@" | sudo env XDG_RUNTIME_DIR="$RUN" timeout 40 pamtester "$SERVICE" "$U" authenticate open_session >/dev/null 2>&1; }
+# Stand in for the lock screen while a direct GDM PAM test runs. EOF retires the socket.
+with_face_control() (
+  coproc CONTROL { as_user timeout 40 python3 -uc '
+import json, pwd, os, socket, sys
+with socket.socket(socket.AF_UNIX) as s:
+    s.connect("/run/tess/tessd.sock")
+    s.sendall((json.dumps(dict(op="face_control", user=pwd.getpwuid(os.getuid()).pw_name)) + "\n").encode())
+    if json.loads(s.makefile().readline())["result"] != "ok":
+        sys.exit(1)
+    print("ready")
+    sys.stdin.read()'; }
+  local fd=${CONTROL[1]} pid=$CONTROL_PID ack
+  if read -r ack <&"${CONTROL[0]}" && [[ "$ack" == ready ]]; then "$@"; else false; fi
+  local status=$?
+  exec {fd}>&-
+  wait "$pid"
+  return "$status"
+)
 # Real passwd in the user's session (under a pty), so pam_unix collects the old password like a person would.
 user_passwd() {
   { sleep 1; printf '%s\n' "$1"; sleep 1; printf '%s\n' "$2"; sleep 1; printf '%s\n' "$2"; sleep 2; } \
@@ -90,9 +112,15 @@ print(s.makefile().readline())' "$2"
 
 setup() {
   say "setup"
-  sudo pkill -u "$U" 2>/dev/null; sleep 0.5
-  id "$U" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$U"
-  RUN="/run/user/$(id -u "$U")"
+  if id "$U" >/dev/null 2>&1; then
+    sudo pkill -u "$U" 2>/dev/null || [[ $? -eq 1 ]]
+    sleep 0.5
+  else
+    sudo useradd -m -s /bin/bash "$U" || return 1
+  fi
+  local uid
+  uid=$(id -u "$U") && [[ "$uid" -ge 1000 && "$U" == tesse2e ]] || return 1
+  RUN="/run/user/$uid"
   trap leave_seat EXIT
   take_seat
   echo "$U:$PW" | sudo chpasswd
@@ -101,9 +129,11 @@ setup() {
   sudo systemctl start tessd
   sudo tpm2_pcrreset 16
   da_clear
-  sudo rm -rf "$RUN" "/home/$U/.local/share/keyrings"
-  sudo install -d -o "$U" -m 0700 "$RUN"
-  as_user dbus-daemon --session --fork --address="unix:path=$RUN/bus" >/dev/null
+  sudo rm -rf "/home/$U/.local/share/keyrings"
+  sudo loginctl enable-linger "$U" || return 1
+  sudo systemctl restart "user@$uid.service" || return 1
+  for _ in $(seq 30); do sudo test -S "$RUN/bus" && break; sleep 1; done
+  sudo test -S "$RUN/bus" || return 1
   sudo tee /etc/pam.d/$SERVICE >/dev/null <<'PAMEOF'
 @include common-auth
 auth optional pam_gnome_keyring.so

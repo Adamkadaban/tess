@@ -5,6 +5,7 @@
 //! `PAM_IGNORE` (or `PAM_AUTH_ERR` for a definitively wrong credential) so `pam_unix` still runs.
 
 #![deny(unsafe_code)]
+#![cfg_attr(kani, recursion_limit = "256")]
 
 mod decide;
 mod ffi;
@@ -62,13 +63,20 @@ impl Options {
 }
 
 /// Try face. Returns the PAM result for a service that offers nothing else.
-fn face(pam: &Pam, opts: &Options, user: &str, status: &Status, silent: bool) -> c_int {
+fn face(
+    pam: &Pam,
+    opts: &Options,
+    user: &str,
+    service: &str,
+    status: &Status,
+    silent: bool,
+) -> c_int {
     let tell = |text: &str| {
         if !silent {
             pam.info(text);
         }
     };
-    let Some(service) = pam.service().filter(|_| status.face_ready) else {
+    if !status.face_ready {
         if opts.face_only && status.face_enrolled {
             tell(
                 status
@@ -78,10 +86,10 @@ fn face(pam: &Pam, opts: &Options, user: &str, status: &Status, silent: bool) ->
             );
         }
         return PAM_AUTHINFO_UNAVAIL;
-    };
+    }
     let request = Request::Face {
         user: user.into(),
-        service,
+        service: service.into(),
     };
     let answer = call_with(
         &opts.socket,
@@ -107,10 +115,10 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
     };
     // A TPM PIN proves presence at this machine; it is not offered to remote logins. Those through a
     // tunnel come from this computer.
-    if pam.service().as_deref() == Some("sshd")
-        || pam
-            .rhost()
-            .is_some_and(|h| h != "localhost" && h != "::1" && h != "127.0.0.1")
+    let (Some(service), Ok(host)) = (pam.service(), pam.rhost()) else {
+        return skip;
+    };
+    if service == "sshd" || host.is_some_and(|h| h != "localhost" && h != "::1" && h != "127.0.0.1")
     {
         return skip;
     }
@@ -118,7 +126,7 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
         &opts.socket,
         &Request::Status {
             user: user.clone(),
-            service: pam.service(),
+            service: Some(service.clone()),
         },
         opts.status_timeout,
     );
@@ -127,7 +135,7 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
     };
 
     if opts.face || opts.face_only {
-        let result = face(pam, opts, &user, &status, silent);
+        let result = face(pam, opts, &user, &service, &status, silent);
         if let Some(result) = decide::after_face(opts.face_only, result) {
             return result;
         }
@@ -141,18 +149,43 @@ fn authenticate(pam: &Pam, opts: &Options, silent: bool) -> c_int {
     } else {
         "Password: "
     };
-    let Some(token) = pam.get_authtok(prompt) else {
-        return PAM_IGNORE;
+    let token = match pam.cached_candidate() {
+        Ok(Some(token)) if !token.is_empty() => {
+            // It was supplied by a previous module. Don't use it as a Tess credential unless we can detach it.
+            if !pam.clear_authtok() {
+                return PAM_IGNORE;
+            }
+            token
+        }
+        Ok(_) => match pam.prompt_secret(prompt) {
+            Some(token) => token,
+            None => return PAM_IGNORE,
+        },
+        Err(()) => return PAM_IGNORE,
     };
     let request = Request::Authenticate {
         user,
         token,
-        service: pam.service(),
+        service: Some(service),
     };
     let answer = call_at(&opts.socket, &request, opts.auth_timeout);
     let typed = decide::typed(&answer);
     if typed.forget {
-        pam.clear_authtok();
+        return typed.result;
+    }
+    let Request::Authenticate { token, .. } = &request else {
+        unreachable!()
+    };
+    // pam_unix judges what tessd refused. Without it, pam_unix would ask again, and the next PIN would go there.
+    // If tessd gave no verdict, digits may be the PIN and stay here. Anything else is still good for pam_unix.
+    if matches!(typed.result, ffi::PAM_SUCCESS | ffi::PAM_AUTH_ERR)
+        || !(4..=16).contains(&token.len())
+        || !token.bytes().all(|b| b.is_ascii_digit())
+    {
+        let stored = pam.remember_password(token);
+        if !stored && typed.result == ffi::PAM_SUCCESS {
+            return PAM_IGNORE;
+        }
     }
     if let Some(message) = typed.unavailable.filter(|_| !silent) {
         pam.error(&format!("TPM unlock unavailable: {message}"));
@@ -428,6 +461,122 @@ mod tests {
             let (result, _) = module("far", pam_sm_authenticate, 0, &pam, "", yes.clone());
             assert_eq!(result == PAM_SUCCESS, asked, "{host}");
             assert_eq!(pam.prompts.borrow().len(), usize::from(asked), "{host}");
+        }
+    }
+
+    #[test]
+    fn unreadable_locality_is_not_an_invitation_to_prompt() {
+        for (service, host) in [
+            (Item::from("gdm-password"), Item::Fails),
+            (Item::from("gdm-password"), Item::Is(vec![0xff, 0])),
+            (Item::Fails, Item::Unset),
+            (Item::Unset, Item::Unset),
+        ] {
+            let pam = Libpam::with("alice", service);
+            pam.items.borrow_mut().push((ffi::PAM_RHOST, host));
+            for (options, expected) in [("", PAM_IGNORE), ("face_only", PAM_AUTHINFO_UNAVAIL)] {
+                let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let received = calls.clone();
+                let (result, _) = module(
+                    "unreadable",
+                    pam_sm_authenticate,
+                    0,
+                    &pam,
+                    options,
+                    move |_| {
+                        received.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    },
+                );
+                assert_eq!(result, expected);
+                assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+                assert!(pam.prompts.borrow().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn an_existing_token_that_cannot_be_detached_is_left_to_the_password_stack() {
+        let pam = Libpam {
+            clear_fails: true,
+            ..at_the_screen("4829")
+        };
+        pam.items
+            .borrow_mut()
+            .push((ffi::PAM_AUTHTOK, Item::from("4829")));
+        let (result, _) = module(
+            "retained",
+            pam_sm_authenticate,
+            0,
+            &pam,
+            "",
+            answers(|request| match request {
+                Request::Status { .. } => ready(),
+                _ => Response::Authenticated {
+                    method: Method::Pin,
+                },
+            }),
+        );
+        assert!(pam.has(ffi::PAM_AUTHTOK));
+        assert_eq!(result, PAM_IGNORE);
+        assert!(pam.prompts.borrow().is_empty());
+    }
+
+    /// Otherwise pam_unix asks by itself, and the right PIN that follows a wrong one goes to it instead of tessd.
+    #[test]
+    fn digits_reach_the_password_module_only_after_a_refusal() {
+        for (reason, result, share) in [
+            (DenyReason::WrongCredential, PAM_AUTH_ERR, true),
+            (DenyReason::PinThrottled, PAM_IGNORE, false),
+            (DenyReason::BootStateChanged, PAM_IGNORE, false),
+        ] {
+            let pam = at_the_screen("1111");
+            let (rc, _) = module(
+                "refused",
+                pam_sm_authenticate,
+                0,
+                &pam,
+                "",
+                answers(move |r| match r {
+                    Request::Status { .. } => ready(),
+                    _ => Response::Denied {
+                        reason,
+                        message: "no".into(),
+                    },
+                }),
+            );
+            assert_eq!(rc, result, "{reason:?}");
+            assert_eq!(pam.has(ffi::PAM_AUTHTOK), share, "{reason:?}");
+            assert_eq!(pam.prompts.borrow().len(), 1);
+        }
+    }
+
+    #[test]
+    fn disconnect_after_prompt_preserves_a_password_but_not_a_possible_pin() {
+        for (text, share) in [
+            ("a password", true),
+            ("123", true),
+            ("12345678901234567", true),
+            ("4829", false),
+        ] {
+            let pam = at_the_screen(text);
+            let (rc, _) = module(
+                "after-prompt",
+                pam_sm_authenticate,
+                0,
+                &pam,
+                "",
+                |mut caller| {
+                    if matches!(
+                        read_message::<Request>(&mut caller),
+                        Ok(Request::Status { .. })
+                    ) {
+                        write_message(&mut caller, &ready()).unwrap();
+                    }
+                },
+            );
+            assert_eq!(rc, PAM_IGNORE);
+            assert_eq!(pam.prompts.borrow().len(), 1);
+            assert_eq!(pam.has(ffi::PAM_AUTHTOK), share);
         }
     }
 

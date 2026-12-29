@@ -4,7 +4,7 @@
    TLC finds a deadlock at the first line that the model would not allow. *)
 EXTENDS Tess, Json, IOUtils
 
-VARIABLE at
+VARIABLES at, jobs, nextJob
 
 Steps == ndJsonDeserialize(IOEnv.TESS_TRACE_FILE)
 Tries == Steps[1].maxTries
@@ -13,8 +13,8 @@ Tries == Steps[1].maxTries
 Step(e) ==
     LET u == e.user p == e.peer IN
     CASE e.op = "Status" -> Status(p, u)
-      [] e.op = "Authenticate" /\ e.took > 0 -> SlowAuthenticate(p, u, e.proof, e.polkit, e.took)
-      [] e.op = "Authenticate" /\ e.took = 0 -> Authenticate(p, u, e.proof, e.polkit, e.lock)
+      [] e.op = "Authenticate" /\ e.took > 0 -> SlowAuthenticate(p, u, e.proof, e.service, e.took)
+      [] e.op = "Authenticate" /\ e.took = 0 -> Authenticate(p, u, e.proof, e.service, e.lock)
       [] e.op = "PasswordChanged" -> PasswordChanged(p, u, e.before, e.now, e.lock)
       [] e.op = "Prepare" -> Prepare(p, u)
       [] e.op = "Authorize" -> Authorize(p, u)
@@ -25,7 +25,7 @@ Step(e) ==
       [] e.op = "FaceCancel" -> FaceCancel(p, u)
       [] e.op = "FaceResume" -> FaceResume(p, u)
       [] e.op = "FaceEnroll" -> FaceEnroll(p, u, e.proof, e.lock)
-      [] e.op = "Face" -> Face(p, u, e.listed)
+      [] e.op = "Face" -> Face(p, u, e.service = "gdm-tess-face")
       [] e.op = "Finish" /\ e.enrolls -> FinishEnroll(u, e.old, e.result = "match")
       [] e.op = "Finish" /\ ~e.enrolls -> FinishFace(u, e.old, e.result)
       [] e.op = "Look" -> Look(u, e.old)
@@ -53,7 +53,25 @@ Agrees(m, r) ==
     /\ m.looking = r.looking /\ m.stopped = r.stopped
     /\ m.enrolling = r.enrolling /\ m.voided = r.voided
 
-TraceInit == Init /\ at = 1
+\* A concrete camera worker has an identity, not just a count. Correlate it with its own
+\* start; the result/retirement transition in Tess still determines the modeled answer.
+Jobs(e) ==
+    LET ending == e.op = "Finish"
+        uses == ending \/ e.op = "Look"
+        starts == last'.ans = "started"
+        retire == About("TurnOff", "ok") \/ About("FaceRemove", "ok") \/ About("FinishEnroll", "ok")
+                  \/ (About("FaceSettings", "ok") /\ (Was.turn # Is.turn \/ Was.color # Is.color))
+        kept == IF ending THEN {j \in jobs: j.id # e.job} ELSE jobs
+    IN /\ IF uses THEN [id |-> e.job, user |-> e.user, enroll |-> e.enrolls, old |-> e.old] \in jobs ELSE TRUE
+       /\ IF starts THEN e.job = nextJob /\ e.enrolls = (e.op = "FaceEnroll") ELSE TRUE
+       /\ nextJob' = IF starts THEN nextJob + 1 ELSE nextJob
+       /\ jobs' = IF e.op = "Restart" THEN {}
+                  ELSE IF starts THEN jobs \union {[id |-> e.job, user |-> e.user, enroll |-> e.enrolls, old |-> FALSE]}
+                  ELSE {[j EXCEPT !.old = @ \/ (j.user = e.user /\ (retire \/ (~j.enroll /\ About("FaceCancel", "ok"))))]:
+                          j \in kept}
+
+traceVars == <<vars, at, jobs, nextJob>>
+TraceInit == Init /\ at = 1 /\ jobs = {} /\ nextJob = 0
 
 TraceNext ==
     \/ /\ at <= Len(Steps)
@@ -61,10 +79,14 @@ TraceNext ==
        /\ LET e == Steps[at] IN
           /\ Step(e)
           /\ last'.ans = e.ans
+          /\ Jobs(e)
+          /\ e.maxTries = MaxTries
+          /\ IF e.op = "Authenticate" THEN e.polkit = (e.service = "polkit-1") ELSE TRUE
+          /\ IF e.op = "Face" THEN e.listed = (e.service = "gdm-tess-face") ELSE TRUE
           /\ \A u \in Users: Agrees(s'[u], e.s[u]) /\ Wrong(u)' = e.s[u].wrong /\ Used(u)' = e.s[u].used
           /\ tpm' = e.tpm /\ tpmUp' = e.tpmUp /\ front' = e.front
           /\ upFor' = (IF e.upFor > Quiet THEN Quiet ELSE e.upFor)
-    \/ at > Len(Steps) /\ UNCHANGED <<vars, at>>
+    \/ at > Len(Steps) /\ UNCHANGED traceVars
 
-TraceSpec == TraceInit /\ [][TraceNext]_<<vars, at>>
+TraceSpec == TraceInit /\ [][TraceNext]_traceVars
 =============================================================================

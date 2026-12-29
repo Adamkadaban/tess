@@ -35,6 +35,7 @@ struct World {
     awake: Duration,
     password: [usize; 2],
     account: [Account; 2],
+    uids: [Option<u32>; 2],
     front: Option<usize>,
     tpm_works: bool,
     max_tries: u32,
@@ -47,6 +48,11 @@ struct World {
     boot_state: u8,
     /// How many tries were left each time a PIN reached the TPM.
     tries_left: Vec<u32>,
+    /// Every call, including read-only queries and opening the connection.
+    tpm_calls: usize,
+    /// Credential evidence from fake shadow/TPM, independent of what the engine records.
+    checked: bool,
+    sealed_this_step: bool,
     lock_at: Option<(usize, Moment)>,
     /// How long the next right PIN or password takes to check.
     slow: Option<u64>,
@@ -65,6 +71,7 @@ impl Fake {
             awake: Duration::from_secs(500),
             password: [0; 2],
             account: [Account::Usable, Account::Usable],
+            uids: UIDS.map(Some),
             front: None,
             tpm_works: true,
             max_tries: 3,
@@ -73,6 +80,9 @@ impl Fake {
             asks_for: ANN,
             boot_state: 0,
             tries_left: Vec::new(),
+            tpm_calls: 0,
+            checked: false,
+            sealed_this_step: false,
             lock_at: None,
             slow: None,
             forgot: None,
@@ -84,7 +94,8 @@ impl Fake {
     }
 
     fn working(&self) -> tess_tpm::Result<std::sync::MutexGuard<'_, World>> {
-        let world = self.world();
+        let mut world = self.world();
+        world.tpm_calls += 1;
         if world.tpm_works {
             return Ok(world);
         }
@@ -133,7 +144,7 @@ fn index(user: &str) -> Option<usize> {
 
 impl System for Fake {
     fn uid(&self, user: &str) -> Option<u32> {
-        index(user).map(|u| UIDS[u])
+        self.world().uids[index(user)?]
     }
 
     fn account(&self, user: &str) -> Account {
@@ -150,6 +161,7 @@ impl System for Fake {
         let right = matches!(world.account[user], Account::Usable)
             && PASSWORDS[world.password[user]].as_bytes() == password;
         world.passes(Moment::Check);
+        world.checked |= right && matches!(world.account[user], Account::Usable);
         if right && let Some(seconds) = world.slow.take() {
             world.passes_time(seconds);
         }
@@ -157,7 +169,8 @@ impl System for Fake {
     }
 
     fn is_active(&self, uid: u32) -> bool {
-        self.world().front.is_some_and(|u| UIDS[u] == uid)
+        let world = self.world();
+        world.front.is_some_and(|u| world.uids[u] == Some(uid))
     }
 
     fn since_boot(&self) -> Duration {
@@ -184,9 +197,13 @@ impl Sealer for Fake {
         self.working().map(|_| true)
     }
 
-    fn relax(&mut self) {}
+    fn relax(&mut self) {
+        self.world().tpm_calls += 1;
+    }
 
-    fn forget(&mut self) {}
+    fn forget(&mut self) {
+        self.world().tpm_calls += 1;
+    }
 
     fn primary_name(&mut self) -> tess_tpm::Result<Vec<u8>> {
         self.working().map(|_| b"primary".to_vec())
@@ -205,6 +222,7 @@ impl Sealer for Fake {
 
     fn seal(&mut self, secret: &[u8], auth: &[u8], pcrs: &[u8]) -> tess_tpm::Result<SealedBlob> {
         let mut world = self.working()?;
+        world.sealed_this_step = true;
         world.passes(Moment::Seal);
         Ok(SealedBlob {
             public: auth.to_vec(),
@@ -240,6 +258,8 @@ impl Sealer for Fake {
         if let Some(seconds) = world.slow.take() {
             world.passes_time(seconds);
         }
+        world.checked |=
+            !world.sealed_this_step && matches!(world.account[world.asks_for], Account::Usable);
         Ok(Zeroizing::new(blob.private.clone()))
     }
 }
@@ -250,18 +270,25 @@ enum Seen {
     NoMatch,
     NotTurned,
     Nobody,
+    TooDark { compared: bool },
+    ComparedThenStopped,
+    Panics,
 }
 
 /// A camera that sees what it is told to.
-struct Scripted(Arc<Mutex<Seen>>);
+struct Scripted(Arc<Mutex<Option<Seen>>>);
 
 impl Scripted {
     fn look(&self) -> Result<(), FaceError> {
-        match *self.0.lock().unwrap() {
+        let seen = self.0.lock().unwrap().take().expect("camera script");
+        match seen {
             Seen::Match => Ok(()),
             Seen::NoMatch => Err(FaceError::NoMatch("".into())),
             Seen::NotTurned => Err(FaceError::NotTurned("".into())),
             Seen::Nobody => Err(FaceError::NotSeen("".into())),
+            Seen::TooDark { .. } => Err(FaceError::TooDark("too dark".into())),
+            Seen::ComparedThenStopped => Err(FaceError::Unavailable("camera stopped".into())),
+            Seen::Panics => panic!("camera failed"),
         }
     }
 }
@@ -291,7 +318,18 @@ impl FaceEngine for Scripted {
         seen.map_err(|_| FaceError::NotSeen("".into()))
     }
 
-    fn verify(&mut self, _: &FaceTemplate, _: Strict, _: Client) -> Result<(), FaceError> {
+    fn verify(
+        &mut self,
+        _: &FaceTemplate,
+        _: Strict,
+        _: Client,
+        compared: &mut bool,
+    ) -> Result<(), FaceError> {
+        *compared = match self.0.lock().unwrap().expect("camera script") {
+            Seen::TooDark { compared } => compared,
+            Seen::Nobody | Seen::Panics => false,
+            _ => true,
+        };
         self.look()
     }
 }
@@ -347,9 +385,10 @@ enum Act {
 }
 
 struct Attempt {
+    id: u64,
     user: usize,
     enrolls: bool,
-    /// Typing was reported, or for a new face the PIN was turned off, since it began.
+    /// The job's authority was revoked since it began.
     old: bool,
     stopped: Box<dyn Fn() -> bool>,
     job: FaceJob,
@@ -377,6 +416,9 @@ struct Done {
     shown: Shown,
     /// Someone typed the right PIN (false) or login password (true).
     typed: Option<bool>,
+    job: Option<u64>,
+    verifying: bool,
+    compared_or_uncertain: bool,
     /// Of an attempt: see [`Attempt`].
     old: bool,
     lock: Option<Moment>,
@@ -394,8 +436,9 @@ struct Sim {
     fake: Fake,
     dir: PathBuf,
     engine: Engine,
-    camera: Arc<Mutex<Seen>>,
+    camera: Arc<Mutex<Option<Seen>>>,
     attempts: Vec<Attempt>,
+    next_job: u64,
     facts: [Facts; 2],
     /// Locks the account of the next request's user in the middle of it.
     lock_at: Option<Moment>,
@@ -421,7 +464,7 @@ impl Drop for Sim {
     }
 }
 
-fn start(dir: &std::path::Path, fake: &Fake, camera: &Arc<Mutex<Seen>>) -> Engine {
+fn start(dir: &std::path::Path, fake: &Fake, camera: &Arc<Mutex<Option<Seen>>>) -> Engine {
     let mut engine = Engine::new(Store::new(dir).unwrap(), Arc::new(fake.clone()));
     engine.enable_face(Box::new(Scripted(Arc::clone(camera))));
     engine
@@ -451,13 +494,14 @@ impl Sim {
         let dir = std::env::temp_dir().join(format!("tess-sim-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let fake = Fake::new();
-        let camera = Arc::new(Mutex::new(Seen::Nobody));
+        let camera = Arc::new(Mutex::new(None));
         let mut sim = Self {
             engine: start(&dir, &fake, &camera),
             fake,
             dir,
             camera,
             attempts: Vec::new(),
+            next_job: 0,
             facts: Default::default(),
             lock_at: None,
             slow: None,
@@ -519,8 +563,8 @@ impl Sim {
             "typing": age(awake, e.typing.get(&uid).copied()),
             "prepared": age(awake, e.prepared.get(&uid).copied()),
             "typedFor": age(boot, e.typed_for_polkit.get(&uid).copied()),
-            "ticket": age(boot, e.tickets.made(uid)),
-            "wrong": wrong.iter().filter(|by| **by == uid).count(),
+            "ticket": age(boot, e.tickets.made(uid, USERS[u])),
+            "wrong": wrong.iter().filter(|by| **by == Some(uid)).count(),
             "used": used,
             "looking": running(&e.face_running, false),
             "stopped": running(&e.face_running, true),
@@ -582,6 +626,8 @@ impl Sim {
         let now = self.fake.since_boot();
         let mut pin = String::new();
         let mut old = false;
+        let mut job_id = None;
+        let mut verifying = false;
         // Who asks, about whom, and what they show.
         let (peer, user, shown) = match act {
             Status(p, u)
@@ -599,6 +645,8 @@ impl Sim {
             | FaceEnroll(p, u, s) => (p, Some(u), s),
             Finish(n, _) | Look(n) => {
                 let a = &self.attempts[n];
+                job_id = Some(a.id);
+                verifying = !a.enrolls;
                 old = a.old;
                 (a.enrolls.then_some(a.user), Some(a.user), Nothing)
             }
@@ -618,6 +666,8 @@ impl Sim {
             world.lock_at = lock_at.map(|at| (u, at));
             world.slow = slow;
             world.asks_for = u;
+            world.checked = false;
+            world.sealed_this_step = false;
             world.failures.len()
         };
 
@@ -681,7 +731,11 @@ impl Sim {
                     ans
                 }
                 super::Step::Face(job) => {
+                    job_id = Some(self.next_job);
+                    self.next_job += 1;
+                    verifying = matches!(act, Face(..));
                     self.attempts.push(Attempt {
+                        id: job_id.unwrap(),
                         user: u,
                         enrolls: matches!(act, FaceEnroll(..)),
                         old: false,
@@ -715,6 +769,12 @@ impl Sim {
             user,
             shown,
             typed,
+            job: job_id,
+            verifying,
+            compared_or_uncertain: verifying
+                && matches!(act, Finish(_, seen)
+                if !matches!(seen, Seen::Nobody | Seen::TooDark { compared: false }))
+                && self.camera.lock().unwrap().is_none(),
             old,
             lock,
             took,
@@ -742,14 +802,18 @@ impl Sim {
         match act {
             Act::Finish(n, seen) => {
                 let a = self.attempts.remove(n);
-                *self.camera.lock().unwrap() = seen;
+                *self.camera.lock().unwrap() = Some(seen);
                 let (uid, user) = (a.job.uid, a.job.user.clone());
                 let cancelled = Arc::clone(&a.job.cancelled);
                 let result = a.job.run(Client {
                     halt: &|| Halt::Continue,
                     report: &mut |_, _| {},
                 });
-                return answer(&self.engine.finish_face(uid, &user, &cancelled, result));
+                return answer(
+                    &self
+                        .engine
+                        .finish_face(uid, &user, &cancelled, result, || true),
+                );
             }
             Act::Look(n) => {
                 return if (self.attempts[n].stopped)() {
@@ -846,7 +910,11 @@ impl Sim {
             holds("P4", before[1 - p] == after[1 - p] && !signs_in);
         }
         if user.is_some() && locked {
-            holds("P5", !signs_in && !sets_pin && !adds_face && !easier);
+            let sets_face = matches!(act, Act::Finish(..)) && ans == "ok";
+            holds(
+                "P5",
+                !signs_in && !sets_pin && !adds_face && !sets_face && !easier,
+            );
         }
         if ans == "face" {
             holds("P6", facts.typed.is_some_and(|at| now - at <= REAUTH));
@@ -855,7 +923,7 @@ impl Sim {
         if matches!(act, Act::Face(..)) && ans == "started" {
             holds("P7", facts.typing.is_none_or(|at| !within(at, 4)));
         }
-        if ans == "face_no_match" {
+        if done.compared_or_uncertain && ans != "face" {
             holds("P8", facts.misses < 5);
         }
         holds(
@@ -868,7 +936,11 @@ impl Sim {
             let of = |u| failures.iter().filter(|f| **f == Some(u)).count();
             holds("P17", 2 * of(ANN) <= max && 2 * of(BOB) <= max);
         }
-        if ans == "looks" || ans == "started" {
+        if ans == "looks"
+            || ans == "started"
+            || ans == "face"
+            || (matches!(act, Act::Finish(..)) && ans == "ok")
+        {
             holds("P16", self.fake.world().front == Some(u));
         }
     }
@@ -885,15 +957,25 @@ impl Sim {
         let ans = done.ans.as_str();
         if act == Act::Restart {
             for f in &mut self.facts {
-                (f.typed, f.ticket) = (None, None);
+                (f.typed, f.ticket, f.window, f.asked) = (None, None, None, false);
             }
         }
         let Some(u) = user else { return };
         let f = &mut self.facts[u];
         // The right thing may be typed in vain, for example while the TPM is broken.
-        if typed.is_some() && self.engine.typed.get(&UIDS[u]) == Some(&now) {
+        if typed.is_some() && self.fake.world().checked {
             f.typed = Some(now);
             f.misses = 0;
+        }
+        let revoked = match act {
+            Act::TurnOff(..) | Act::FaceRemove(..) | Act::Finish(..) => ans == "ok",
+            Act::FaceSettings(_, _, turn, _) => ans == "ok" && done.before[u]["turn"] != turn,
+            _ => false,
+        };
+        if revoked {
+            for a in &mut self.attempts {
+                a.old |= a.user == u;
+            }
         }
         match act {
             Act::Prepare(..) if ans == "ok" => f.asked = true,
@@ -909,10 +991,7 @@ impl Sim {
             }
             Act::SetPin(..) if ans == "ok" => f.pin = Some(done.pin.clone()),
             Act::TurnOff(..) if ans == "ok" => {
-                (f.pin, f.ticket) = (None, None);
-                for a in &mut self.attempts {
-                    a.old |= a.user == u && a.enrolls;
-                }
+                (f.pin, f.ticket, f.window) = (None, None, None);
             }
             Act::FaceCancel(..) if ans == "ok" => {
                 f.typing = Some(now);
@@ -921,7 +1000,7 @@ impl Sim {
                 }
             }
             Act::FaceResume(..) if ans == "ok" => f.typing = None,
-            Act::Finish(..) if ans == "face_no_match" => {
+            Act::Finish(..) if done.compared_or_uncertain && ans != "face" => {
                 f.misses += 1;
                 let misses = f.misses;
                 self.saw(format!("{misses} misses"));
@@ -948,18 +1027,25 @@ impl Sim {
             Nothing => "none".into(),
         };
         let mut line = match act {
-            Authenticate(_, _, s, polkit) => json!({"proof": shows(s), "polkit": polkit}),
+            Authenticate(_, _, s, polkit) => {
+                json!({"proof": shows(s), "polkit": polkit, "service": if polkit { POLKIT } else { "sudo" }})
+            }
             PasswordChanged(_, _, old, new) => {
                 json!({"before": shows(Password(old)), "now": shows(Password(new))})
             }
             SetPin(_, _, s, good) => json!({"proof": shows(s), "good": good}),
             FaceSettings(_, _, turn, s) => json!({"turn": turn, "proof": shows(s)}),
             FaceEnroll(_, _, s) => json!({"proof": shows(s)}),
-            Face(_, _, listed) => json!({"listed": listed}),
+            Face(_, _, listed) => {
+                json!({"listed": listed, "service": if listed { SERVICE } else { "sudo" }})
+            }
             Finish(_, seen) => json!({"old": done.old, "result": match seen {
                 Seen::Match => "match",
                 Seen::Nobody => "not seen",
-                _ => "no match",
+                Seen::NoMatch | Seen::NotTurned => "no match",
+                // Only exercised by a focused test, not random or model steps.
+                Seen::Panics | Seen::ComparedThenStopped | Seen::TooDark { compared: true } => "compared error",
+                Seen::TooDark { compared: false } => "not seen",
             }}),
             Look(_) => json!({"old": done.old}),
             RootChangesPassword(u) => json!({"pw": shows(Password(self.fake.world().password[u]))}),
@@ -972,7 +1058,7 @@ impl Sim {
         let world = self.fake.world();
         let more = json!({
             "op": op(act),
-            "enrolls": matches!(act, Finish(..)) && peer.is_some(),
+            "enrolls": done.job.is_some() && !done.verifying,
             "peer": person(peer, "root"),
             "user": person(user, "nobody"),
             "lock": match done.lock {
@@ -991,6 +1077,9 @@ impl Sim {
         });
         let fields = more.as_object().unwrap().clone();
         line.as_object_mut().unwrap().extend(fields);
+        if let Some(job) = done.job {
+            line["job"] = job.into();
+        }
         line
     }
 
@@ -1149,7 +1238,7 @@ impl Sim {
                 }
                 let seen = [
                     Seen::Match,
-                    Seen::NoMatch,
+                    Seen::Match,
                     Seen::NoMatch,
                     Seen::NotTurned,
                     Seen::Nobody,
@@ -1340,6 +1429,44 @@ fn p3_turning_off_ends_an_enrollment() {
     assert_eq!(sim.step(Act::Finish(0, Seen::Match)), "face_not_seen");
 }
 
+#[test]
+fn revoking_face_or_changing_its_policy_stops_old_checks_and_enrollments() {
+    for (name, change) in [
+        ("remove-jobs", Act::FaceRemove(ME, ANN)),
+        ("turn-off-jobs", Act::TurnOff(ME, ANN)),
+        ("change-jobs", Act::FaceSettings(ME, ANN, true, Nothing)),
+    ] {
+        let mut sim = with_face(name);
+        assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+        assert_eq!(sim.step(Act::FaceEnroll(ME, ANN, Pin)), "started");
+        assert_eq!(sim.step(Act::FaceSettings(ME, ANN, false, Nothing)), "ok");
+        assert_eq!(sim.step(Act::Look(0)), "looks");
+        assert_eq!(sim.step(Act::Look(1)), "looks");
+        assert_eq!(sim.step(change), "ok");
+        if matches!(change, Act::TurnOff(..)) {
+            assert_eq!(sim.step(Act::SetPin(ME, ANN, Password(0), true)), "ok");
+        }
+        for _ in 0..2 {
+            assert_eq!(sim.step(Act::Look(0)), "halts");
+            assert_eq!(sim.step(Act::Finish(0, Seen::Match)), "face_not_seen");
+        }
+    }
+}
+
+#[test]
+fn saving_a_replacement_face_retires_the_previous_checks_and_other_writers() {
+    let mut sim = with_face("replace-jobs");
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+    for _ in 0..2 {
+        assert_eq!(sim.step(Act::FaceEnroll(ME, ANN, Pin)), "started");
+    }
+    assert_eq!(sim.step(Act::Finish(2, Seen::Match)), "ok");
+    assert_eq!(sim.step(Act::Finish(0, Seen::Match)), "face_not_seen");
+    assert_eq!(sim.step(Act::Finish(0, Seen::Match)), "face_not_seen");
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+    assert_eq!(sim.step(Act::Finish(0, Seen::Match)), "face");
+}
+
 /// The model has one setting that makes face harder to fool. This is about the others.
 #[test]
 fn p3_only_checking_less_in_color_needs_a_proof() {
@@ -1375,6 +1502,29 @@ fn p3_only_checking_less_in_color_needs_a_proof() {
     assert_eq!(set(None, None, yes, Some(&pin)), Some((true, false, true)));
     assert_eq!(set(None, None, yes, None), Some((true, false, true)));
     assert_eq!(set(None, None, no, None), Some((true, false, false)));
+}
+
+#[test]
+fn replacing_an_unrecoverable_key_keeps_the_users_face_requirements() {
+    let mut sim = with_face("keep-policy");
+    assert_eq!(sim.step(Act::FaceSettings(ME, ANN, true, Nothing)), "ok");
+    let set_color = Request::FaceSettings {
+        user: USERS[ANN].into(),
+        always_turn: None,
+        color_only: Some(true),
+        skip_color: None,
+        proof: None,
+    };
+    assert!(matches!(
+        sim.engine.begin(UIDS[ANN], set_color),
+        Step::Done(Response::Ok)
+    ));
+    sim.step(Act::Restart);
+    sim.step(Act::RootChangesPassword(ANN));
+    assert_eq!(sim.step(Act::SetPin(ME, ANN, Password(1), true)), "ok");
+    let state = sim.engine.require_state(UIDS[ANN], USERS[ANN]).unwrap();
+    assert!(state.face.is_none());
+    assert!(state.face_always_turn && state.face_color_only && !state.face_skip_color);
 }
 
 #[test]
@@ -1420,6 +1570,14 @@ fn p6_an_attempt_does_not_outlast_the_72_hours() {
 }
 
 #[test]
+fn a_longer_configured_window_does_not_extend_the_72_hours() {
+    let mut sim = with_face("reauth-cap");
+    sim.engine.face_policy.as_mut().unwrap().reauth_after = Duration::MAX;
+    sim.step(Act::Sleep(REAUTH.as_secs()));
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "face_not_established");
+}
+
+#[test]
 fn p6_a_ticket_does_not_renew_the_72_hours() {
     let mut sim = with_face("renew");
     get_ticket(&mut sim);
@@ -1460,6 +1618,116 @@ fn p8_a_ticket_does_not_forgive_failures() {
 }
 
 #[test]
+fn p8_all_compared_refusals_count_even_if_the_camera_panics() {
+    let mut sim = with_face("compared-errors");
+    for _ in 0..6 {
+        assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+        assert_eq!(sim.step(Act::Finish(0, Seen::Nobody)), "face_not_seen");
+    }
+    for (seen, reason) in [
+        (Seen::ComparedThenStopped, "face_unavailable"),
+        (Seen::NotTurned, "face_no_match"),
+        (Seen::NoMatch, "face_no_match"),
+    ] {
+        assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+        assert_eq!(sim.step(Act::Finish(0, seen)), reason);
+    }
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+    assert_eq!(sim.step(Act::FaceCancel(ME, ANN)), "ok");
+    assert_eq!(sim.step(Act::Finish(0, Seen::Match)), "face_not_seen");
+    assert_eq!(sim.step(Act::FaceResume(ME, ANN)), "ok");
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+    assert_eq!(sim.step(Act::Finish(0, Seen::Panics)), "error");
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "face_not_established");
+    assert_eq!(sim.step(Act::Authenticate(ROOT, ANN, Pin, false)), "pin");
+    let status = Request::Status {
+        user: USERS[ANN].into(),
+        service: None,
+    };
+    let Step::Done(Response::Status(status)) = sim.engine.begin(UIDS[ANN], status) else {
+        panic!("expected status after camera failure")
+    };
+    assert!(!status.face_available && !status.face_ready && status.face_enrolled);
+    assert!(status.pin_available);
+    assert!(
+        sim.engine.face_policy().is_none(),
+        "the socket must not advertise this camera"
+    );
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+    assert_eq!(sim.step(Act::Finish(0, Seen::Match)), "face_unavailable");
+}
+
+#[test]
+fn a_dark_frame_costs_a_try_only_if_a_face_was_compared() {
+    let mut sim = with_face("dark-before-after");
+    for compared in [false; 6].into_iter().chain([true; 5]) {
+        assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+        assert_eq!(
+            sim.step(Act::Finish(0, Seen::TooDark { compared })),
+            "face_too_dark"
+        );
+    }
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "face_not_established");
+}
+
+#[test]
+fn a_late_refusal_charges_the_live_match_but_never_a_replayed_completion() {
+    let mut sim = with_face("commit-once");
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+    let flag = sim.attempts.remove(0).job.cancelled;
+    let mut finish = |wanted| {
+        let result = FaceResult {
+            result: Ok(None),
+            compared: true,
+        };
+        answer(
+            &sim.engine
+                .finish_face(UIDS[ANN], USERS[ANN], &flag, result, || wanted),
+        )
+    };
+    assert_eq!(finish(false), "face_not_seen");
+    assert_eq!(finish(true), "face_not_seen");
+    (0..4).for_each(|_| miss(&mut sim));
+    assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "face_not_established");
+}
+
+#[test]
+fn a_failed_upgrade_offers_retry_and_leaves_damaged_state_distinct() {
+    let mut sim = with_face("retry-upgrade");
+    let path = sim.dir.join(format!("users/{}.json", UIDS[ANN]));
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["version"] = 4.into();
+    std::fs::write(&path, state.to_string()).unwrap();
+    let staged = path.with_extension("json.tmp");
+    std::fs::create_dir(&staged).unwrap();
+    let status = |sim: &mut Sim| {
+        sim.engine.begin(
+            UIDS[ANN],
+            Request::Status {
+                user: USERS[ANN].into(),
+                service: None,
+            },
+        )
+    };
+    assert!(matches!(
+        status(&mut sim),
+        Step::Done(Response::Error { .. })
+    ));
+    std::fs::remove_dir(staged).unwrap();
+    assert!(
+        matches!(status(&mut sim), Step::Done(Response::Status(s)) if s.enrolled && s.face_enrolled)
+    );
+    std::fs::write(&path, "{").unwrap();
+    assert!(matches!(
+        status(&mut sim),
+        Step::Done(Response::Denied {
+            reason: DenyReason::StateUnreadable,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn p9_a_new_pin_leaves_the_last_try_alone() {
     let mut sim = Sim::new("last-try");
     sim.step(Act::OthersUseTpm(2));
@@ -1472,11 +1740,85 @@ fn p9_a_new_pin_leaves_the_last_try_alone() {
 fn p16_the_camera_is_only_for_whoever_sits_there() {
     let mut sim = with_face("seat");
     assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+    assert_eq!(sim.step(Act::FaceEnroll(ME, ANN, Pin)), "started");
     assert_eq!(sim.step(Act::Look(0)), "looks");
     sim.step(Act::SitsDown(Some(BOB)));
     assert_eq!(sim.step(Act::Look(0)), "halts");
     assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "not_permitted");
     assert_eq!(sim.step(Act::FaceEnroll(ROOT, ANN, Pin)), "not_permitted");
+    assert_eq!(sim.step(Act::Finish(0, Seen::Match)), "not_permitted");
+    assert_eq!(sim.step(Act::Finish(0, Seen::Match)), "not_permitted");
+}
+
+#[test]
+fn uid_reuse_does_not_transfer_live_authority() {
+    for finish_first in [true, false] {
+        let mut sim = with_face(if finish_first {
+            "identity-finish"
+        } else {
+            "identity-request"
+        });
+        get_ticket(&mut sim);
+        let ticket = sim.proof(ANN, Latest);
+        sim.step(Act::Prepare(ME, ANN));
+        sim.step(Act::Authenticate(ROOT, ANN, Pin, true));
+        assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "started");
+        assert_eq!(sim.step(Act::FaceEnroll(ME, ANN, Latest)), "started");
+        let uid = UIDS[ANN];
+        {
+            let mut w = sim.fake.world();
+            w.uids = [Some(2000), Some(uid)];
+            w.front = Some(BOB);
+        }
+        assert!((sim.attempts[0].stopped)());
+        assert!((sim.attempts[1].stopped)());
+        if finish_first {
+            assert_eq!(sim.happen(Act::Finish(0, Seen::Match)), "not_permitted");
+        }
+        let bob = USERS[BOB].to_owned();
+        let request = Request::Authorize { user: bob.clone() };
+        assert!(matches!(
+            sim.engine.begin(0, request),
+            Step::Done(Response::Denied {
+                reason: DenyReason::NotAuthorized,
+                ..
+            })
+        ));
+        assert!(matches!(
+            sim.engine.begin(
+                uid,
+                Request::SetPin {
+                    user: bob.clone(),
+                    proof: ticket,
+                    pin: Zeroizing::new("8971".into()),
+                    pcrs: None,
+                }
+            ),
+            Step::Done(Response::Denied {
+                reason: DenyReason::NotAuthorized,
+                ..
+            })
+        ));
+        // Bob never asked the desktop to authenticate for a first PIN.
+        let request = Request::Authenticate {
+            user: bob,
+            token: Zeroizing::new(PASSWORDS[0].into()),
+            service: Some(POLKIT.into()),
+        };
+        assert!(matches!(
+            sim.engine.begin(0, request),
+            Step::Done(Response::Denied {
+                reason: DenyReason::NotEnrolled,
+                ..
+            })
+        ));
+        while !sim.attempts.is_empty() {
+            assert_eq!(sim.happen(Act::Finish(0, Seen::Match)), "face_not_seen");
+        }
+        sim.fake.world().uids = UIDS.map(Some);
+        sim.fake.world().front = Some(ANN);
+        assert_eq!(sim.step(Act::Face(ROOT, ANN, true)), "face_not_established");
+    }
 }
 
 fn tries(sim: &mut Sim, user: usize, shown: Shown) -> String {
@@ -1567,14 +1909,23 @@ fn p19_a_pin_does_not_start_a_session() {
     assert_eq!(asks(&mut sim, "gdm-password", Pin), yes("pin"));
     for front in [None, Some(BOB)] {
         sim.step(Act::SitsDown(front));
-        for service in SIGN_IN {
+        // The contract's services, not the engine's allowlist.
+        for service in ["gdm-password", "greetd", "lightdm", "login", "lxdm", "sddm"] {
+            let before = sim.fake.world().tpm_calls;
             assert_eq!(asks(&mut sim, service, Pin), no("wrong_credential"));
             assert_eq!(asks(&mut sim, service, Digits), no("wrong_credential"));
             assert_eq!(asks(&mut sim, service, Password(0)), no("password"));
+            assert!(!sim.engine.expect_pin(USERS[ANN], service));
+            assert_eq!(
+                sim.fake.world().tpm_calls,
+                before,
+                "{service} accessed the TPM"
+            );
         }
+        let before = sim.fake.world().tpm_calls;
         assert_eq!(asks(&mut sim, "sudo", Pin), yes("pin"));
+        assert!(sim.fake.world().tpm_calls > before);
     }
-    assert!(sim.fake.world().failures.is_empty(), "the TPM was asked");
 }
 
 #[test]

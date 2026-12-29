@@ -58,8 +58,7 @@ case "${SSH_PUBKEY_DATA}" in
     ;;
 esac
 
-# Narrow the SSH firewall rule to the caller's public IP unless overridden. Falls
-# back to "*" (any source) with a loud warning if auto-detection fails.
+# Narrow the SSH firewall rule to the caller's public IP unless explicitly overridden.
 if [[ -n "${TESS_SSH_SOURCE:-}" ]]; then
   SSH_SOURCE="${TESS_SSH_SOURCE}"
 elif command -v curl >/dev/null 2>&1 && CALLER_IP="$(curl -fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null)" && [[ -n "${CALLER_IP}" ]]; then
@@ -70,9 +69,8 @@ elif command -v curl >/dev/null 2>&1 && CALLER_IP="$(curl -fsS --connect-timeout
     SSH_SOURCE="${CALLER_IP}/32"
   fi
 else
-  SSH_SOURCE="*"
-  echo "!! WARNING: could not auto-detect your public IP; SSH will be open to ANY source ('*')." >&2
-  echo "!!          Set TESS_SSH_SOURCE=<ip>/<mask> to restrict it." >&2
+  echo "Could not determine your address. Set TESS_SSH_SOURCE to your SSH source CIDR." >&2
+  exit 1
 fi
 
 echo ">> Provisioning Gen2 Trusted-Launch Debian 13 VM (vTPM enabled)"

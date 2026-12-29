@@ -30,8 +30,8 @@ After every event: P7, P12 and P13 of `verify/PROPERTIES.md`, and
 - No exception, no use of anything that was destroyed, no timer left after the prompt, no service started twice.
 - The ring turns exactly while the extension looks, and does not go on turning when the camera is off for good.
 
-For P7, tessd is a few lines in `room.js` that follow `engine.rs`: after `face_cancel` no attempt starts for 4 seconds, or
-until `face_resume`.
+For P7, `room.js` follows the transport and the engine. A GDM check needs the same live control socket at the start and
+at the final decision. After `face_cancel` no attempt starts for 4 seconds, or until `face_resume`.
 
 `verify/lockscreen.py` proves P12 and P18 for sequences of any length, in a small model. It also checks that every step the
 real code took here is a step of that model.
@@ -44,18 +44,15 @@ real code took here is a step of that model.
 - Nothing has a size, a style or a picture.
 - There is no fingerprint reader, smart card, list of choices or second user, and the greeter is not covered.
 - PAM may ask again before anyone answered. GDM never does that.
+- What PAM asks after a refusal is not decided here. That it starts over, and does not ask for only the password, is P30.
+  Kani and the VM check it.
 - Messages of GDM arrive in order. What belongs to one ending, such as the message and the end itself, arrives at once.
 - GNOME 48.7 itself throws an exception if something else unlocks the screen while a message of PAM is still shown.
   That is ignored.
 
-## Known and accepted
+## Lost replies and extension reloads
 
-The last tests show some of these. The exploration leaves them out.
-
-- P7 needs tessd to hear `face_cancel`, which is sent once. If tessd is too busy to take it, face may still unlock while
-  someone types: `space open 1 face_cancel:0:lost`.
-- GNOME may disable the extension, or disable and enable it again, while the prompt is open. Until that prompt is closed:
-  - typing does not stop face (P7): `space open rebase 1`
-  - a timer of up to 1.8 seconds may stay: `space open disable face:looks face:ends`
-  - face may go on after someone locked the screen (P15): `space open face disable lock face_resume:0:ok`
-  - a notification may start face, because the old code sees the notification and the new code the wake-up.
+Typing closes the socket before the extension sends `face_cancel`. Losing both notifications cannot keep the check
+alive. Disabling or reloading the extension also closes pending and active sockets. GNOME's password conversation
+keeps its question and any submitted answer. The simulator treats a GDM success as final, not something the extension
+can take back. Directed tests cover delayed control replies, lost notifications and password fallback.

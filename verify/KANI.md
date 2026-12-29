@@ -1,14 +1,14 @@
 # What is checked about the Rust code
 
 `verify/kani.sh` reruns all of it except cargo-mutants, which is `verify/mutants.sh`. The names P9, P10, P11 and P14 are
-from `PROPERTIES.md`. It needs `cargo-kani` 0.69, a nightly toolchain with Miri, and Debian for the software TPM.
+from `PROPERTIES.md`. It needs `cargo-kani` 0.69.0, `nightly-2026-12-28` with Miri, and Debian for the software TPM.
 
 ## Proven by Kani
 
 | Proof | What holds | For |
 | --- | --- | --- |
 | `the_last_try_is_never_used` | P9, the arithmetic: a try is allowed exactly if two or more are left | every counter and maximum |
-| `success_only_if_tessd_said_so` | P10: `authenticate` succeeds exactly if tessd answered that this user is authenticated. With `face_only`, everything else is a refusal and nobody is asked for a PIN. Nothing is asked for remote sign-ins. A PIN is taken away from later modules, a password is not. No panic. | every kind of answer, reason and method, texts of 0 or 1 byte, `sshd`, `sudo` or no service, 3 kinds of host |
+| `success_only_if_tessd_said_so` | P10/P22/P23/P30: success requires the matching daemon method. An accepted PIN, and digits without a verdict, are never published as a PAM password. What `tessd` refused always is, so that no second question follows. An existing token must be detached before it can authorize a PIN. A non-PIN password can still go to the password stack after a disconnect. Failure to cache a password falls back. With `face_only`, nothing asks for a PIN. | Every answer, reason and method, short text and digit candidates, service/host metadata, and success/failure of PAM token calls |
 | `each_answer_has_its_result` | the same for each decision by itself | the same answers |
 | `only_whole_short_lines_are_read` | A message is exactly one line within the limit. A long or cut off one is an error. What follows is left alone. | a limit of 2, streams of up to 4 bytes, pieces of any size, a failure at any point, one interruption |
 | `a_pin_is_4_to_16_digits` | `valid_pin` | everything of 0 to 17 bytes |
@@ -58,13 +58,14 @@ a time. Each has to make its proof, or `verify/tpm.sh`, fail. On 2026-12-24 all 
 
 ## What neither tool sees
 
-- The real C libraries, and whether the declarations and structs here match their headers. Only the sizes of the structs
-  are checked, when compiling.
+- The real C libraries. `verify/abi.py` separately compares the headers with Rust sizes, alignments, field offsets,
+  constants and foreign signatures on amd64 and arm64. This is not a proof of driver behavior or pointer lifetimes.
 - The kernel writing to a buffer while it is copied. It promises not to until the buffer is queued again.
 - `catch_unwind`, sockets and time. Kani has none of them, so P11 is tested and not proven.
 - Time that libpam or the application takes to show a message. A deadline is checked again after each message, but
   cannot interrupt one.
-- A driver that names formats without end would keep `enum_capture_pixelformats` busy without end.
+- Native format discovery refuses a driver that returns more than 256 formats. A fake driver checks both sides of
+  the limit. The time the kernel spends inside one ioctl is outside the proof.
 
 ## Mutants that no test notices
 

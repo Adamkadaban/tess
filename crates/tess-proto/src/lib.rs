@@ -105,6 +105,11 @@ pub enum Request {
     FaceRemove {
         user: String,
     },
+    /// Hold this connection open for a GDM face check. After `Ok`, closing it withdraws permission
+    /// even if `FaceCancel` never arrives. A new connection replaces the old one for this UID.
+    FaceControl {
+        user: String,
+    },
     /// Stop looking for this user's face, because they started typing: the rest of a PIN must not end
     /// up in whatever window is behind the lock screen.
     FaceCancel {
@@ -331,6 +336,14 @@ fn connect(path: &str, deadline: Instant) -> Result<UnixStream, Error> {
 struct Until {
     stream: UnixStream,
     deadline: Instant,
+}
+
+/// A whole inbound request shares one wall-clock budget, including partial reads.
+pub fn read_request_until(stream: &UnixStream, deadline: Instant) -> Result<Request, Error> {
+    read_message(&mut Until {
+        stream: stream.try_clone()?,
+        deadline,
+    })
 }
 
 impl Until {
