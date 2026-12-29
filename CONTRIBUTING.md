@@ -63,6 +63,7 @@ CI runs device-free Rust checks, ABI comparisons on amd64 and arm64, and impleme
 Use the dedicated VM for the TPM, PAM, camera and desktop tests.
 
 For a release, use a clean checkout on the disposable VM with the verification tools and test fixtures installed.
+It needs 16 GB of memory, a 128 GB disk, a desktop and the `linux-image` kernel of its architecture.
 The dependency gate uses `cargo-audit` 0.23.0 and records the advisory database revision and a CycloneDX inventory
 of every Rust package in `Cargo.lock`, including build and test dependencies.
 Set `TESS_TEST_VM=yes`, then run `verify/release.sh prepare SESSIONS SCENES MODELS V0.6_DEB V0.7_DEB`. Supply

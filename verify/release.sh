@@ -57,6 +57,8 @@ prepare)
     [[ "$(dpkg-deb -f "$previous6" Version)" == 0.6.0 && "$(dpkg-deb -f "$previous7" Version)" == 0.7.1 ]]
     mkdir -p "$(dirname "$work")"
     mkdir "$work" || { echo 'A run for this commit and architecture already exists.' >&2; exit 1; }
+    # Only this directory has to be private. dpkg-deb refuses to build from private ones.
+    umask 022
     git clone -q --no-local --no-checkout "$PWD" "$work/source"
     cd "$work/source"
     git -c advice.detachedHead=false checkout -q --detach "$commit"
