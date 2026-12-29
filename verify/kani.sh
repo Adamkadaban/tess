@@ -28,5 +28,6 @@ for crate in tess-proto pam-tess tessd tess-face; do prove "$crate"; done
 python3 verify/kani-mutants.py
 verify/miri.sh
 verify/tpm.sh
-cargo test --workspace --quiet
+# The tests make sockets, whose paths have to be short.
+env -u TMPDIR cargo test --workspace --quiet
 echo "all of it holds"
