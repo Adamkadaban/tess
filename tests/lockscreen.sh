@@ -34,6 +34,7 @@ lock_now() { locked && return; sudo loginctl lock-session "$(session)"; for _ in
 # The prompt starts with what unlocked last. Most of this is about face, so make that the last one.
 LAST="/home/$U/.local/state/tess/last-unlock.json"
 lock() {
+  sleep 0.5 # The extension saves it after unlocking.
   if ! locked && sudo grep -q '"face":false' "$LAST" 2>/dev/null; then
     sudo sed -i 's/"face":false/"face":true/' "$LAST"
     in_session gnome-extensions disable "$EXT"; in_session gnome-extensions enable "$EXT"; sleep 1
