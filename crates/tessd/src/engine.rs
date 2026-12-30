@@ -301,6 +301,9 @@ impl Stopped {
             Self::Boot(Reason::Unblocked) => {
                 "Your PIN stopped working because Secure Boot blocks less than before. Use your password, then set a new PIN in Tess."
             }
+            Self::Boot(Reason::Kernel) => {
+                "Your PIN stopped working because the kernel or boot loader is signed with a different key. Use your password, then set a new PIN in Tess."
+            }
             Self::Boot(Reason::Unknown) => {
                 "Your PIN stopped working. Use your password, then set a new PIN in Tess."
             }

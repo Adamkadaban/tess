@@ -66,6 +66,8 @@ MUTANTS = [
      "!before.blocked.iter().all(|b| now.blocked.contains(b))", "false"),
     ("any-certificate-is-harmless", BOOT, "a_harmless_change_lets_nothing_new_start",
      "!now.allowed.iter().all(|c| known(&before.allowed, c))", "false"),
+    ("anything-else-is-harmless", BOOT, "a_harmless_change_lets_nothing_new_start",
+     "if !before.on || before.rest != now.rest {", "if !before.on {"),
     ("shim-forgets-a-program", BOOT, "a_harmless_change_lets_nothing_new_start",
      "p == program && f >= from", "f >= from"),
     ("shim-starts-older-programs", BOOT, "a_harmless_change_lets_nothing_new_start",

@@ -72,7 +72,9 @@ of this holds:
   was trusted. The old ones ran out in 2026. The same goes for what was used to start this computer.
 - Everything that was blocked still is, also by shim, whose own blocklist has a date and the oldest version of each
   program that may start.
-- Everything else is the same, including the certificate that shim has for the rest of the system.
+- Everything else is the same, including the certificate that shim has for the rest of the system. That is the one of
+  the distribution, not of a single kernel, so kernel updates do not count as a change. A kernel that you signed yourself
+  does, and so does going back from it.
 
 Otherwise the PIN needs to be set again. So someone who weakens Secure Boot and waits for the user to sign in gains
 nothing. Whoever can sign with a key that was trusted all along could start another system before the update too, and that
@@ -100,6 +102,12 @@ that user's session is on screen.
 replace disk encryption.** Without it, the thief can read everything else on the disk, and can guess the login
 password without any limit, from `/etc/shadow`, the keyring, or the second item above. All three take the same
 guess. With LUKS, none of them can be read.
+
+**Not: someone who changes the computer and gives it back.** On a usual Debian system `/boot` is not encrypted, and
+Secure Boot does not check the initrd there. Whoever can write to that disk can put a program into the initrd that keeps
+the disk password when you type it next. PCR 7 stays the same, and by the time `tessd` starts, such a program could
+already control it. No PIN check can help against that. What does is a kernel and initrd that are signed as one file, with
+a disk key that the TPM gives only to that file and a PIN.
 
 **A thief who also knows the PIN** can unlock a computer that is on and locked, and use `sudo`. After a restart they need
 the password. They cannot learn it from tess, or open the keyring with the PIN. Do not use a PIN that others see you type.

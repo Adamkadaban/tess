@@ -37,10 +37,11 @@ Your login password always signs you in and unlocks your saved passwords.
   systemd-homed are not supported.
 - **You forgot the PIN:** choose **Change PIN** in Tess. When your desktop asks for your PIN or password, use the password.
 - **After an update:** your PIN keeps working if the update only made Secure Boot stricter, or replaced Microsoft's old
-  keys with their new ones. Sign in with your password once, as you do after every restart.
+  keys with their new ones. Sign in with your password once, as you do after every restart. Kernel updates from Debian
+  do not change anything for the PIN.
 - **The PIN stopped working:** the lock screen and Tess say why. Set a new one with your password. This happens when
-  Secure Boot was turned off or trusts something new, or when the TPM was cleared. If Secure Boot was only turned off,
-  turning it on again brings the PIN back.
+  Secure Boot was turned off or trusts something new, when you start a kernel that is signed with a different key, or when
+  the TPM was cleared. If Secure Boot was only turned off, turning it on again brings the PIN back.
 - **You changed your password:** the PIN keeps working.
 - **An administrator changed your password:** the PIN keeps working too. Face waits until you typed the PIN once. GNOME asks for the old password to open your saved passwords, as it does without tess.
 

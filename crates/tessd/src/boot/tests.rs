@@ -214,7 +214,7 @@ fn whatever_lets_more_start_needs_a_new_pin() {
             after(|c| c.shim = Some("sbat,1,99999999999\n")),
             Unknown,
         ),
-        ("another vendor", after(|c| c.vendor = b"thief"), Unknown),
+        ("another vendor", after(|c| c.vendor = b"thief"), Kernel),
         (
             "used what is not allowed",
             after(|c| c.allowed.retain(|c| *c != b"others")),
@@ -237,6 +237,21 @@ fn whatever_lets_more_start_needs_a_new_pin() {
     let mut off = computer();
     off.on = 0;
     assert_eq!(compare(&off.log(), &computer().log()), Err(Unknown));
+}
+
+/// A kernel that someone signed on their own computer, and the way back. Upgrades of the kernel come with the same
+/// certificate, so nothing is measured that was not before.
+#[test]
+fn a_kernel_with_another_key_needs_a_new_pin() {
+    let stock = computer().log();
+    let mut own = stock.clone();
+    own.push(named(AUTHORITY, SHIM, "MokListRT", b"mine"));
+    assert_eq!(compare(&own, &stock), Err(Reason::Kernel));
+    assert_eq!(compare(&stock, &own), Err(Reason::Kernel));
+    assert_eq!(compare(&own, &own), Ok(()));
+    // What is not what the TPM knows does not get to say why.
+    *own.last_mut().unwrap().data.last_mut().unwrap() ^= 1;
+    assert_eq!(compare(&stock, &own), Err(Reason::Unknown));
 }
 
 /// The certificates themselves would be real here, so only their hashes.

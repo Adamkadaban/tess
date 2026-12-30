@@ -129,6 +129,8 @@ pub enum Reason {
     Certificate,
     /// Something that was blocked no longer is.
     Unblocked,
+    /// shim started a kernel or boot loader with another key.
+    Kernel,
     /// Anything that is not understood.
     Unknown,
 }
@@ -190,11 +192,30 @@ pub fn harmless<T: PartialEq>(
 
 /// [`harmless`] for two logs. Whoever calls this has compared both with what the TPM says.
 pub fn compare(before: &[Event], now: &[Event]) -> Result<(), Reason> {
-    let now = setup(now).ok_or(Reason::Unknown)?;
-    if !now.on {
+    let is = setup(now).ok_or(Reason::Unknown)?;
+    if !is.on {
         return Err(Reason::Off);
     }
-    harmless(&setup(before).ok_or(Reason::Unknown)?, &now, &SUCCESSORS)
+    let was = setup(before).ok_or(Reason::Unknown)?;
+    harmless(&was, &is, &SUCCESSORS).map_err(|reason| {
+        // Only says why. It is refused either way.
+        let another = was.on && started_with(before) != started_with(now);
+        match reason {
+            Reason::Unknown if another => Reason::Kernel,
+            reason => reason,
+        }
+    })
+}
+
+/// The keys that shim started the kernel and boot loader with.
+fn started_with(events: &[Event]) -> Vec<&[u8]> {
+    let by_shim = |e: &&Event| {
+        e.kind == AUTHORITY
+            && Sha256::digest(&e.data).as_slice() == e.digest
+            && variable(&e.data)
+                .is_some_and(|(owner, name, _)| owner == SHIM && name != b"SbatLevel")
+    };
+    events.iter().filter(by_shim).map(|e| &*e.digest).collect()
 }
 
 /// What `PolicyPCR` compares, for PCR 7 alone, if these are all that was measured into it.
