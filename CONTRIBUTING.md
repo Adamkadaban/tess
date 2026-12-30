@@ -50,11 +50,12 @@ VM with a virtual TPM for it, which also needs
 export TESS_TEST_VM=yes           # inside the disposable VM only
 deploy/install.sh
 tests/e2e.sh
-tests/upgrade.sh OLD.deb NEW.deb  # repeat for 0.6.0 and 0.7.1
+tests/upgrade.sh OLD.deb NEW.deb  # repeat for 0.6.0, 0.7.1 and 0.8.0
 tests/face.sh SESSIONS MODELS       # recordings made with tools/mockir
 tests/camera.sh SESSIONS            # needs the linux-image-amd64 kernel
 tests/lockscreen.sh SCENES MODELS   # needs GNOME
 tests/app.sh SCENES MODELS          # after lockscreen.sh
+tests/upgrade-session.sh OLD.deb NEW.deb SCENES MODELS # with someone signed in. Repeat for 0.7.1 and 0.8.0
 tests/reboot.sh prepare             # restart, then:
 tests/reboot.sh
 tests/secure-boot.sh                # says how. Updates the VM's Secure Boot, so once per VM
@@ -67,7 +68,7 @@ For a release, use a clean checkout on the disposable VM with the verification t
 It needs 16 GB of memory, a 128 GB disk, a desktop and the `linux-image` kernel of its architecture.
 The dependency gate uses `cargo-audit` 0.23.0 and records the advisory database revision and a CycloneDX inventory
 of every Rust package in `Cargo.lock`, including build and test dependencies.
-Set `TESS_TEST_VM=yes`, then run `verify/release.sh prepare SESSIONS SCENES MODELS V0.6_DEB V0.7_DEB`. Supply
+Set `TESS_TEST_VM=yes`, then run `verify/release.sh prepare SESSIONS SCENES MODELS V0.6_DEB V0.7_DEB V0.8_DEB`. Supply
 verified historical packages for the target architecture. Reboot and run
 `verify/release.sh finish`. It writes the tested package, commit, tool versions, logs and SHA-256 manifest under
 `dist/verified/`. A development build is not release evidence. On a separate trusted machine, run

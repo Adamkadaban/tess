@@ -2,6 +2,15 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.8.1 (2026-12-30)
+
+- After updating from 0.7 or earlier, face works again once you sign out and back in. The lock screen now says so, and not
+  "No face found".
+- What the camera says on the lock screen no longer moves onto your picture.
+- Face asks for your PIN once after Tess was updated. The lock screen now mentions the update, and drops the note once
+  you typed it.
+- If the PIN stops because the kernel is signed with a different key, the lock screen and Tess say so.
+
 ## 0.8.0 (2026-12-29)
 
 - Your PIN keeps working after most Secure Boot updates. Until now, each of them ended it. For a PIN you already have,

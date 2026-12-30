@@ -23,7 +23,7 @@ checked() {
     "$@" >"$work/$name.log" 2>&1 || { tail -30 "$work/$name.log" >&2; return 1; }
     (cd "$work" && sha256sum "$name.log") >>"$record"
     case "$name" in
-        install|upgrade-*|acceptance|face|camera|lockscreen|app|prepare-reboot|reboot|lifecycle)
+        install|upgrade-*|session-*|acceptance|face|camera|lockscreen|app|prepare-reboot|reboot|lifecycle)
             if [[ "$name" == lifecycle ]]; then
                 # The last step purges the package. The test took this reading after reinstall.
                 pair=$(sed -nE 's/^config-at-reinstall: ([0-9a-f]{64} [0-9a-f]{64})$/\1/p' "$work/lifecycle.log")
@@ -50,11 +50,12 @@ input_digest() {
 
 case "${1:-}" in
 prepare)
-    [[ $# == 6 ]] || { echo "Usage: $0 prepare SESSIONS SCENES MODELS V0.6_DEB V0.7_DEB" >&2; exit 2; }
+    [[ $# == 7 ]] || { echo "Usage: $0 prepare SESSIONS SCENES MODELS V0.6_DEB V0.7_DEB V0.8_DEB" >&2; exit 2; }
     sessions=$(realpath -e "$2"); scenes=$(realpath -e "$3"); models=$(realpath -e "$4")
-    previous6=$(realpath -e "$5"); previous7=$(realpath -e "$6")
+    previous6=$(realpath -e "$5"); previous7=$(realpath -e "$6"); previous8=$(realpath -e "$7")
     [[ -d "$sessions" && -d "$scenes" && -d "$models" ]]
-    [[ "$(dpkg-deb -f "$previous6" Version)" == 0.6.0 && "$(dpkg-deb -f "$previous7" Version)" == 0.7.1 ]]
+    [[ "$(dpkg-deb -f "$previous6" Version)" == 0.6.0 && "$(dpkg-deb -f "$previous7" Version)" == 0.7.1 &&
+       "$(dpkg-deb -f "$previous8" Version)" == 0.8.0 ]]
     mkdir -p "$(dirname "$work")"
     mkdir "$work" || { echo 'A run for this commit and architecture already exists.' >&2; exit 1; }
     # Only this directory has to be private. dpkg-deb refuses to build from private ones.
@@ -86,6 +87,9 @@ prepare)
     (cd "$work" && sha256sum "$package") >>"$record"
     checked upgrade-06 tests/upgrade.sh "$previous6" "$work/$package"
     checked upgrade-07 tests/upgrade.sh "$previous7" "$work/$package"
+    checked upgrade-08 tests/upgrade.sh "$previous8" "$work/$package"
+    checked session-07 tests/upgrade-session.sh "$previous7" "$work/$package" "$scenes" "$models"
+    checked session-08 tests/upgrade-session.sh "$previous8" "$work/$package" "$scenes" "$models"
     sudo install -m 0644 "$work/payload/etc/tess/face.toml" /etc/tess/face.toml
     checked install sudo apt-get install -qy --reinstall "$work/$package"
     checked acceptance tests/e2e.sh
@@ -104,6 +108,7 @@ prepare)
       dpkg-deb -f "$work/$package" Depends;
       sha256sum Cargo.lock rust-toolchain.toml deploy/face.toml.example deploy/models.sha256 verify/refinement/lake-manifest.json;
       input_digest "predecessor-0.6.deb" "$previous6"; input_digest "predecessor-0.7.deb" "$previous7";
+      input_digest "predecessor-0.8.deb" "$previous8";
       input_digest tla2tools.jar "${TLA:-$HOME/tla}/tla2tools.jar";
       input_digest CommunityModules-deps.jar "${TLA:-$HOME/tla}/CommunityModules-deps.jar";
     } >"$work/tools.log" 2>&1
@@ -137,5 +142,5 @@ finish)
     touch "$work/complete"
     echo "Checked release candidate: $out"
     ;;
-*) echo "Usage: $0 prepare SESSIONS SCENES MODELS V0.6_DEB V0.7_DEB | finish" >&2; exit 2 ;;
+*) echo "Usage: $0 prepare SESSIONS SCENES MODELS V0.6_DEB V0.7_DEB V0.8_DEB | finish" >&2; exit 2 ;;
 esac

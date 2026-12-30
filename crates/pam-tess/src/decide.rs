@@ -42,6 +42,10 @@ pub fn face(answer: &Answer) -> (Option<&'static str>, c_int) {
                 Some("Your face needs to be set up again"),
                 PAM_AUTHINFO_UNAVAIL,
             ),
+            DenyReason::LockScreenOutdated => (
+                Some("Tess was updated. Sign out and back in to use face"),
+                PAM_AUTHINFO_UNAVAIL,
+            ),
             _ => (Some("The camera is not available"), PAM_AUTHINFO_UNAVAIL),
         },
         _ => (None, PAM_AUTHINFO_UNAVAIL),
@@ -104,6 +108,7 @@ mod tests {
             (FaceNotSeen, PAM_AUTH_ERR, PAM_IGNORE),
             (FaceTooDark, PAM_AUTH_ERR, PAM_IGNORE),
             (FaceOutdated, PAM_AUTHINFO_UNAVAIL, PAM_IGNORE),
+            (LockScreenOutdated, PAM_AUTHINFO_UNAVAIL, PAM_IGNORE),
             (NotPermitted, PAM_AUTHINFO_UNAVAIL, PAM_IGNORE),
             (PinThrottled, PAM_AUTHINFO_UNAVAIL, PAM_IGNORE),
             (WrongCredential, PAM_AUTHINFO_UNAVAIL, PAM_AUTH_ERR),
@@ -119,6 +124,8 @@ mod tests {
         }
         let outdated = face(&denied(FaceOutdated)).0.unwrap();
         assert!(outdated.contains("set up again"));
+        let updated = face(&denied(LockScreenOutdated)).0.unwrap();
+        assert!(updated.contains("Sign out"));
     }
 
     #[test]

@@ -65,6 +65,8 @@ function keep(change) {
         });
 }
 
+const sentence = text => text.charAt(0).toUpperCase() + text.slice(1);
+
 export const startsWithFace = () => last.face;
 
 export class FaceControl {
@@ -196,6 +198,8 @@ export class Ways {
         this.touched = false;
         // Someone typed or chose in this prompt, so nothing else is chosen for them.
         this._picked = false;
+        // Why face cannot be used, while the note says so.
+        this._why = '';
         this._timer = 0;
 
         this._note = new St.Label({
@@ -225,6 +229,7 @@ export class Ways {
         }
         this._note.connect('destroy', () => this._stopTimer());
         this._note.connect('notify::allocation', () => this._place());
+        prompt._mainBox.connectObject('notify::allocation', () => this._place(), this._note);
         this._verifier.tessWays = this;
     }
 
@@ -331,8 +336,13 @@ export class Ways {
                 this.choose(this._first());
             else if (!this._can(this._way) || !this._picked && this._way === 'password' && this._toType() === 'pin')
                 this.choose(this._toType());
-            if (known.face_enrolled && !known.face_ready && known.face_note && this._note.text === '')
-                this.say(known.face_note);
+            // The last prompt knew less, and the camera looks already.
+            else if (this._looking && !this.touched && this._way !== 'face' && this._can('face'))
+                this.choose('face');
+            const why = sentence(known.face_enrolled && !known.face_ready && known.face_note || '');
+            if (['', this._why].includes(this._note.text) && this._note.text !== why)
+                this.say(why || this._hint);
+            this._why = this._note.text === why ? why : '';
         }
         this._present();
         if (this.typed)
@@ -380,10 +390,16 @@ export class Ways {
         this._place();
     }
 
+    // An actor that waits to be placed again says that its y is 0. If it then stays where it was, nobody hears of that.
     _place() {
-        const middle = actor => actor.y + actor.height / 2;
+        const middle = actor => {
+            const box = actor.get_allocation_box();
+            return (box.y1 + box.y2) / 2;
+        };
         const face = this._active && this._way === 'face';
-        this._note.translation_y = face ? middle(this._prompt._mainBox) - middle(this._note) : 0;
+        const up = face ? middle(this._prompt._mainBox) - middle(this._note) : 0;
+        // Neither has a place yet.
+        this._note.translation_y = Number.isFinite(up) ? up : 0;
     }
 
     // PAM asks. GNOME sets its own hint each time. What was typed before the question is looked at again.
@@ -399,7 +415,7 @@ export class Ways {
 
     say(text, bad = false) {
         const before = this._note.text;
-        this._note.text = text.charAt(0).toUpperCase() + text.slice(1);
+        this._note.text = sentence(text);
         if (bad)
             this._note.add_style_class_name('tess-bad');
         else
@@ -510,6 +526,9 @@ export class Ways {
 
     succeeded(service) {
         wrongPins = 0;
+        // Whatever kept face from being used, this may have changed it.
+        if (known)
+            known = {...known, face_note: null};
         if (service === SERVICE) {
             keep({face: true});
         } else if (this._active && this._tried) {

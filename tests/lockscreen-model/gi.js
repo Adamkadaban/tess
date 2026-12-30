@@ -481,6 +481,12 @@ class Actor extends GObjectObject {
 
     set_pivot_point() {}
 
+    // Where it really is. While it waits to be placed again, `y` is 0, as in Clutter.
+    get_allocation_box() {
+        const {top = this.y} = this;
+        return {x1: 0, y1: top, x2: this.width, y2: top + this.height};
+    }
+
     add_constraint() {}
 
     add_action() {}

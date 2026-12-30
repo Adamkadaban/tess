@@ -1,3 +1,11 @@
+tess (0.8.1) unstable; urgency=medium
+
+  * Say that face needs a new sign-in when the lock screen is older than tessd.
+  * Keep what the camera says on the lock screen in its place.
+  * Say when the PIN stopped because of another kernel key.
+
+ -- Adam Hassan <adamkadaban@gmail.com>  Wed, 30 Dec 2026 13:45:00 -0800
+
 tess (0.8.0) unstable; urgency=medium
 
   * Keep the PIN after Secure Boot updates that let nothing new start.

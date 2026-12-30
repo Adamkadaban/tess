@@ -100,6 +100,46 @@ holds('the ring stops if GDM cannot start face', 'space open', {faceStarts: fals
         assert.equal(note, "Couldn't recognize you");
     });
 
+holds('a PIN that turns face on again also ends the note about it',
+    'space open ask:own status:0:noFace 1 1 ways:200 accept lock space open', {session: true, answers: ['noFace', 'ready']},
+    async ({room, note, way}) => {
+        assert.equal(note, '');
+        assert.equal(way, 'pin');
+        await room.apply('status:1:ready');
+        assert.equal(room.ways._way, 'face');
+        assert.equal(room.ways._note.text, '');
+        assert.deepEqual(room.notes, []);
+    });
+holds('the note goes when tessd says that face works again', 'space open status:0:noFace', {answers: ['noFace', 'ready']},
+    async ({room, note}) => {
+        assert.equal(note, 'Too many face attempts; use your PIN');
+        const {remember} = await extensionModule('ways.js');
+        remember(STATUS.ready);
+        // Otherwise choosing face takes the note with it.
+        room.ways.touched = true;
+        room.ways._apply();
+        assert.equal(room.ways._way, 'pin');
+        assert.equal(room.ways._note.text, '');
+    });
+holds('but not to a way that someone chose', 'space open pin status:0:ready', {}, ({way}) => assert.equal(way, 'pin'));
+holds('what the camera says stays on the field while GNOME places things again', 'space open face:looks', {},
+    ({room: {prompt, ways}, way}) => {
+        assert.equal(way, 'face');
+        const {_mainBox: field} = prompt;
+        field.top = 160;
+        ways._note.top = 230;
+        ways._present();
+        assert.equal(ways._note.translation_y, -70);
+        field.top = 180;
+        field.emit('notify::allocation');
+        assert.equal(ways._note.translation_y, -50);
+        field.top = NaN;
+        ways._present();
+        assert.equal(ways._note.translation_y, 0);
+        ways.choose('pin');
+        assert.equal(ways._note.translation_y, 0);
+    });
+
 for (const locked of ['lock', 'lock-keys', 'sleep']) {
     holds(`P15: after "${locked}", moving the mouse does not open the prompt`, 'active', {locked},
         ({room, asked}) => {

@@ -8,14 +8,14 @@ from pathlib import Path
 
 CHECKS = [
     "format", "lint", "tests", "wire", "receipts", "abi", "lean", "kernel", "tla", "refinement",
-    "kani", "desktop", "package", "upgrade-06", "upgrade-07", "install", "acceptance", "face",
-    "camera", "lockscreen", "app", "prepare-reboot", "tools", "reboot", "lifecycle", "fixtures",
+    "kani", "desktop", "package", "upgrade-06", "upgrade-07", "upgrade-08", "session-07", "session-08",
+    "install", "acceptance", "face", "camera", "lockscreen", "app", "prepare-reboot", "tools", "reboot", "lifecycle", "fixtures",
     "configurations", "payload", "materials", "advisories",
 ]
 PUBLIC_LOGS = {"tools.log", "configurations.log", "fixtures.log"}
 PUBLIC_JSON = {"materials.log": "materials.cdx.json", "advisories.log": "advisories.json"}
-CONFIG_PHASES = {"upgrade-06", "upgrade-07", "install", "acceptance", "face", "camera", "lockscreen", "app",
-                 "prepare-reboot", "reboot", "lifecycle"}
+CONFIG_PHASES = {"upgrade-06", "upgrade-07", "upgrade-08", "session-07", "session-08", "install", "acceptance", "face",
+                 "camera", "lockscreen", "app", "prepare-reboot", "reboot", "lifecycle"}
 HEX = r"[0-9a-f]{64}"
 
 

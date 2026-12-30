@@ -8,6 +8,9 @@ case "$1" in
       echo "tess: /etc/pam.d/common-auth was edited by hand or tess is switched off there, so nothing asks for" >&2
       echo "tess: the PIN yet. 'sudo pam-auth-update --force' adds it and replaces those edits." >&2
     fi
+    if [ -n "$2" ] && dpkg --compare-versions "$2" lt 0.8.0; then
+      echo "tess: sign out and back in to use face again."
+    fi
     ;;
 esac
 

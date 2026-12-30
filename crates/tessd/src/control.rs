@@ -1,19 +1,37 @@
 //! A GDM face conversation needs two clients: root PAM and the user's lock screen.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::sys::socket::{MsgFlags, recv};
 use tess_proto::{DenyReason, Request, Response, write_message};
 
 const MAX_CONTROLS: usize = 32;
+/// Longer than a face check takes from asking tessd whether it may to asking for it.
+const SETTLED: Duration = Duration::from_secs(5);
 
-#[derive(Default)]
-pub struct Controls(Mutex<HashMap<u32, Arc<Control>>>);
+pub struct Controls {
+    started: Instant,
+    live: Mutex<HashMap<u32, Arc<Control>>>,
+    /// Whose lock screen has had one since tessd started. Those before 0.8 never do, and GNOME goes on running the one it
+    /// has until the user signs out.
+    seen: Mutex<HashSet<u32>>,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            live: Mutex::default(),
+            seen: Mutex::default(),
+        }
+    }
+}
 
 struct Control {
     uid: u32,
@@ -67,11 +85,21 @@ impl Controls {
                 });
             }
             let uid = uid_of(user).ok_or_else(denied)?;
-            let all = self.0.lock().unwrap();
+            let all = self.live.lock().unwrap();
             let control = all
                 .get(&uid)
                 .filter(|c| c.user == *user && c.live())
-                .ok_or_else(denied)?;
+                .ok_or_else(|| {
+                    // One that began before tessd restarted may have had its control with the last one.
+                    let seen = self.seen.lock().unwrap().contains(&uid);
+                    if seen || self.started.elapsed() < SETTLED {
+                        return denied();
+                    }
+                    Response::Denied {
+                        reason: DenyReason::LockScreenOutdated,
+                        message: "sign out and back in to use face".into(),
+                    }
+                })?;
             return Ok(Gate(Some(Arc::downgrade(control))));
         }
 
@@ -93,7 +121,7 @@ impl Controls {
         }
         control.stream.set_read_timeout(None)?;
         {
-            let mut all = self.0.lock().unwrap();
+            let mut all = self.live.lock().unwrap();
             if (!all.contains_key(&uid) && all.len() >= MAX_CONTROLS) || !control.live() {
                 drop(all);
                 write_message(&mut out, &denied())?;
@@ -103,13 +131,14 @@ impl Controls {
                 // Retire running jobs and wake the old holder, even if its client never closes.
                 let _ = old.stream.shutdown(Shutdown::Both);
             }
+            self.seen.lock().unwrap().insert(uid);
         }
         let sent = write_message(&mut out, &Response::Ok);
         if sent.is_ok() {
             // Holds one of the bounded caller slots, not a camera slot or the engine lock.
             let _ = recv(control.stream.as_raw_fd(), &mut [0], MsgFlags::MSG_PEEK);
         }
-        let mut all = self.0.lock().unwrap();
+        let mut all = self.live.lock().unwrap();
         if all.get(&uid).is_some_and(|c| Arc::ptr_eq(c, &control)) {
             all.remove(&uid);
         }
@@ -123,7 +152,6 @@ impl Controls {
 mod tests {
     use super::*;
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
     use tess_proto::read_message;
 
     fn register(
@@ -185,7 +213,38 @@ mod tests {
         assert!(!job.permits(1000));
         assert!(gate().is_err());
         replacement.join().unwrap();
-        assert!(controls.0.lock().unwrap().is_empty());
+        assert!(controls.live.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_lock_screen_from_before_an_update_is_told_apart_from_one_that_stopped() {
+        let mut controls = Controls::default();
+        let first = controls.gate(0, &gdm("ann"), |_| Some(1000));
+        assert!(matches!(
+            first,
+            Err(Response::Denied {
+                reason: DenyReason::FaceNotSeen,
+                ..
+            })
+        ));
+        controls.started -= SETTLED;
+        let controls = Arc::new(controls);
+        let why = |uid| match controls.gate(0, &gdm("ann"), |_| Some(uid)) {
+            Err(Response::Denied { reason, .. }) => reason,
+            _ => panic!("nobody holds a control"),
+        };
+        assert_eq!(why(1000), DenyReason::LockScreenOutdated);
+        // Someone else's says nothing about this one, and neither does one that was refused.
+        for (peer, owner) in [(1001, 1001), (1000, 1001)] {
+            let (_, shell, worker) = register(&controls, peer, owner, "ann");
+            drop(shell);
+            worker.join().unwrap();
+        }
+        assert_eq!(why(1000), DenyReason::LockScreenOutdated);
+        let (_, shell, worker) = register(&controls, 1000, 1000, "ann");
+        drop(shell);
+        worker.join().unwrap();
+        assert_eq!(why(1000), DenyReason::FaceNotSeen);
     }
 
     #[test]
@@ -209,7 +268,7 @@ mod tests {
             drop(shell);
             worker.join().unwrap();
         }
-        assert!(controls.0.lock().unwrap().is_empty());
+        assert!(controls.live.lock().unwrap().is_empty());
     }
 
     #[test]

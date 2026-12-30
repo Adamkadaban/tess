@@ -206,6 +206,8 @@ pub enum DenyReason {
     FaceTooDark,
     /// The stored face cannot be used any more, for example with another camera.
     FaceOutdated,
+    /// The lock screen that is running is older than tessd. It is replaced at the next sign-in.
+    LockScreenOutdated,
     FaceUnavailable,
     /// What is stored for the user cannot be read, so it can only be removed.
     StateUnreadable,

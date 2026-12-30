@@ -1400,7 +1400,7 @@ impl Engine {
         let session = self.established.get(&uid).ok_or_else(|| {
             deny(
                 DenyReason::FaceNotEstablished,
-                "PIN or password required after restart",
+                "PIN or password needed after a restart or update",
             )
         })?;
         let age = self.system.since_boot().saturating_sub(session.signed_in);
