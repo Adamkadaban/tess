@@ -2,10 +2,6 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
-
-- If the PIN stops because the kernel is signed with a different key, the lock screen and Tess say so.
-
 ## 0.8.0 (2026-12-29)
 
 - Your PIN keeps working after most Secure Boot updates. Until now, each of them ended it. For a PIN you already have,
