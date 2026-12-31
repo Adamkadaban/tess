@@ -48,19 +48,12 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -qy elan openjdk-21-jre-headless libtss2-dev libpam0g-dev libcrypt-dev
+          sudo apt-get install -qy ant elan openjdk-21-jdk-headless libtss2-dev libpam0g-dev libcrypt-dev
           echo "/usr/lib/jvm/java-21-openjdk-amd64/bin" >>"$GITHUB_PATH"
       - name: Install the trace checker dependencies
         run: |
-          mkdir -p "$RUNNER_TEMP/tla"
-          cd "$RUNNER_TEMP/tla"
+          verify/tla/tools.sh "$RUNNER_TEMP/tla"
           echo "TLA=$RUNNER_TEMP/tla" >>"$GITHUB_ENV"
-          curl -fsSLO --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          curl -fsSLO --retry 3 https://github.com/tlaplus/CommunityModules/releases/download/202612160103/CommunityModules-deps.jar
-          sha256sum -c <<'SUMS'
-          660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  tla2tools.jar
-          60d010f11a2711cd9848d52add7cee0493e235e6b67f00b078c594626cf48eb8  CommunityModules-deps.jar
-          SUMS
       - run: verify/lean/run.sh && verify/tla/run.sh replay
   refinement:
     runs-on: ubuntu-24.04

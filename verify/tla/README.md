@@ -11,8 +11,9 @@ with the real engine step by step.
 ONLY="last try" ./run.sh code   # one mistake of mutants.txt
 ```
 
-It needs Java 21, Rust, and in `~/tla` (or `$TLA`): `tla2tools.jar` and `CommunityModules-deps.jar` from TLA+, and
-[Apalache](https://apalache-mc.org) 0.63 as `apalache-*/`. It fails on any problem. Logs are in `out/`.
+It needs Java 21, Rust, and in `~/tla` (or `$TLA`): `tla2tools.jar` and `CommunityModules-deps.jar` from TLA+, which
+`./tools.sh ~/tla` puts there, and [Apalache](https://apalache-mc.org) 0.63 as `apalache-*/`. It fails on any problem.
+Logs are in `out/`.
 
 | File | What it is |
 | --- | --- |
