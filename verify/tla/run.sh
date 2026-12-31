@@ -49,10 +49,11 @@ breaks() {
 model() {
   say "every state of the model within the bounds"
   holds one-user Tess Tess.cfg
-  holds two-users Tess Pair.cfg
+  # With more workers, TLC counts steps too high at times, and leaves out what is within the limit of Short.
+  WORKERS=1 holds two-users Tess Pair.cfg
   holds boot-changes Tess Boot.cfg
   sed 's/Users = .*/Users = {"ann", "bob"}/; s/Askers = .*/Askers = {"root"}/; s/World = .*/World = {"boot"}/; $aCONSTRAINT Short' Boot.cfg >"$OUT/boot-two.cfg"
-  holds boot-changes-for-two Tess "$OUT/boot-two.cfg"
+  WORKERS=1 holds boot-changes-for-two Tess "$OUT/boot-two.cfg"
   for tries in 5 6 7; do
     sed "s/MaxTries = .*/MaxTries = $tries/" Tries.cfg >"$OUT/tries.cfg"
     holds "shared-$tries-tries" Tries "$OUT/tries.cfg"
