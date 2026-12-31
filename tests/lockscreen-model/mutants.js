@@ -1,8 +1,10 @@
 // Breaks the extension on purpose, one way at a time. The tests must notice each, and for the right reason.
 
-import {spawnSync} from 'node:child_process';
+import {execFile, spawnSync} from 'node:child_process';
 import fs from 'node:fs';
+import {availableParallelism} from 'node:os';
 import path from 'node:path';
+import {promisify} from 'node:util';
 
 import {EXTENSION, ROOT} from './loader.js';
 
@@ -90,10 +92,11 @@ const MUTANTS = [
         ' && !this._preemptiveAnswer', ''],
 ];
 
-let missed = 0;
-const dir = path.join(ROOT, 'target/mutant', path.basename(EXTENSION));
-for (const [name, reason, file, ...changes] of MUTANTS) {
-    fs.rmSync(dir, {recursive: true, force: true});
+const execute = promisify(execFile);
+const base = path.join(ROOT, 'target/mutant');
+
+async function isCaught([name, reason, file, ...changes], number) {
+    const dir = path.join(base, String(number), path.basename(EXTENSION));
     fs.cpSync(EXTENSION, dir, {recursive: true});
     let text = fs.readFileSync(path.join(dir, file), 'utf8');
     for (let i = 0; i < changes.length; i += 2) {
@@ -105,16 +108,27 @@ for (const [name, reason, file, ...changes] of MUTANTS) {
     // One that is not even JavaScript shows nothing.
     if (spawnSync(process.execPath, ['--input-type=module', '--check'], {input: text}).status !== 0)
         throw new Error(`"${name}" is not JavaScript`);
-    const {status, stdout} = spawnSync(process.execPath, ['--test', '--test-reporter=tap', path.join(import.meta.dirname, 'lockscreen.test.js')],
-        {env: {...process.env, TESS_EXTENSION: dir}, encoding: 'utf8', maxBuffer: 2 ** 27});
-    const caught = status !== 0 && reason.test(stdout);
+    const test = path.join(import.meta.dirname, 'lockscreen.test.js');
+    const {code = 0, stdout} = await execute(process.execPath, ['--test', '--test-reporter=tap', test],
+        {env: {...process.env, TESS_EXTENSION: dir}, encoding: 'utf8', maxBuffer: 2 ** 27}).catch(failure => failure);
+    const caught = code !== 0 && reason.test(stdout);
     console.log(`${caught ? 'caught' : 'MISSED'}: ${name}`);
-    if (!caught) {
-        missed++;
-        if (process.env.VERBOSE)
-            console.log(stdout.slice(0, 6000));
-    }
+    if (!caught && process.env.VERBOSE)
+        console.log(stdout.slice(0, 6000));
+    return caught;
 }
-fs.rmSync(path.dirname(dir), {recursive: true, force: true});
-console.log(`${MUTANTS.length - missed} of ${MUTANTS.length} mutants caught`);
-process.exitCode = missed ? 1 : 0;
+
+fs.rmSync(base, {recursive: true, force: true});
+const waiting = [...MUTANTS.entries()];
+let caught = 0;
+// Each has a directory of its own, so they can run side by side.
+await Promise.all(Array.from({length: Number(process.env.WORKERS) || availableParallelism()}, async () => {
+    for (let next; (next = waiting.shift());) {
+        const [number, mutant] = next;
+        if (await isCaught(mutant, number))
+            caught++;
+    }
+}));
+fs.rmSync(base, {recursive: true, force: true});
+console.log(`${caught} of ${MUTANTS.length} mutants caught`);
+process.exitCode = caught === MUTANTS.length ? 0 : 1;

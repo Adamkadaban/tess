@@ -37,7 +37,7 @@ So are these. They check that tess keeps the promises in `verify/PROPERTIES.md`.
 verify/tla/run.sh       # what tessd decides, with TLA+
 verify/lean/run.sh      # the same, proven in Lean
 verify/kani.sh          # Rust code that decides or is unsafe, with Kani and Miri. Takes about an hour
-verify/lockscreen.sh    # the lock screen, with Node and Z3
+verify/lockscreen.sh    # the lock screen, with Node and Z3. CI runs its two parts side by side
 verify/refinement/run.sh # the Rust reserve decision and its Lean contract, with cargo-hax 0.5.1
 verify/tla/run.sh replay # three fresh Rust engine traces through both Lean and TLA+
 ```

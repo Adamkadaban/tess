@@ -8,6 +8,8 @@ be a step of this model, which allows more than the real code does. P12 is in PR
 a row, nothing is sent without Enter until the screen was unlocked."""
 
 import json
+import multiprocessing
+import os
 import sys
 
 from z3 import (And, Bool, BoolVal, Function, If, Implies, Int, IntSort, IntVal, Not, Or, BoolSort, Real, RealVal,
@@ -215,13 +217,37 @@ def plain(step):
 def agree(files):
     """Every step of the real code is one of the model, and keeps the invariant."""
     real = {json.dumps(s) for file in files for s in json.load(open(file))}
-    steps = {plain(json.loads(s)) for s in real}
+    steps = sorted({plain(json.loads(s)) for s in real})
+    workers = os.cpu_count() or 1
+    # Each step is checked on its own, so it does not matter which process does it.
+    parts = [steps[i::workers] for i in range(workers)]
+    with multiprocessing.get_context("spawn").Pool(workers) as pool:
+        results = pool.map(outside, parts, chunksize=1)
+    counts = {}
+    for step in steps:
+        op = json.loads(step)[0]
+        counts[op] = counts.get(op, 0) + 1
+    checked = sum(n for n, _ in results)
+    bad = [note for _, notes in results for note in notes]
+    for note in bad[:5]:
+        print(note)
+    if bad:
+        sys.exit(f"{len(bad)} of {len(steps)} different steps of the real code are not in the model")
+    if checked != len(steps):
+        sys.exit(f"only {checked} of {len(steps)} steps were checked")
+    if not {"fire", "ask", "text", "choose"} <= counts.keys():
+        sys.exit("the exploration did not reach every kind of step")
+    print(f"the real code agrees with the model in all {len(real)} different steps, {len(steps)} kinds: {counts}")
+
+
+def outside(steps):
+    """How many of these steps were checked, and those that are not in the model."""
     texts = {"": 0}
     a, b = State("0"), State("1")
     own, early, sent = Bool("own"), Bool("early"), Bool("sent")
     solver = Solver()
     solver.add(TEXTS)
-    counts, bad = {}, 0
+    checked, bad = 0, []
 
     def is_state(s, seen):
         text, snap = (texts.setdefault(seen[k], len(texts)) for k in ("text", "snap"))
@@ -239,8 +265,8 @@ def agree(files):
             facts += [digits(texts[t]) == word.isdigit(), length(texts[t]) == len(word)]
         return facts
 
-    for op, args, before, after in map(json.loads, sorted(steps)):
-        counts[op] = counts.get(op, 0) + 1
+    for op, args, before, after in map(json.loads, steps):
+        checked += 1
         # The timer has just called, so its time is over.
         time = [a.now >= a.started + GRACE] if op == "fire" else []
         solver.push()
@@ -249,17 +275,12 @@ def agree(files):
         if op == "fire":
             solver.add(sent == args["sent"])
         if solver.check() != sat:
-            bad += 1
-            if bad <= 5:
-                print(f"NOT IN THE MODEL: {op} {args}\n  before {before}\n  after  {after}")
+            bad.append(f"NOT IN THE MODEL: {op} {args}\n  before {before}\n  after  {after}")
         solver.pop()
-    if bad:
-        sys.exit(f"{bad} of {len(steps)} different steps of the real code are not in the model")
-    if not {"fire", "ask", "text", "choose"} <= counts.keys():
-        sys.exit("the exploration did not reach every kind of step")
-    print(f"the real code agrees with the model in all {len(real)} different steps, {len(steps)} kinds: {counts}")
+    return checked, bad
 
 
-prove()
-if len(sys.argv) > 1:
-    agree(sys.argv[1:])
+if __name__ == "__main__":
+    prove()
+    if len(sys.argv) > 1:
+        agree(sys.argv[1:])

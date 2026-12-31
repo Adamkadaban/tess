@@ -193,7 +193,7 @@ replay() {
   local dir="$OUT/generated"
   mkdir -p "$dir"
   rm -f "$dir"/trace-{1,2,3}.ndjson
-  (cd "$REPO" && TESS_TRACE="$dir" cargo test --locked -j "$WORKERS" -p tessd random_steps_ -- --test-threads=1)
+  (cd "$REPO" && TESS_TRACE="$dir" cargo test --locked -j "$WORKERS" -p tessd random_steps_ -- --test-threads="$WORKERS")
   replay_traces "$dir"
 }
 

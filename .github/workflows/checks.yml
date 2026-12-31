@@ -56,6 +56,10 @@ jobs:
           echo "TLA=$RUNNER_TEMP/tla" >>"$GITHUB_ENV"
       - run: verify/lean/run.sh && verify/tla/run.sh replay
   refinement:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [extraction, proof]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -63,9 +67,14 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update -qq && sudo apt-get install -qy elan libtss2-dev libpam0g-dev libcrypt-dev
-      - run: cargo install --locked cargo-hax --version 0.5.1
-      - run: verify/refinement/run.sh
+      - if: matrix.part == 'extraction'
+        run: cargo install --locked cargo-hax --version 0.5.1
+      - run: verify/refinement/run.sh ${{ matrix.part }}
   lockscreen:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [explore, mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -76,4 +85,4 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -qy python3-venv python3-z3
           /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/solver"
-          PATH="$RUNNER_TEMP/solver/bin:$PATH" verify/lockscreen.sh
+          PATH="$RUNNER_TEMP/solver/bin:$PATH" verify/lockscreen.sh ${{ matrix.part }}
